@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   limit,
@@ -21,10 +22,113 @@ import { CentralSignalRecord } from '../utils/signalCenterStore';
 
 const ADMIN_EMAIL = 'ai8347747@gmail.com';
 const SIGNALS_COLLECTION = 'signals';
+const PENDING_SYNC_STORAGE_KEY = 'asraful_pending_firestore_sync_v1';
 
-function sanitizeDocId(rawId: string): string {
+interface PendingSyncStore {
+  upserts: Record<string, CentralSignalRecord>;
+  deletes: string[];
+}
+
+export interface FirestoreSignalsSnapshot {
+  signals: CentralSignalRecord[];
+  fromCache: boolean;
+}
+
+export function sanitizeSignalDocId(rawId: string): string {
   const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   return cleaned || `sig_${Date.now()}`;
+}
+
+function readPendingSyncStore(): PendingSyncStore {
+  try {
+    const raw = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
+    if (!raw) return { upserts: {}, deletes: [] };
+    const parsed = JSON.parse(raw);
+    return {
+      upserts: parsed?.upserts && typeof parsed.upserts === 'object' ? parsed.upserts : {},
+      deletes: Array.isArray(parsed?.deletes) ? parsed.deletes : [],
+    };
+  } catch {
+    return { upserts: {}, deletes: [] };
+  }
+}
+
+function writePendingSyncStore(store: PendingSyncStore): void {
+  try {
+    const keys = Object.keys(store.upserts);
+    if (keys.length === 0 && store.deletes.length === 0) {
+      localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+      return;
+    }
+    // Cap queued items to avoid exceeding storage bounds
+    if (keys.length > 200) {
+      const trimmed: Record<string, CentralSignalRecord> = {};
+      for (const k of keys.slice(-200)) {
+        trimmed[k] = store.upserts[k];
+      }
+      store.upserts = trimmed;
+    }
+    localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function queuePendingUpsert(signal: CentralSignalRecord): void {
+  const docId = sanitizeSignalDocId(signal.id);
+  const store = readPendingSyncStore();
+  store.upserts[docId] = signal;
+  store.deletes = store.deletes.filter((id) => id !== docId);
+  writePendingSyncStore(store);
+}
+
+function removePendingUpsert(docId: string): void {
+  const store = readPendingSyncStore();
+  if (store.upserts[docId]) {
+    delete store.upserts[docId];
+    writePendingSyncStore(store);
+  }
+}
+
+function queuePendingDelete(docId: string): void {
+  const store = readPendingSyncStore();
+  delete store.upserts[docId];
+  if (!store.deletes.includes(docId)) {
+    store.deletes.push(docId);
+  }
+  writePendingSyncStore(store);
+}
+
+function removePendingDelete(docId: string): void {
+  const store = readPendingSyncStore();
+  const next = store.deletes.filter((id) => id !== docId);
+  if (next.length !== store.deletes.length) {
+    store.deletes = next;
+    writePendingSyncStore(store);
+  }
+}
+
+export function getPendingSignalIds(): Set<string> {
+  const store = readPendingSyncStore();
+  return new Set(Object.keys(store.upserts));
+}
+
+export function getPendingDeletedIds(): Set<string> {
+  const store = readPendingSyncStore();
+  return new Set(store.deletes);
+}
+
+export function getPendingSignalSyncCount(): number {
+  const store = readPendingSyncStore();
+  return Object.keys(store.upserts).length + store.deletes.length;
+}
+
+export function clearPendingSyncStore(): void {
+  try {
+    localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
 }
 
 function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): CentralSignalRecord {
@@ -34,9 +138,13 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
   const tp2 = Number(data.tp2) || tp1;
   const tp3 = Number(data.tp3) || tp2;
   const leverage = Number(data.recommendedLeverage) || 10;
+
+  const rawTs = data.createdAt as { toMillis?: () => number } | undefined;
   const createdAtMs =
     typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
       ? data.createdAtMs
+      : typeof rawTs?.toMillis === 'function'
+      ? rawTs.toMillis()
       : Date.now();
 
   return {
@@ -60,7 +168,9 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
     estimatedFeesUsdt: 0,
     createdAt: createdAtMs,
     formattedDhakaTime:
-      typeof data.formattedDhakaTime === 'string' ? data.formattedDhakaTime : undefined,
+      typeof data.formattedDhakaTime === 'string' && data.formattedDhakaTime
+        ? data.formattedDhakaTime
+        : undefined,
     telegramStatus:
       (data.telegramStatus as CentralSignalRecord['telegramStatus']) || 'SENT',
     signalStatus:
@@ -81,21 +191,22 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
 export function subscribeFirestoreSignals(
   isAdminUser: boolean,
   userEmail: string | null | undefined,
-  onSignalsReceived: (cloudSignals: CentralSignalRecord[]) => void
+  onSignalsReceived: (snapshot: FirestoreSignalsSnapshot) => void
 ): () => void {
   const isAdmin = isAdminUser || userEmail === ADMIN_EMAIL;
 
-  // Single-field queries avoid composite Firestore index errors while satisfying rules
+  // Single-field queries avoid composite Firestore index errors while satisfying rules.
+  // Signed-out browsers (preview, published web app, installed APK) query sharedFeed == true immediately on load.
   const signalsQuery = isAdmin
     ? query(
         collection(db, SIGNALS_COLLECTION),
         orderBy('createdAtMs', 'desc'),
-        limit(100)
+        limit(200)
       )
     : query(
         collection(db, SIGNALS_COLLECTION),
         where('sharedFeed', '==', true),
-        limit(100)
+        limit(200)
       );
 
   const unsubscribe = onSnapshot(
@@ -107,7 +218,10 @@ export function subscribeFirestoreSignals(
         records.push(mapFirestoreDocToSignal(docSnap.id, data));
       });
       records.sort((a, b) => b.createdAt - a.createdAt);
-      onSignalsReceived(records);
+      onSignalsReceived({
+        signals: records,
+        fromCache: snapshot.metadata.fromCache,
+      });
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, SIGNALS_COLLECTION);
@@ -117,16 +231,29 @@ export function subscribeFirestoreSignals(
   return unsubscribe;
 }
 
-export async function syncSignalToFirestore(signal: CentralSignalRecord): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
-  if (signal.source === 'TEST_SIGNAL' || signal.source === 'HISTORICAL') return;
-  if (!Number.isFinite(signal.entryPrice) || signal.entryPrice <= 0) return;
-  if (!Number.isFinite(signal.stopLoss) || signal.stopLoss <= 0) return;
+export async function syncSignalToFirestore(
+  signal: CentralSignalRecord
+): Promise<{ synced: boolean; queued: boolean }> {
+  if (signal.source === 'TEST_SIGNAL' || signal.source === 'HISTORICAL') {
+    return { synced: false, queued: false };
+  }
+  if (!Number.isFinite(signal.entryPrice) || signal.entryPrice <= 0) {
+    return { synced: false, queued: false };
+  }
+  if (!Number.isFinite(signal.stopLoss) || signal.stopLoss <= 0) {
+    return { synced: false, queued: false };
+  }
 
-  const docId = sanitizeDocId(signal.id);
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    queuePendingUpsert(signal);
+    return { synced: false, queued: true };
+  }
+
+  const docId = sanitizeSignalDocId(signal.id);
   const path = `${SIGNALS_COLLECTION}/${docId}`;
   const sigRef = doc(db, SIGNALS_COLLECTION, docId);
+  const isAdmin = user.email === ADMIN_EMAIL;
 
   const tp1Price = signal.tpTargets?.[0]?.price ?? signal.tp1 ?? signal.entryPrice;
   const tp2Price = signal.tpTargets?.[1]?.price ?? signal.tp2 ?? tp1Price;
@@ -152,6 +279,27 @@ export async function syncSignalToFirestore(signal: CentralSignalRecord): Promis
       ? signal.source
       : 'LIVE_SCANNER';
 
+  const normalizedTelegramStatus =
+    signal.telegramStatus === 'SENDING' ||
+    signal.telegramStatus === 'SENT' ||
+    signal.telegramStatus === 'FAILED' ||
+    signal.telegramStatus === 'PENDING' ||
+    signal.telegramStatus === 'REJECTED'
+      ? signal.telegramStatus
+      : 'PENDING';
+
+  const normalizedSignalStatus =
+    signal.signalStatus === 'GENERATED' ||
+    signal.signalStatus === 'QUALIFIED' ||
+    signal.signalStatus === 'REJECTED' ||
+    signal.signalStatus === 'ACTIVE' ||
+    signal.signalStatus === 'COMPLETED' ||
+    signal.signalStatus === 'TP HIT' ||
+    signal.signalStatus === 'SL HIT' ||
+    signal.signalStatus === 'EXPIRED'
+      ? signal.signalStatus
+      : 'ACTIVE';
+
   try {
     const existingSnap = await getDoc(sigRef);
     if (existingSnap.exists()) {
@@ -160,16 +308,25 @@ export async function syncSignalToFirestore(signal: CentralSignalRecord): Promis
         existingData.signalStatus === 'COMPLETED' ||
         existingData.signalStatus === 'EXPIRED'
       ) {
-        return;
+        removePendingUpsert(docId);
+        return { synced: true, queued: false };
       }
+
+      // Only the signal owner or admin can mutate an existing document under Firestore rules
+      if (!isAdmin && existingData.ownerId !== user.uid) {
+        removePendingUpsert(docId);
+        return { synced: false, queued: false };
+      }
+
       await updateDoc(sigRef, {
-        signalStatus: signal.signalStatus,
-        telegramStatus: signal.telegramStatus,
+        signalStatus: normalizedSignalStatus,
+        telegramStatus: normalizedTelegramStatus,
         stopLoss: signal.stopLoss,
         slTrailedToBreakeven: Boolean(signal.slTrailedToBreakeven),
         updatedAt: serverTimestamp(),
       });
-      return;
+      removePendingUpsert(docId);
+      return { synced: true, queued: false };
     }
 
     await setDoc(sigRef, {
@@ -190,8 +347,8 @@ export async function syncSignalToFirestore(signal: CentralSignalRecord): Promis
       tp1RoiPct,
       riskRewardRatio: (signal.riskRewardRatio || '1:1.67').slice(0, 32),
       signalTier: signal.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-      signalStatus: signal.signalStatus,
-      telegramStatus: signal.telegramStatus,
+      signalStatus: normalizedSignalStatus,
+      telegramStatus: normalizedTelegramStatus,
       source: allowedSource,
       smcReason: (signal.smcReason || 'Multi-Indicator Confluence Setup').slice(0, 250),
       formattedDhakaTime: (signal.formattedDhakaTime || '').slice(0, 90),
@@ -202,7 +359,95 @@ export async function syncSignalToFirestore(signal: CentralSignalRecord): Promis
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    removePendingUpsert(docId);
+    return { synced: true, queued: false };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function deleteSignalFromFirestore(signalId: string): Promise<void> {
+  const docId = sanitizeSignalDocId(signalId);
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    queuePendingDelete(docId);
+    return;
+  }
+
+  const path = `${SIGNALS_COLLECTION}/${docId}`;
+  const sigRef = doc(db, SIGNALS_COLLECTION, docId);
+  const isAdmin = user.email === ADMIN_EMAIL;
+
+  try {
+    const existingSnap = await getDoc(sigRef);
+    if (!existingSnap.exists()) {
+      removePendingDelete(docId);
+      removePendingUpsert(docId);
+      return;
+    }
+    const existingData = existingSnap.data();
+    if (!isAdmin && existingData.ownerId !== user.uid) {
+      removePendingDelete(docId);
+      return;
+    }
+    await deleteDoc(sigRef);
+    removePendingDelete(docId);
+    removePendingUpsert(docId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function clearSignalsInFirestore(signalIds: string[]): Promise<void> {
+  if (!signalIds.length) {
+    clearPendingSyncStore();
+    return;
+  }
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    for (const id of signalIds) {
+      queuePendingDelete(sanitizeSignalDocId(id));
+    }
+    return;
+  }
+
+  for (const id of signalIds) {
+    try {
+      await deleteSignalFromFirestore(id);
+    } catch {
+      // Continue clearing remaining documents
+    }
+  }
+  clearPendingSyncStore();
+}
+
+export async function flushPendingSignalSyncs(): Promise<{ synced: number; failed: number }> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    return { synced: 0, failed: 0 };
+  }
+
+  const store = readPendingSyncStore();
+  let synced = 0;
+  let failed = 0;
+
+  for (const delId of store.deletes) {
+    try {
+      await deleteSignalFromFirestore(delId);
+      synced += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+
+  for (const sig of Object.values(store.upserts)) {
+    try {
+      const res = await syncSignalToFirestore(sig);
+      if (res.synced) synced += 1;
+    } catch {
+      failed += 1;
+    }
+  }
+
+  return { synced, failed };
 }

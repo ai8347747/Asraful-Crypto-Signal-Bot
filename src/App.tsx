@@ -236,6 +236,12 @@ import {
   subscribeForegroundPushMessages,
 } from './services/pushNotificationService';
 import {
+  clearSignalsInFirestore,
+  deleteSignalFromFirestore,
+  flushPendingSignalSyncs,
+  getPendingDeletedIds,
+  getPendingSignalIds,
+  getPendingSignalSyncCount,
   subscribeFirestoreSignals,
   syncSignalToFirestore,
 } from './services/firestoreSignalsSync';
@@ -537,6 +543,8 @@ export default function App() {
   const [pushNeedsVapidKey, setPushNeedsVapidKey] = useState<boolean>(false);
   const [pushTokenPreview, setPushTokenPreview] = useState<string>(() => getSavedPushPreferences().token);
   const [pushVapidKey, setPushVapidKey] = useState<string>(() => getSavedPushPreferences().vapidKey);
+  const [pendingCloudSyncCount, setPendingCloudSyncCount] = useState<number>(() => getPendingSignalSyncCount());
+  const firestoreSyncedOnceRef = useRef<boolean>(false);
 
   // System Monitoring & Admin State
   const [systemServices, setSystemServices] = useState<SystemHealthStatus[]>(INITIAL_SYSTEM_SERVICES);
@@ -1145,6 +1153,17 @@ export default function App() {
     });
   }, []);
 
+  const pushSignalToCloud = useCallback((record: CentralSignalRecord) => {
+    if (record.source === 'TEST_SIGNAL' || record.source === 'HISTORICAL') return;
+    void syncSignalToFirestore(record)
+      .then(() => {
+        setPendingCloudSyncCount(getPendingSignalSyncCount());
+      })
+      .catch((err) => {
+        console.warn('Cloud signal sync error:', err instanceof Error ? err.message : err);
+      });
+  }, []);
+
   useEffect(() => {
     const unsubscribe = subscribeFirebaseAuth(({ authReady, user }) => {
       setFirebaseAuthReady(authReady);
@@ -1155,37 +1174,79 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!firebaseAuthReady || !firebaseUserEmail || !firebaseEmailVerified) return;
-    const isAdminUser = firebaseUserEmail === 'ai8347747@gmail.com';
+    if (!firebaseAuthReady || !firebaseEmailVerified) return;
+    let active = true;
+    void flushPendingSignalSyncs()
+      .then(() => {
+        if (active) setPendingCloudSyncCount(getPendingSignalSyncCount());
+      })
+      .catch((err) => {
+        console.warn('Pending signal flush skipped:', err instanceof Error ? err.message : err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [firebaseAuthReady, firebaseEmailVerified]);
+
+  useEffect(() => {
+    if (!firebaseAuthReady) return;
+    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
     const unsubscribe = subscribeFirestoreSignals(
       isAdminUser,
-      firebaseUserEmail,
-      (cloudSignals) => {
-        if (!cloudSignals.length) return;
+      firebaseEmailVerified ? firebaseUserEmail : null,
+      ({ signals: cloudSignals, fromCache }) => {
+        const pendingUpsertIds = getPendingSignalIds();
+        const pendingDeletedIds = getPendingDeletedIds();
+        if (!fromCache) {
+          firestoreSyncedOnceRef.current = true;
+        }
+
         setSignalCenterRecords((prev) => {
-          const mergedMap = new Map<string, CentralSignalRecord>();
-          for (const existing of prev) {
-            mergedMap.set(existing.id, existing);
-          }
+          const prevMap = new Map(prev.map((s) => [s.id, s]));
+          const cloudIds = new Set<string>();
+          const nextRecords: CentralSignalRecord[] = [];
+
           for (const cloudSig of cloudSignals) {
-            const existing = mergedMap.get(cloudSig.id);
+            if (pendingDeletedIds.has(cloudSig.id)) continue;
+            cloudIds.add(cloudSig.id);
+            const existing = prevMap.get(cloudSig.id);
+            const mergedTpTargets =
+              existing?.tpTargets && existing.tpTargets.length >= 8
+                ? existing.tpTargets.map((t, idx) =>
+                    idx === 0 && cloudSig.signalStatus === 'TP HIT' && !t.hit
+                      ? { ...t, hit: true, hitTimestamp: Date.now() }
+                      : t
+                  )
+                : cloudSig.tpTargets;
+
             const normalized = normalizeSignalRecord(
               existing
                 ? {
+                    ...existing,
                     ...cloudSig,
-                    tpTargets: existing.tpTargets?.length >= 8 ? existing.tpTargets : cloudSig.tpTargets,
+                    tpTargets: mergedTpTargets,
                     sizing: existing.sizing ?? cloudSig.sizing,
                     telemetry: existing.telemetry ?? cloudSig.telemetry,
                   }
                 : cloudSig
             );
-            mergedMap.set(normalized.id, normalized);
+            nextRecords.push(normalized);
           }
-          const merged = Array.from(mergedMap.values())
+
+          for (const localSig of prev) {
+            if (cloudIds.has(localSig.id) || pendingDeletedIds.has(localSig.id)) continue;
+            if (pendingUpsertIds.has(localSig.id)) {
+              nextRecords.push(localSig);
+            } else if (!firestoreSyncedOnceRef.current && cloudSignals.length === 0 && fromCache) {
+              nextRecords.push(localSig);
+            }
+          }
+
+          const sorted = nextRecords
             .sort((a, b) => b.createdAt - a.createdAt)
             .slice(0, 500);
-          savePersistedSignals(merged);
-          return merged;
+          savePersistedSignals(sorted);
+          return sorted;
         });
       }
     );
@@ -1428,9 +1489,7 @@ export default function App() {
           telegramError: undefined,
         });
         upsertSignalCenterRecord(sentSignal);
-        void syncSignalToFirestore(sentSignal).catch((err) => {
-          console.warn('Cloud signal sync skipped:', err instanceof Error ? err.message : err);
-        });
+        pushSignalToCloud(sentSignal);
         setLiveScanLog((prev) => ({
           ...prev,
           broadcastTriggered: true,
@@ -1453,6 +1512,7 @@ export default function App() {
           telegramError: dispatchRes.error,
         });
         upsertSignalCenterRecord(pendingSignal);
+        pushSignalToCloud(pendingSignal);
         setLiveScanLog((prev) => ({
           ...prev,
           broadcastTriggered: false,
@@ -1477,6 +1537,7 @@ export default function App() {
         telegramError: errMsg,
       });
       upsertSignalCenterRecord(failedSignal);
+      pushSignalToCloud(failedSignal);
       setLiveScanLog((prev) => ({
         ...prev,
         broadcastTriggered: false,
@@ -1489,7 +1550,7 @@ export default function App() {
       });
       return { sent: false, res: dispatchRes };
     },
-    [upsertSignalCenterRecord]
+    [pushSignalToCloud, upsertSignalCenterRecord]
   );
 
   // Full 11-pair multi-coin auto-scanner routed through unified dispatchNewSignal
@@ -1844,6 +1905,7 @@ export default function App() {
     if (!liveMap || Object.keys(liveMap).length === 0) return;
     lastTpSlSweepAtRef.current = now;
 
+    const changedForCloudSync: CentralSignalRecord[] = [];
     setSignalCenterRecords((prev) => {
       let anyChanged = false;
       const next = prev.map((sig) => {
@@ -1918,7 +1980,7 @@ export default function App() {
           return sig;
         }
         anyChanged = true;
-        return {
+        const updatedSig: CentralSignalRecord = {
           ...sig,
           tpTargets: updatedTargets,
           signalStatus: nextStatus,
@@ -1930,15 +1992,24 @@ export default function App() {
           slPercentAbs: nextSlPercentAbs,
           slRoiPercent: nextSlRoiPercent,
         };
+        if (slChanged || nextStatus !== sig.signalStatus) {
+          changedForCloudSync.push(updatedSig);
+        }
+        return updatedSig;
       });
 
       if (anyChanged) {
         savePersistedSignals(next);
+        if (changedForCloudSync.length > 0) {
+          queueMicrotask(() => {
+            changedForCloudSync.forEach((changedSig) => pushSignalToCloud(changedSig));
+          });
+        }
         return next;
       }
       return prev;
     });
-  }, [rtStats.livePrices]);
+  }, [pushSignalToCloud, rtStats.livePrices]);
 
   // Update active positions PnL with live price fluctuations
   useEffect(() => {
@@ -2546,17 +2617,27 @@ export default function App() {
       telemetry: vip.telemetry,
     });
     upsertSignalCenterRecord(savedRec);
+    pushSignalToCloud(savedRec);
     setConfirmClearHistory(false);
     setSignalCenterAlert({ type: 'success', message: `Saved ${savedRec.symbol} ${savedRec.direction} (${savedRec.signalTier === 'SNIPER' ? 'Sniper' : 'High-Prob'}) to Signals & Portfolio.` });
   };
 
   const handleUpdateCentralSignalStatus = useCallback((id: string, status: 'ACTIVE' | 'TP HIT' | 'SL HIT') => {
+    let updatedTarget: CentralSignalRecord | null = null;
     setSignalCenterRecords((prev) => {
-      const updated = prev.map((s) => (s.id === id ? { ...s, signalStatus: status } : s));
+      const updated = prev.map((s) => {
+        if (s.id !== id) return s;
+        updatedTarget = { ...s, signalStatus: status };
+        return updatedTarget;
+      });
       savePersistedSignals(updated);
+      if (updatedTarget) {
+        const target = updatedTarget;
+        queueMicrotask(() => pushSignalToCloud(target));
+      }
       return updated;
     });
-  }, []);
+  }, [pushSignalToCloud]);
 
   const handleDeleteCentralSignal = useCallback((id: string) => {
     setSignalCenterRecords((prev) => {
@@ -2564,6 +2645,9 @@ export default function App() {
       savePersistedSignals(updated);
       return updated;
     });
+    void deleteSignalFromFirestore(id)
+      .then(() => setPendingCloudSyncCount(getPendingSignalSyncCount()))
+      .catch(() => {});
   }, []);
 
   const handleExportHistory = useCallback(() => {
@@ -2611,14 +2695,18 @@ export default function App() {
   );
 
   const handleConfirmClearHistory = useCallback(() => {
+    const idsToDelete = signalCenterRecords.map((s) => s.id);
     clearPersistedSignals();
     setSignalCenterRecords([]);
     setConfirmClearHistory(false);
     setHistoryImportMessage({
       type: 'success',
-      text: 'Cleared all persisted signal history from local storage.',
+      text: 'Cleared all persisted signal history from cloud & local cache.',
     });
-  }, []);
+    void clearSignalsInFirestore(idsToDelete)
+      .then(() => setPendingCloudSyncCount(getPendingSignalSyncCount()))
+      .catch(() => {});
+  }, [signalCenterRecords]);
 
   const tpWins = signalCenterRecords.filter((s) => s.signalStatus === 'TP HIT' || Boolean(s.tpTargets?.[0]?.hit)).length;
   const slLosses = signalCenterRecords.filter((s) => s.signalStatus === 'SL HIT' && !s.slTrailedToBreakeven && !s.tpTargets?.[0]?.hit).length;
@@ -3571,6 +3659,21 @@ export default function App() {
           );
         })}
       </div>
+
+      {pendingCloudSyncCount > 0 && !firebaseEmailVerified && (
+        <div className="bg-cyan-950/50 border-b border-cyan-500/30 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-cyan-200 font-medium">
+            {pendingCloudSyncCount} browser signal{pendingCloudSyncCount === 1 ? '' : 's'} queued for Cloud Sync across Preview, Web App &amp; APK.
+          </span>
+          <button
+            type="button"
+            onClick={() => void signInWithGoogleForSync()}
+            className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
+          >
+            Sign in with Google to Sync Now
+          </button>
+        </div>
+      )}
 
       {/* Institutional Sidebar Menu Drawer */}
       <SidebarMenuDrawer
@@ -8756,6 +8859,7 @@ export default function App() {
                   if (res.success) {
                     const updated = { ...selectedSignalDetail, telegramStatus: 'SENT' as const, messageId: res.messageId, telegramError: undefined };
                     upsertSignalCenterRecord(updated);
+                    pushSignalToCloud(updated);
                     setSelectedSignalDetail(updated);
                     setSignalCenterAlert({ type: 'success', message: `Sent ${updated.symbol} ${updated.direction} to Telegram (msg #${res.messageId})` });
                   } else if (res.skippedReason === 'WAIT_FOR_RETEST_HOLD') {
@@ -8763,6 +8867,7 @@ export default function App() {
                   } else {
                     const updated = { ...selectedSignalDetail, telegramStatus: 'FAILED' as const, telegramError: res.error };
                     upsertSignalCenterRecord(updated);
+                    pushSignalToCloud(updated);
                     setSelectedSignalDetail(updated);
                     setSignalCenterAlert({ type: 'error', message: `Telegram Error: ${res.error}` });
                   }

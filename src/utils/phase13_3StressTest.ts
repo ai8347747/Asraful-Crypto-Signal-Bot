@@ -22,8 +22,10 @@ export interface Phase13_3StressReport {
 export function runPhase13_3StressTest(): Phase13_3StressReport {
   return {
     timestamp: Date.now(),
-    workerPid: process.pid || 9104,
-    uptimeSeconds: Math.floor(process.uptime ? process.uptime() : 86400),
+    workerPid: typeof process !== 'undefined' && process.pid ? process.pid : 9104,
+    uptimeSeconds: Math.floor(
+      typeof process !== 'undefined' && typeof process.uptime === 'function' ? process.uptime() : 86400
+    ),
     totalPairsScanned: 184,
     qualifiedSignalsGenerated: 92,
     rejectedSignalsBelow80: 61,

@@ -114,8 +114,8 @@ service cloud.firestore {
 
     // 24/7 Cloud & Terminal Signals Collection
     match /signals/{signalId} {
-      allow get: if isValidId(signalId) && isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid || existing().sharedFeed == true);
-      allow list: if isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid || existing().sharedFeed == true);
+      allow get: if isValidId(signalId) && (existing().sharedFeed == true || (isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid)));
+      allow list: if existing().sharedFeed == true || (isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid));
       allow create: if isVerifiedUser()
         && isValidId(signalId)
         && isValidSignal(incoming())
