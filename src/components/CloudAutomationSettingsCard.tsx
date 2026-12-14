@@ -376,7 +376,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
           <li>
             <strong className="text-white">Push the repository to GitHub:</strong> Ensure{' '}
             <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">scanner.js</code>,{' '}
-            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">package.json</code>, and{' '}
+            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">scanner/package.json</code>, and{' '}
             <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">.github/workflows/scanner.yml</code> are pushed to your GitHub repo.
             <div className="mt-1.5 relative bg-[#0B1019] border border-slate-800 rounded-lg p-2.5 font-mono text-[10.5px] text-emerald-300 whitespace-pre">
               {gitPushCommands}

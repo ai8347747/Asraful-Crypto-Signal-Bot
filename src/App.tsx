@@ -107,6 +107,7 @@ import {
 import { RealtimeTickEngine, RealtimeEngineStats, ScannerSpeedMode } from './utils/realtimeTickEngine';
 import { VipSignalCard } from './components/VipSignalCard';
 import { CloudAutomationSettingsCard } from './components/CloudAutomationSettingsCard';
+import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 import { TechnicalConfluencePanel } from './components/TechnicalConfluencePanel';
 import { MacroNewsSentinelBar } from './components/MacroNewsSentinelBar';
 import {
@@ -3468,8 +3469,9 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Right: 24/7 Mobile Push Toggle + Alerts ON/OFF Toggle + Bell Button */}
+          {/* Right: Install PWA + 24/7 Mobile Push Toggle + Alerts ON/OFF Toggle + Bell Button */}
           <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
             <button
               type="button"
               onClick={() => void handleToggleMobilePush()}
@@ -8932,7 +8934,7 @@ export default function App() {
           </button>
         </div>
       </nav>
-
+      <OfflineIndicator />
     </div>
   );
 }

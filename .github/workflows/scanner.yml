@@ -22,9 +22,10 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
+          cache-dependency-path: scanner/package.json
 
-      - name: Install production dependencies
-        run: npm install --omit=dev
+      - name: Install isolated scanner dependencies
+        run: npm --prefix scanner install --omit=dev
 
       - name: Run 24/7 Dual-Channel Signal Cloud Scanner
         env:

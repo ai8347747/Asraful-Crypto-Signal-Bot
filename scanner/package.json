@@ -1,0 +1,10 @@
+{
+  "name": "asraful-crypto-scanner",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Isolated Node.js dependencies for the 24/7 GitHub Actions market scanner.",
+  "dependencies": {
+    "firebase-admin": "^14.6.0"
+  }
+}

@@ -13,12 +13,17 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { initializeApp, cert, getApps, getApp } from 'firebase-admin/app';
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
-import { getMessaging } from 'firebase-admin/messaging';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const scannerPkgPath = path.resolve(__dirname, 'scanner', 'package.json');
+const scannerRequire = createRequire(
+  fs.existsSync(scannerPkgPath) ? scannerPkgPath : import.meta.url
+);
+const { initializeApp, cert, getApps, getApp } = scannerRequire('firebase-admin/app');
+const { getFirestore, FieldValue } = scannerRequire('firebase-admin/firestore');
+const { getMessaging } = scannerRequire('firebase-admin/messaging');
 
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
