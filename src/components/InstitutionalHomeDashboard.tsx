@@ -1,0 +1,469 @@
+import React, { useState, useMemo } from 'react';
+import {
+  Zap,
+  Search,
+  Bot,
+  BarChart2,
+  PieChart,
+  BookOpen,
+  Activity,
+  Send,
+  Crown,
+  Award,
+  Headphones,
+  SlidersHorizontal,
+  Radio,
+  Trophy,
+  History,
+  Key,
+  Percent,
+} from 'lucide-react';
+import { RealtimeEngineStats } from '../utils/realtimeTickEngine';
+import { NewsSentinelSnapshot } from '../services/freeNewsEngine';
+import { DiscoveredPair } from '../services/multiExchangeFeed';
+import { CentralSignalRecord } from '../utils/signalCenterStore';
+
+export interface InstitutionalHomeDashboardProps {
+  rtStats: RealtimeEngineStats;
+  autoScanEnabled: boolean;
+  onToggleAutoScan: () => void;
+  discoveredPairs: DiscoveredPair[];
+  newsSentinel: NewsSentinelSnapshot | null;
+  signalCount: number;
+  winRate: number;
+  top20AltBreadthPct: number | null;
+  onSelectTab: (tab: string) => void;
+  onOpenSidebar: () => void;
+  onOpenCornixSettings: () => void;
+  onTriggerFullSweep: () => void;
+  signals?: CentralSignalRecord[];
+  livePrices?: Record<string, number>;
+  onOpenPortfolioFilter?: (filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss') => void;
+}
+
+interface QuickFeatureTile {
+  id: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  tileBg: string;
+  badge?: string;
+  onClick: () => void;
+}
+
+export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProps> = ({
+  rtStats,
+  autoScanEnabled,
+  onToggleAutoScan,
+  discoveredPairs,
+  newsSentinel,
+  signalCount,
+  winRate,
+  top20AltBreadthPct,
+  onSelectTab,
+  onOpenSidebar,
+  onOpenCornixSettings,
+  onTriggerFullSweep,
+  signals = [],
+  livePrices = {},
+  onOpenPortfolioFilter,
+}) => {
+  // Compute real-time exchange count (Binance, Bybit, Bitget, OKX + KuCoin active futures)
+  const liveExchangeCount = useMemo(() => {
+    const coreOnline = [
+      rtStats.sourcesOnline.binance,
+      rtStats.sourcesOnline.bybit,
+      rtStats.sourcesOnline.bitget,
+      rtStats.sourcesOnline.okx,
+    ].filter(Boolean).length;
+    const hasKucoinVerified = discoveredPairs.some((p) => p.exchanges?.kucoin);
+    return Math.max(1, coreOnline + (hasKucoinVerified ? 1 : 0));
+  }, [rtStats.sourcesOnline, discoveredPairs]);
+
+  // Compute live coin count from real discovered pairs & real-time engine
+  const totalMonitoredCoins = useMemo(() => {
+    return Math.max(
+      rtStats.totalMarketPairs || 0,
+      discoveredPairs.length || 0,
+      rtStats.marketTelemetry.totalTargetCoins || 0
+    );
+  }, [rtStats.totalMarketPairs, discoveredPairs.length, rtStats.marketTelemetry.totalTargetCoins]);
+
+  // Compute real live market sentiment from discoveredPairs 24h change (or top-20 alt breadth fallback)
+  const marketSentiment = useMemo(() => {
+    if (discoveredPairs.length > 0) {
+      let gainers = 0;
+      for (const pair of discoveredPairs) {
+        if ((pair.change24hPct ?? 0) >= 0) gainers += 1;
+      }
+      const total = discoveredPairs.length;
+      const bullishPct = Math.round((gainers / total) * 100);
+      const isBullish = bullishPct >= 50;
+      return {
+        label: isBullish ? `Bullish ${bullishPct}%` : `Bearish ${100 - bullishPct}%`,
+        isBullish,
+        gainers,
+        losers: total - gainers,
+      };
+    }
+    if (typeof top20AltBreadthPct === 'number') {
+      const isBullish = top20AltBreadthPct >= 50;
+      return {
+        label: isBullish ? `Bullish ${top20AltBreadthPct}%` : `Bearish ${100 - top20AltBreadthPct}%`,
+        isBullish,
+        gainers: Math.round((top20AltBreadthPct / 100) * 20),
+        losers: 20 - Math.round((top20AltBreadthPct / 100) * 20),
+      };
+    }
+    return {
+      label: 'Scanning...',
+      isBullish: true,
+      gainers: 0,
+      losers: 0,
+    };
+  }, [discoveredPairs, top20AltBreadthPct]);
+
+  // Live Fear & Greed Index
+  const fngScore = newsSentinel?.fng?.score;
+  const fngLabel = newsSentinel?.fng?.label || 'Loading live index...';
+  const fngColorClass =
+    typeof fngScore !== 'number'
+      ? 'text-slate-300'
+      : fngScore >= 55
+      ? 'text-emerald-400'
+      : fngScore >= 40
+      ? 'text-amber-400'
+      : 'text-rose-400';
+
+  // Quick Features 12-tile institutional launcher mapped 1:1 to real modules
+  const quickFeatures: QuickFeatureTile[] = useMemo(
+    () => [
+      {
+        id: 'signals',
+        label: 'Signals',
+        icon: Zap,
+        tileBg: 'bg-gradient-to-br from-amber-400 to-amber-500 shadow-amber-500/25',
+        badge: signalCount > 0 ? String(signalCount) : undefined,
+        onClick: () => onSelectTab('signal-center'),
+      },
+      {
+        id: 'scanner',
+        label: 'Scanner',
+        icon: Search,
+        tileBg: 'bg-gradient-to-br from-sky-400 to-blue-600 shadow-blue-500/25',
+        onClick: () => onSelectTab('scanner'),
+      },
+      {
+        id: 'ai-bot',
+        label: 'AI Bot',
+        icon: Bot,
+        tileBg: 'bg-gradient-to-br from-violet-500 to-purple-600 shadow-purple-500/25',
+        onClick: () => onSelectTab('gemini-analyst'),
+      },
+      {
+        id: 'analytics',
+        label: 'Analytics',
+        icon: BarChart2,
+        tileBg: 'bg-gradient-to-br from-emerald-400 to-teal-500 shadow-emerald-500/25',
+        onClick: () => onSelectTab('technical-analysis'),
+      },
+      {
+        id: 'portfolio',
+        label: 'Portfolio',
+        icon: PieChart,
+        tileBg: 'bg-gradient-to-br from-pink-500 to-rose-500 shadow-pink-500/25',
+        onClick: () => onSelectTab('portfolio-overview'),
+      },
+      {
+        id: 'auto-trading',
+        label: 'Auto Trading',
+        icon: Bot,
+        tileBg: 'bg-gradient-to-br from-cyan-500 to-blue-600 shadow-cyan-500/25',
+        onClick: () => onSelectTab('auto-trading'),
+      },
+      {
+        id: 'indicators',
+        label: 'Indicators',
+        icon: Activity,
+        tileBg: 'bg-gradient-to-br from-orange-500 to-amber-600 shadow-orange-500/25',
+        onClick: () => onSelectTab('indicators'),
+      },
+      {
+        id: 'telegram',
+        label: 'Add API',
+        icon: Key,
+        tileBg: 'bg-gradient-to-br from-sky-400 via-indigo-500 to-blue-600 shadow-sky-500/25 animate-pulse',
+        onClick: () => onSelectTab('telegram-status'),
+      },
+      {
+        id: 'vip-pro',
+        label: 'History',
+        icon: History,
+        tileBg: 'bg-gradient-to-br from-cyan-400 to-blue-600 shadow-cyan-500/25 animate-pulse',
+        onClick: () => onSelectTab('terminal'),
+      },
+      {
+        id: 'rankings',
+        label: 'ROI',
+        icon: Trophy,
+        tileBg: 'bg-gradient-to-br from-amber-400 to-yellow-600 shadow-amber-500/25',
+        onClick: () => onSelectTab('rankings'),
+      },
+      {
+        id: 'support',
+        label: 'W/R (Win Ratio)',
+        icon: Percent,
+        tileBg: 'bg-gradient-to-br from-purple-500 via-indigo-600 to-fuchsia-600 shadow-purple-500/25 animate-pulse',
+        onClick: () => onSelectTab('system-monitoring'),
+      },
+      {
+        id: 'settings',
+        label: 'Settings',
+        icon: SlidersHorizontal,
+        tileBg: 'bg-gradient-to-br from-slate-600 to-slate-700 shadow-slate-900/40',
+        onClick: () => onSelectTab('settings'),
+      },
+    ],
+    [signalCount, onSelectTab]
+  );
+
+  // Build discoveredPairs price lookup map (matches PortfolioSignalsChartPanel)
+  const discoveredPriceMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of discoveredPairs) {
+      const liveMark =
+        p.markPrice || p.prices?.binance || p.prices?.bybit || p.prices?.okx || p.prices?.bitget || 0;
+      if (Number.isFinite(liveMark) && liveMark > 0) {
+        map[p.symbol.toUpperCase()] = liveMark;
+      }
+    }
+    return map;
+  }, [discoveredPairs]);
+
+  // Compute today's portfolio summary using exact Portfolio ROI formula & date filtering
+  const todayPortfolioSummary = useMemo(() => {
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const todaySignals = (signals || []).filter((s) => s.createdAt >= todayStart);
+
+    let gainers10Count = 0;
+    let lossCount = 0;
+
+    for (const sig of todaySignals) {
+      const sym = sig.symbol.toUpperCase();
+      const entry = sig.entryPrice || sig.entry || 1;
+      const livePrice = livePrices[sym] || discoveredPriceMap[sym] || sig.livePriceAtSignal || entry;
+      const isLong = sig.direction === 'LONG';
+      const leverage = sig.recommendedLeverage || 10;
+
+      const spotDeltaRatio = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
+      const roiPct = spotDeltaRatio * leverage * 100;
+      const anyTpHit = sig.signalStatus === 'TP HIT' || (sig.tpTargets || []).some((t) => Boolean(t.hit));
+      const slHit =
+        sig.signalStatus === 'SL HIT' ||
+        (!anyTpHit && !sig.slTrailedToBreakeven && (isLong ? livePrice <= sig.stopLoss : livePrice >= sig.stopLoss));
+
+      if (roiPct >= 10 || anyTpHit) {
+        gainers10Count += 1;
+      } else if (!anyTpHit && !sig.slTrailedToBreakeven && (roiPct < 0 || slHit)) {
+        lossCount += 1;
+      }
+    }
+
+    return {
+      totalCoinsToday: todaySignals.length,
+      gainers10Count,
+      lossCount,
+    };
+  }, [signals, livePrices, discoveredPriceMap]);
+
+  const handleSummaryCardClick = (filter: 'today_all' | 'today_gainers_10' | 'today_loss') => {
+    if (onOpenPortfolioFilter) {
+      onOpenPortfolioFilter(filter);
+    } else {
+      onSelectTab('portfolio-overview');
+    }
+  };
+
+  return (
+    <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 pb-28 space-y-6">
+      {/* TODAY'S PORTFOLIO SUMMARY (Synced 100% Real-Time with Portfolio Tab) */}
+      <section className="rounded-[22px] bg-gradient-to-br from-[#121B31] via-[#0B1324] to-[#070D1A] border border-cyan-500/30 p-3 sm:p-6 shadow-2xl space-y-4 font-mono">
+        <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center text-cyan-400 shrink-0">
+              <PieChart className="w-4 h-4 animate-pulse" />
+            </div>
+            <div>
+              <h2 className="text-sm sm:text-base font-extrabold text-white tracking-wide">
+                Today's Portfolio Summary & Live Coin Performance
+              </h2>
+              <p className="text-[11px] text-slate-400 font-sans">
+                Tap any number to view those crypto signals in detail in Portfolio
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              Real-Time Synced
+            </span>
+          </div>
+        </div>
+
+        {/* 1. Summary Cards (Top Row - 3 Interactive Columns Opening Filtered Portfolio Tab) */}
+        <div className="grid grid-cols-3 gap-2 sm:gap-4">
+          <button
+            type="button"
+            onClick={() => handleSummaryCardClick('today_all')}
+            className="text-left bg-[#151D30] hover:bg-[#1B253D] border border-slate-800/90 hover:border-slate-600 rounded-xl p-3 space-y-1 shadow-lg transition-all active:scale-[0.97] cursor-pointer group"
+          >
+            <div className="text-[10px] text-slate-400 uppercase tracking-wider font-bold truncate">Total Coins</div>
+            <div className="text-lg sm:text-2xl font-black text-white tabular-nums">{todayPortfolioSummary.totalCoinsToday}</div>
+            <div className="text-[9px] text-slate-400 group-hover:text-sky-300 font-sans truncate transition-colors">
+              View Portfolio →
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSummaryCardClick('today_gainers_10')}
+            className="text-left bg-[#151D30] hover:bg-[#18292B] border border-emerald-500/30 hover:border-emerald-400/70 rounded-xl p-3 space-y-1 shadow-lg transition-all active:scale-[0.97] cursor-pointer group"
+          >
+            <div className="text-[10px] text-emerald-400 uppercase tracking-wider font-bold truncate">10%+ ROI</div>
+            <div className="text-lg sm:text-2xl font-black text-emerald-400 tabular-nums">{todayPortfolioSummary.gainers10Count}</div>
+            <div className="text-[9px] text-emerald-300/80 group-hover:text-emerald-300 font-sans truncate transition-colors">
+              View Details →
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSummaryCardClick('today_loss')}
+            className="text-left bg-[#151D30] hover:bg-[#291823] border border-rose-500/30 hover:border-rose-400/70 rounded-xl p-3 space-y-1 shadow-lg transition-all active:scale-[0.97] cursor-pointer group"
+          >
+            <div className="text-[10px] text-rose-400 uppercase tracking-wider font-bold truncate">Loss Coins</div>
+            <div className="text-lg sm:text-2xl font-black text-rose-400 tabular-nums">{todayPortfolioSummary.lossCount}</div>
+            <div className="text-[9px] text-rose-300/80 group-hover:text-rose-300 font-sans truncate transition-colors">
+              View Details →
+            </div>
+          </button>
+        </div>
+      </section>
+
+      {/* CORE TRADING TOOLS & TABS GRID */}
+      <section className="space-y-3.5">
+        <div className="flex items-center justify-between px-0.5">
+          <h3 className="text-sm sm:text-base font-extrabold tracking-wide text-white uppercase">
+            Core Trading Tools &amp; Tabs
+          </h3>
+          <span className="text-xs text-slate-400">1-Click Module Switcher</span>
+        </div>
+
+        <div className="grid grid-cols-4 lg:grid-cols-6 gap-2.5 sm:gap-3.5">
+          {quickFeatures.map((feat) => {
+            const Icon = feat.icon;
+            return (
+              <button
+                key={feat.id}
+                type="button"
+                onClick={feat.onClick}
+                className="relative group rounded-[20px] bg-[#0D1424] hover:bg-[#121C32] border border-slate-800/80 hover:border-slate-700 p-3 sm:p-4 flex flex-col items-center justify-center gap-2.5 transition-all duration-150 active:scale-[0.96] cursor-pointer min-h-[96px]"
+              >
+                {feat.badge && (
+                  <span className="absolute top-2 right-2 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-extrabold flex items-center justify-center tabular-nums shadow">
+                    {feat.badge}
+                  </span>
+                )}
+                <div
+                  className={`w-12 h-12 rounded-[16px] ${feat.tileBg} shadow-lg flex items-center justify-center text-white group-hover:scale-105 transition-transform duration-150`}
+                >
+                  <Icon className="w-6 h-6 stroke-[2.2]" />
+                </div>
+                <span className="text-[11.5px] sm:text-xs font-semibold text-slate-300 group-hover:text-white truncate max-w-full">
+                  {feat.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 3. LIVE MARKET SENTIMENT & MACRO SNAPSHOT CARDS */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        {/* Fear & Greed Index */}
+        <button
+          type="button"
+          onClick={() => onSelectTab('news')}
+          className="text-left rounded-[22px] bg-[#0D1424] hover:bg-[#121C32] border border-slate-800/80 hover:border-slate-700 p-4 sm:p-5 transition-all cursor-pointer space-y-1.5"
+        >
+          <div className="text-xs sm:text-sm font-medium text-slate-400 truncate">
+            Fear &amp; Greed Index
+          </div>
+          <div className={`text-xl sm:text-2xl font-extrabold tabular-nums tracking-tight ${fngColorClass}`}>
+            {typeof fngScore === 'number' ? `${fngScore} / 100` : '-- / 100'}
+          </div>
+          <div className="text-[11px] font-semibold text-slate-400 truncate">
+            {fngLabel}
+          </div>
+        </button>
+
+        {/* Market Sentiment */}
+        <button
+          type="button"
+          onClick={() => onSelectTab('technical-analysis')}
+          className="text-left rounded-[22px] bg-[#0D1424] hover:bg-[#121C32] border border-slate-800/80 hover:border-slate-700 p-4 sm:p-5 transition-all cursor-pointer space-y-1.5"
+        >
+          <div className="text-xs sm:text-sm font-medium text-slate-400 truncate">
+            Market Sentiment
+          </div>
+          <div
+            className={`text-xl sm:text-2xl font-extrabold tabular-nums tracking-tight ${
+              marketSentiment.isBullish ? 'text-sky-400' : 'text-rose-400'
+            }`}
+          >
+            {marketSentiment.label}
+          </div>
+          <div className="text-[11px] font-semibold text-slate-400 tabular-nums truncate">
+            {marketSentiment.gainers} Green · {marketSentiment.losers} Red
+          </div>
+        </button>
+
+        {/* Live Signals Summary (links to Signals feature) */}
+        <button
+          type="button"
+          onClick={() => onSelectTab('signal-center')}
+          className="hidden lg:block text-left rounded-[22px] bg-[#0D1424] hover:bg-[#121C32] border border-slate-800/80 hover:border-slate-700 p-4 sm:p-5 transition-all cursor-pointer space-y-1.5"
+        >
+          <div className="text-xs sm:text-sm font-medium text-slate-400 truncate">
+            Active VIP Signals
+          </div>
+          <div className="text-xl sm:text-2xl font-extrabold tabular-nums tracking-tight text-emerald-400">
+            {signalCount} Live
+          </div>
+          <div className="text-[11px] font-semibold text-slate-400 tabular-nums truncate">
+            Win Rate {winRate}% · {rtStats.tickLatencyMs}ms
+          </div>
+        </button>
+
+        {/* BTC Dominance (links to News & Macro feature) */}
+        <button
+          type="button"
+          onClick={() => onSelectTab('news')}
+          className="hidden lg:block text-left rounded-[22px] bg-[#0D1424] hover:bg-[#121C32] border border-slate-800/80 hover:border-slate-700 p-4 sm:p-5 transition-all cursor-pointer space-y-1.5"
+        >
+          <div className="text-xs sm:text-sm font-medium text-slate-400 truncate">
+            BTC Dominance
+          </div>
+          <div className="text-xl sm:text-2xl font-extrabold tabular-nums tracking-tight text-indigo-400">
+            {newsSentinel?.globalMarket
+              ? `${newsSentinel.globalMarket.btcDominancePct.toFixed(1)}%`
+              : '--%'}
+          </div>
+          <div className="text-[11px] font-semibold text-slate-400 truncate">
+            {newsSentinel?.globalMarket?.regime || 'Syncing global regime...'}
+          </div>
+        </button>
+      </section>
+    </main>
+  );
+};

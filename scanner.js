@@ -1,0 +1,883 @@
+/**
+ * Asraful Crypto Signal — 24/7 Dual-Channel Cloud Market Scanner (Node.js ES Module)
+ *
+ * 1. Scans Top 36 high-liquidity Binance Futures USDT pairs on 15m + 1H timeframes.
+ * 2. Computes 1.4x ATR Structural Stop-Loss, Analysis-Based Auto-Leverage (3x–20x, ~6% ROI risk),
+ *    and Exact +10% ROI TP1 target (10 / Leverage).
+ * 3. For every qualified signal:
+ *    a) Saves directly into Firebase Firestore (`signals` collection) so Signals & Portfolio stay synced.
+ *    b) Sends formatted HTML alert to Telegram (`TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`).
+ *    c) Sends high-priority Mobile Push Notification (`sendEachForMulticast`) with sound & vibration
+ *       to all enabled registration tokens in Firestore (`device_tokens` collection).
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { initializeApp, cert, getApps, getApp } from 'firebase-admin/app';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getMessaging } from 'firebase-admin/messaging';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
+const FIREBASE_SERVICE_ACCOUNT_RAW = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+
+const TOP_PAIRS_LIMIT = 36;
+const TIMEFRAMES = ['15m', '1h'];
+const MIN_CONFIDENCE_HIGH_PROB = 66;
+const MIN_CONFIDENCE_SNIPER = 75;
+const HIGH_PROB_VOL_SPIKE = 1.4;
+const MAX_ALERTS_PER_RUN = 3;
+
+const BLOCKED_BASE_ASSETS = new Set([
+  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'AEUR', 'EUR', 'GBP', 'PAXG', 'XAUT',
+]);
+
+function loadAppletFirebaseConfig() {
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    }
+  } catch (err) {
+    console.warn(`Unable to read firebase-applet-config.json: ${err.message}`);
+  }
+  return {};
+}
+
+function parseServiceAccount(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    try {
+      const decoded = Buffer.from(raw, 'base64').toString('utf8');
+      return JSON.parse(decoded);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function initFirebaseAdmin() {
+  if (!FIREBASE_SERVICE_ACCOUNT_RAW) {
+    console.warn('FIREBASE_SERVICE_ACCOUNT is not set — Firestore sync & FCM Mobile Push will be skipped.');
+    return { db: null, messaging: null };
+  }
+
+  const serviceAccount = parseServiceAccount(FIREBASE_SERVICE_ACCOUNT_RAW);
+  if (!serviceAccount || !serviceAccount.project_id) {
+    console.warn('FIREBASE_SERVICE_ACCOUNT is invalid JSON — Firestore sync & FCM Mobile Push skipped.');
+    return { db: null, messaging: null };
+  }
+
+  const appletConfig = loadAppletFirebaseConfig();
+  const projectId = serviceAccount.project_id || appletConfig.projectId;
+  const databaseId = (process.env.FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '').trim();
+
+  const app = getApps().length
+    ? getApp()
+    : initializeApp({
+        credential: cert(serviceAccount),
+        projectId,
+      });
+
+  // CRITICAL: Bind to the provisioned Enterprise Firestore databaseId when present
+  const db =
+    databaseId && databaseId !== '(default)'
+      ? getFirestore(app, databaseId)
+      : getFirestore(app);
+  const messaging = getMessaging(app);
+
+  return { db, messaging };
+}
+
+function isValidFuturesUsdtPair(symbol) {
+  if (!symbol || !symbol.endsWith('USDT')) return false;
+  if (/(UP|DOWN|BEAR|BULL)USDT$/.test(symbol)) return false;
+  const base = symbol.slice(0, -4);
+  if (BLOCKED_BASE_ASSETS.has(base)) return false;
+  return /^[A-Z0-9]{2,14}USDT$/.test(symbol);
+}
+
+function formatPrice(price) {
+  if (!Number.isFinite(price) || price <= 0) return '0.00';
+  if (price >= 1000) return price.toFixed(2);
+  if (price >= 10) return price.toFixed(3);
+  if (price >= 1) return price.toFixed(4);
+  if (price >= 0.05) return price.toFixed(5);
+  return price.toFixed(6);
+}
+
+function roundPrice(price) {
+  return Number(formatPrice(price));
+}
+
+function formatBangladeshTime(ts = Date.now()) {
+  try {
+    const datePart = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Dhaka',
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+    }).format(new Date(ts));
+    const timePart = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Dhaka',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }).format(new Date(ts));
+    return `${datePart} • ${timePart} (BST / UTC+6)`;
+  } catch {
+    const bstDate = new Date(ts + 6 * 3600 * 1000);
+    return `${bstDate.toISOString().replace('T', ' ').slice(0, 19)} (BST / UTC+6)`;
+  }
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 9000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'AsrafulCryptoSignalCloudScanner/2.0' },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchTopLiquidUsdtPairs() {
+  try {
+    const data = await fetchJsonWithTimeout('https://fapi.binance.com/fapi/v1/ticker/24hr');
+    if (Array.isArray(data) && data.length > 0) {
+      const pairs = data
+        .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.quoteVolume) > 5_000_000)
+        .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+        .slice(0, TOP_PAIRS_LIMIT)
+        .map((t) => ({
+          symbol: t.symbol,
+          lastPrice: Number(t.lastPrice),
+          quoteVolume: Number(t.quoteVolume),
+          priceChangePct: Number(t.priceChangePercent),
+          source: 'Binance Futures',
+        }));
+      if (pairs.length >= 20) return pairs;
+    }
+  } catch (err) {
+    console.warn(`Binance Futures ticker fetch failed (${err.message}), trying Bybit V5 fallback...`);
+  }
+
+  try {
+    const bybit = await fetchJsonWithTimeout('https://api.bybit.com/v5/market/tickers?category=linear');
+    const list = bybit?.result?.list;
+    if (Array.isArray(list) && list.length > 0) {
+      return list
+        .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.turnover24h) > 3_000_000)
+        .sort((a, b) => Number(b.turnover24h) - Number(a.turnover24h))
+        .slice(0, TOP_PAIRS_LIMIT)
+        .map((t) => ({
+          symbol: t.symbol,
+          lastPrice: Number(t.lastPrice),
+          quoteVolume: Number(t.turnover24h),
+          priceChangePct: Number(t.price24hPcnt) * 100,
+          source: 'Bybit V5',
+        }));
+    }
+  } catch (err) {
+    console.warn(`Bybit V5 fallback failed (${err.message}), trying Binance Spot...`);
+  }
+
+  const spot = await fetchJsonWithTimeout('https://api.binance.com/api/v3/ticker/24hr');
+  if (!Array.isArray(spot)) return [];
+  return spot
+    .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.quoteVolume) > 5_000_000)
+    .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+    .slice(0, TOP_PAIRS_LIMIT)
+    .map((t) => ({
+      symbol: t.symbol,
+      lastPrice: Number(t.lastPrice),
+      quoteVolume: Number(t.quoteVolume),
+      priceChangePct: Number(t.priceChangePercent),
+      source: 'Binance Spot',
+    }));
+}
+
+async function fetchCandles(symbol, interval, limit = 220) {
+  try {
+    const rows = await fetchJsonWithTimeout(
+      `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`
+    );
+    if (Array.isArray(rows) && rows.length >= 60) {
+      return rows.map((k) => ({
+        time: Number(k[0]),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5]),
+      }));
+    }
+  } catch {
+    // fallback below
+  }
+
+  const bybitTf = interval === '1h' ? '60' : '15';
+  try {
+    const res = await fetchJsonWithTimeout(
+      `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitTf}&limit=${limit}`
+    );
+    const list = res?.result?.list;
+    if (Array.isArray(list) && list.length >= 60) {
+      return list
+        .slice()
+        .reverse()
+        .map((k) => ({
+          time: Number(k[0]),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+          volume: Number(k[5]),
+        }));
+    }
+  } catch {
+    // fallback below
+  }
+
+  try {
+    const base = symbol.replace(/USDT$/, '');
+    const okxInst = `${base}-USDT-SWAP`;
+    const okxBar = interval === '1h' ? '1H' : '15m';
+    const res = await fetchJsonWithTimeout(
+      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInst)}&bar=${okxBar}&limit=${Math.min(limit, 200)}`
+    );
+    const rows = res?.data;
+    if (Array.isArray(rows) && rows.length >= 60) {
+      return rows
+        .slice()
+        .reverse()
+        .map((k) => ({
+          time: Number(k[0]),
+          open: Number(k[1]),
+          high: Number(k[2]),
+          low: Number(k[3]),
+          close: Number(k[4]),
+          volume: Number(k[5]),
+        }));
+    }
+  } catch {
+    return [];
+  }
+
+  return [];
+}
+
+function calcEmaSeries(values, period) {
+  if (!values.length) return [];
+  const k = 2 / (period + 1);
+  const out = new Array(values.length).fill(values[0]);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+    out[i] = ema;
+  }
+  return out;
+}
+
+function calcWilderRsi(closes, period = 14) {
+  if (closes.length <= period) return 50;
+  let gainSum = 0;
+  let lossSum = 0;
+  for (let i = 1; i <= period; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) gainSum += diff;
+    else lossSum += Math.abs(diff);
+  }
+  let avgGain = gainSum / period;
+  let avgLoss = lossSum / period;
+  for (let i = period + 1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? Math.abs(diff) : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
+  if (avgLoss === 0) return 100;
+  const rs = avgGain / avgLoss;
+  return 100 - 100 / (1 + rs);
+}
+
+function calcWilderAtrAndAdx(candles, period = 14) {
+  const n = candles.length;
+  if (n < period * 2) return { atr14: 0, adx14: 0, plusDi: 0, minusDi: 0 };
+
+  const tr = [];
+  const plusDm = [];
+  const minusDm = [];
+  for (let i = 1; i < n; i++) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const highDiff = cur.high - prev.high;
+    const lowDiff = prev.low - cur.low;
+    tr.push(Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close)));
+    plusDm.push(highDiff > lowDiff && highDiff > 0 ? highDiff : 0);
+    minusDm.push(lowDiff > highDiff && lowDiff > 0 ? lowDiff : 0);
+  }
+
+  let atr = tr.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  let smoothPlus = plusDm.slice(0, period).reduce((a, b) => a + b, 0);
+  let smoothMinus = minusDm.slice(0, period).reduce((a, b) => a + b, 0);
+  let smoothTr = tr.slice(0, period).reduce((a, b) => a + b, 0);
+
+  const dxList = [];
+  let lastPlusDi = 0;
+  let lastMinusDi = 0;
+
+  for (let i = period; i < tr.length; i++) {
+    atr = (atr * (period - 1) + tr[i]) / period;
+    smoothTr = smoothTr - smoothTr / period + tr[i];
+    smoothPlus = smoothPlus - smoothPlus / period + plusDm[i];
+    smoothMinus = smoothMinus - smoothMinus / period + minusDm[i];
+
+    const plusDi = smoothTr > 0 ? (smoothPlus / smoothTr) * 100 : 0;
+    const minusDi = smoothTr > 0 ? (smoothMinus / smoothTr) * 100 : 0;
+    lastPlusDi = plusDi;
+    lastMinusDi = minusDi;
+    const sum = plusDi + minusDi;
+    dxList.push(sum > 0 ? (Math.abs(plusDi - minusDi) / sum) * 100 : 0);
+  }
+
+  let adx14 = dxList.slice(0, period).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(period, dxList.length));
+  for (let i = period; i < dxList.length; i++) {
+    adx14 = (adx14 * (period - 1) + dxList[i]) / period;
+  }
+
+  return { atr14: atr, adx14, plusDi: lastPlusDi, minusDi: lastMinusDi };
+}
+
+function analyzeCandles(candles) {
+  if (!candles || candles.length < 65) return null;
+  const closed = candles.slice(0, -1);
+  const closes = closed.map((c) => c.close);
+  const n = closed.length;
+  const last = closed[n - 1];
+  const prev = closed[n - 2];
+
+  const ema9Arr = calcEmaSeries(closes, 9);
+  const ema20Arr = calcEmaSeries(closes, 20);
+  const ema21Arr = calcEmaSeries(closes, 21);
+  const ema50Arr = calcEmaSeries(closes, 50);
+  const ema200Arr = calcEmaSeries(closes, Math.min(200, n));
+
+  const ema20 = ema20Arr[n - 1];
+  const ema50 = ema50Arr[n - 1];
+  const ema200 = ema200Arr[n - 1];
+
+  const emaCrossLookback = Math.min(6, n - 2);
+  let emaCrossBull = false;
+  let emaCrossBear = false;
+  for (let i = n - emaCrossLookback; i < n; i++) {
+    if (ema9Arr[i - 1] <= ema21Arr[i - 1] && ema9Arr[i] > ema21Arr[i]) emaCrossBull = true;
+    if (ema9Arr[i - 1] >= ema21Arr[i - 1] && ema9Arr[i] < ema21Arr[i]) emaCrossBear = true;
+    if (ema20Arr[i - 1] <= ema50Arr[i - 1] && ema20Arr[i] > ema50Arr[i]) emaCrossBull = true;
+    if (ema20Arr[i - 1] >= ema50Arr[i - 1] && ema20Arr[i] < ema50Arr[i]) emaCrossBear = true;
+  }
+
+  const rsi14 = calcWilderRsi(closes, 14);
+  const prevRsi14 = calcWilderRsi(closes.slice(0, -1), 14);
+
+  const ema12 = calcEmaSeries(closes, 12);
+  const ema26 = calcEmaSeries(closes, 26);
+  const macdLine = closes.map((_, i) => ema12[i] - ema26[i]);
+  const signalLine = calcEmaSeries(macdLine, 9);
+  const macdCur = macdLine[n - 1];
+  const macdSig = signalLine[n - 1];
+  const macdHist = macdCur - macdSig;
+  const prevMacdHist = macdLine[n - 2] - signalLine[n - 2];
+
+  const { atr14, adx14, plusDi, minusDi } = calcWilderAtrAndAdx(closed, 14);
+  if (!Number.isFinite(atr14) || atr14 <= 0) return null;
+
+  const vwapSlice = closed.slice(-24);
+  let pvSum = 0;
+  let volSum = 0;
+  for (const bar of vwapSlice) {
+    const tp = (bar.high + bar.low + bar.close) / 3;
+    pvSum += tp * bar.volume;
+    volSum += bar.volume;
+  }
+  const vwap = volSum > 0 ? pvSum / volSum : last.close;
+  const vol20Slice = closed.slice(-21, -1);
+  const avgVol20 = vol20Slice.reduce((s, c) => s + c.volume, 0) / Math.max(1, vol20Slice.length);
+  const volumeRatio = avgVol20 > 0 ? last.volume / avgVol20 : 1;
+
+  const prev10 = closed.slice(-11, -1);
+  const prev10High = Math.max(...prev10.map((c) => c.high));
+  const prev10Low = Math.min(...prev10.map((c) => c.low));
+
+  const bullPillars = [
+    (last.close > ema20 && ema20 > ema50) || emaCrossBull || (last.close > ema50 && ema50 > ema200),
+    (rsi14 >= 44 && rsi14 <= 70 && rsi14 >= prevRsi14 - 1.5) || (rsi14 <= 40 && rsi14 > prevRsi14),
+    macdCur > macdSig || (macdHist > prevMacdHist && macdHist > -Math.abs(macdCur) * 0.2),
+    adx14 >= 18 && plusDi >= minusDi,
+    last.close >= vwap && volumeRatio >= 1.05,
+    last.close > prev10High * 0.998 || (last.close > prev.high && last.low >= prev10Low),
+  ];
+
+  const bearPillars = [
+    (last.close < ema20 && ema20 < ema50) || emaCrossBear || (last.close < ema50 && ema50 < ema200),
+    (rsi14 >= 30 && rsi14 <= 56 && rsi14 <= prevRsi14 + 1.5) || (rsi14 >= 60 && rsi14 < prevRsi14),
+    macdCur < macdSig || (macdHist < prevMacdHist && macdHist < Math.abs(macdCur) * 0.2),
+    adx14 >= 18 && minusDi >= plusDi,
+    last.close <= vwap && volumeRatio >= 1.05,
+    last.close < prev10Low * 1.002 || (last.close < prev.low && last.high <= prev10High),
+  ];
+
+  const bullCount = bullPillars.filter(Boolean).length;
+  const bearCount = bearPillars.filter(Boolean).length;
+  const direction = bullCount >= bearCount ? 'LONG' : 'SHORT';
+  const passedCount = direction === 'LONG' ? bullCount : bearCount;
+
+  let score = Math.round((passedCount / 6) * 76);
+  if (adx14 >= 24) score += 6;
+  else if (adx14 >= 18) score += 3;
+  if (volumeRatio >= 1.6) score += 8;
+  else if (volumeRatio >= HIGH_PROB_VOL_SPIKE) score += 5;
+  if ((direction === 'LONG' && emaCrossBull) || (direction === 'SHORT' && emaCrossBear)) score += 4;
+  if ((direction === 'LONG' && last.close > ema200) || (direction === 'SHORT' && last.close < ema200)) score += 3;
+  score = Math.min(96, Math.max(0, score));
+
+  return {
+    direction,
+    passedCount,
+    confidence: score,
+    closePrice: last.close,
+    atr14,
+    adx14,
+    rsi14,
+    volumeRatio,
+    emaCrossBull,
+    emaCrossBear,
+    aboveVwap: last.close >= vwap,
+  };
+}
+
+function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf }) {
+  const entryPrice = pair.lastPrice > 0 ? pair.lastPrice : evalPrimary.closePrice;
+  const isLong = evalPrimary.direction === 'LONG';
+
+  const htfMatches = !evalHtf || evalHtf.direction === evalPrimary.direction;
+  const isSniper =
+    evalPrimary.confidence >= MIN_CONFIDENCE_SNIPER &&
+    evalPrimary.passedCount >= 5 &&
+    htfMatches;
+  const isHighProb =
+    evalPrimary.confidence >= MIN_CONFIDENCE_HIGH_PROB &&
+    evalPrimary.passedCount >= 4 &&
+    evalPrimary.volumeRatio > HIGH_PROB_VOL_SPIKE;
+
+  if (!isSniper && !isHighProb) return null;
+
+  const tier = isSniper ? 'SNIPER' : 'HIGH_PROBABILITY';
+
+  // 1. Structural Stop-Loss (1.4x ATR)
+  const slDist = evalPrimary.atr14 * 1.4;
+  const rawSl = isLong ? Math.max(0.00001, entryPrice - slDist) : entryPrice + slDist;
+  const stopLoss = roundPrice(rawSl);
+  const slDistancePct = Math.max(0.1, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
+
+  // 2. Analysis-Based Auto-Leverage: Math.round(6 / SL_Distance_%), clamped 3x–20x
+  const leverage = Math.min(20, Math.max(3, Math.round(6 / slDistancePct)));
+  const slRoiPct = -(slDistancePct * leverage);
+
+  // 3. Exact +10% ROI Target (TP1): TP1_Distance_% = 10 / Leverage
+  const tp1DistancePct = 10 / leverage;
+  const rawTp1 = isLong
+    ? entryPrice * (1 + tp1DistancePct / 100)
+    : Math.max(0.00001, entryPrice * (1 - tp1DistancePct / 100));
+  const tp1 = roundPrice(rawTp1);
+  const tp1MovePct = (Math.abs(tp1 - entryPrice) / entryPrice) * 100;
+  const tp1RoiPct = Math.max(10.0, tp1MovePct * leverage);
+
+  const tp2 = roundPrice(
+    isLong
+      ? entryPrice * (1 + (tp1DistancePct * 1.5) / 100)
+      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 1.5) / 100))
+  );
+  const tp3 = roundPrice(
+    isLong
+      ? entryPrice * (1 + (tp1DistancePct * 2.2) / 100)
+      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 2.2) / 100))
+  );
+
+  const nowMs = Date.now();
+  const bucket30m = Math.floor(nowMs / (30 * 60 * 1000));
+  const signalId = `cloud_${pair.symbol}_${evalPrimary.direction}_${bucket30m}`;
+
+  return {
+    id: signalId,
+    symbol: pair.symbol,
+    source: pair.source,
+    timeframe: timeframe.toUpperCase(),
+    direction: evalPrimary.direction,
+    tier,
+    confidence: evalPrimary.confidence,
+    passedCount: evalPrimary.passedCount,
+    volumeRatio: evalPrimary.volumeRatio,
+    adx14: evalPrimary.adx14,
+    rsi14: evalPrimary.rsi14,
+    entryPrice: roundPrice(entryPrice),
+    leverage,
+    tp1,
+    tp1MovePct,
+    tp1RoiPct,
+    tp2,
+    tp3,
+    stopLoss,
+    slDistancePct,
+    slRoiPct,
+    createdAtMs: nowMs,
+    bstTime: formatBangladeshTime(nowMs),
+  };
+}
+
+function formatTelegramHtml(sig) {
+  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+  const tierLine = sig.tier === 'SNIPER' ? '⚡ SNIPER (MTF)' : '🎯 HIGH-PROB (66%+ Vol)';
+  const dirIcon = sig.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+
+  return (
+    `<b>Asraful Crypto Signal — 24/7 Cloud Scanner</b>\n` +
+    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${tierLine})\n` +
+    `${dirIcon} | Confidence : <b>${sig.confidence}%</b> (${sig.passedCount}/6 Pillars)\n` +
+    `⚡ Auto-Leverage : <b>Cross ${sig.leverage}x</b> (~6% ROI Risk)\n\n` +
+    `★ Entry : <code>$${formatPrice(sig.entryPrice)}</code>\n` +
+    `🎯 TP1 (+${sig.tp1RoiPct.toFixed(1)}% ROI) : <code>$${formatPrice(sig.tp1)}</code> (+${sig.tp1MovePct.toFixed(2)}%)\n` +
+    `📈 TP2 : <code>$${formatPrice(sig.tp2)}</code> | TP3 : <code>$${formatPrice(sig.tp3)}</code>\n` +
+    `🔥 Structural SL (1.4x ATR) : <code>$${formatPrice(sig.stopLoss)}</code> (-${sig.slDistancePct.toFixed(2)}% | ${sig.slRoiPct.toFixed(1)}% ROI)\n\n` +
+    `📊 RSI(14): ${sig.rsi14.toFixed(1)} • ADX(14): ${sig.adx14.toFixed(1)} • Vol: ${sig.volumeRatio.toFixed(2)}x\n` +
+    `🕒 Time : ${sig.bstTime}\n` +
+    `🔗 <a href="https://www.binance.com/en/futures/${sig.symbol}">Trade ${pairLabel} on Binance Futures</a>`
+  );
+}
+
+async function sendTelegramAlert(htmlMessage) {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+    console.warn('Skipping Telegram broadcast: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set.');
+    return { sent: false, reason: 'MISSING_ENV' };
+  }
+  const url = `https://api.telegram.org/bot${encodeURIComponent(TELEGRAM_BOT_TOKEN)}/sendMessage`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: TELEGRAM_CHAT_ID,
+      text: htmlMessage,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.description || `Telegram HTTP ${res.status}`);
+  }
+  return { sent: true, messageId: data.result?.message_id };
+}
+
+async function saveSignalToFirestore(db, sig, telegramStatus) {
+  if (!db) return { saved: false, skipped: true };
+
+  const docRef = db.collection('signals').doc(sig.id);
+  const existing = await docRef.get();
+  if (existing.exists) {
+    console.log(`   Firestore signal ${sig.id} already exists (30m dedup active).`);
+    return { saved: true, alreadyExists: true };
+  }
+
+  const rrRatio = `1:${(sig.tp1RoiPct / Math.max(1, Math.abs(sig.slRoiPct))).toFixed(2)}`;
+  const smcReason =
+    `${sig.tier === 'SNIPER' ? 'Sniper MTF' : 'High-Prob Vol'} (${sig.passedCount}/6 Pillars • ` +
+    `RSI ${sig.rsi14.toFixed(1)} • ADX ${sig.adx14.toFixed(1)} • Vol ${sig.volumeRatio.toFixed(2)}x)`;
+
+  await docRef.set({
+    id: sig.id,
+    symbol: sig.symbol,
+    direction: sig.direction,
+    timeframe: sig.timeframe,
+    exchange: sig.source || 'Binance Futures',
+    confidence: Math.round(sig.confidence),
+    entryPrice: sig.entryPrice,
+    recommendedLeverage: sig.leverage,
+    marginMode: 'CROSS',
+    stopLoss: sig.stopLoss,
+    tp1: sig.tp1,
+    tp2: sig.tp2,
+    tp3: sig.tp3,
+    slDistancePct: Number(sig.slDistancePct.toFixed(2)),
+    tp1RoiPct: Number(sig.tp1RoiPct.toFixed(1)),
+    riskRewardRatio: rrRatio,
+    signalTier: sig.tier,
+    signalStatus: 'ACTIVE',
+    telegramStatus,
+    source: 'CLOUD_SCANNER',
+    smcReason: smcReason.slice(0, 250),
+    formattedDhakaTime: sig.bstTime.slice(0, 90),
+    ownerId: 'cloud_scanner_bot',
+    sharedFeed: true,
+    slTrailedToBreakeven: false,
+    createdAtMs: sig.createdAtMs,
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  return { saved: true, alreadyExists: false };
+}
+
+async function fetchActiveDeviceTokens(db) {
+  if (!db) return [];
+  const snap = await db.collection('device_tokens').where('enabled', '==', true).get();
+  const entries = [];
+  snap.forEach((docSnap) => {
+    const data = docSnap.data();
+    if (data && typeof data.token === 'string' && data.token.length >= 20) {
+      entries.push({ docId: docSnap.id, token: data.token });
+    }
+  });
+  return entries;
+}
+
+async function sendMobilePushNotifications(db, messaging, sig, tokenEntries) {
+  if (!messaging || !tokenEntries.length) {
+    return { sentCount: 0, failureCount: 0 };
+  }
+
+  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+  const dirIcon = sig.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+  const title = `${dirIcon} ${pairLabel} (${sig.leverage}x · +10% ROI Target)`;
+  const body =
+    `Entry $${formatPrice(sig.entryPrice)} • TP1 $${formatPrice(sig.tp1)} (+${sig.tp1RoiPct.toFixed(1)}% ROI) • ` +
+    `SL $${formatPrice(sig.stopLoss)} • Conf ${sig.confidence}%`;
+
+  let sentCount = 0;
+  let failureCount = 0;
+
+  // FCM sendEachForMulticast supports up to 500 tokens per batch
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < tokenEntries.length; i += CHUNK_SIZE) {
+    const chunk = tokenEntries.slice(i, i + CHUNK_SIZE);
+    const response = await messaging.sendEachForMulticast({
+      tokens: chunk.map((entry) => entry.token),
+      notification: {
+        title,
+        body,
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          sound: 'default',
+          channelId: 'crypto_signals_high',
+          defaultVibrateTimings: false,
+          vibrateTimingsMillis: [250, 100, 250, 100, 250],
+        },
+      },
+      apns: {
+        headers: {
+          'apns-priority': '10',
+        },
+        payload: {
+          aps: {
+            sound: 'default',
+            badge: 1,
+            'content-available': 1,
+          },
+        },
+      },
+      webpush: {
+        headers: {
+          Urgency: 'high',
+          TTL: '900',
+        },
+        notification: {
+          title,
+          body,
+          icon: '/favicon.ico',
+          badge: '/favicon.ico',
+          vibrate: [250, 100, 250, 100, 250],
+          requireInteraction: true,
+          renotify: true,
+          tag: sig.id,
+        },
+        fcmOptions: {
+          link: '/',
+        },
+      },
+      data: {
+        signalId: sig.id,
+        symbol: sig.symbol,
+        direction: sig.direction,
+        timeframe: sig.timeframe,
+        confidence: String(sig.confidence),
+        leverage: String(sig.leverage),
+        entry: formatPrice(sig.entryPrice),
+        tp1: formatPrice(sig.tp1),
+        stopLoss: formatPrice(sig.stopLoss),
+        url: '/',
+      },
+    });
+
+    sentCount += response.successCount;
+    failureCount += response.failureCount;
+
+    // Disable expired/unregistered device tokens in Firestore so dead tokens don't accumulate
+    if (db && response.failureCount > 0) {
+      const staleUpdates = [];
+      response.responses.forEach((resp, idx) => {
+        if (!resp.success) {
+          const code = resp.error?.code || '';
+          if (
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token'
+          ) {
+            staleUpdates.push(
+              db
+                .collection('device_tokens')
+                .doc(chunk[idx].docId)
+                .update({ enabled: false, updatedAt: FieldValue.serverTimestamp() })
+                .catch(() => {})
+            );
+          }
+        }
+      });
+      if (staleUpdates.length) await Promise.all(staleUpdates);
+    }
+  }
+
+  return { sentCount, failureCount };
+}
+
+async function runCloudScan() {
+  console.log(`[${formatBangladeshTime()}] Starting 24/7 Dual-Channel Cloud Scan...`);
+  const { db, messaging } = initFirebaseAdmin();
+
+  const [pairs, deviceTokens] = await Promise.all([
+    fetchTopLiquidUsdtPairs(),
+    fetchActiveDeviceTokens(db).catch((err) => {
+      console.warn(`Failed to load device_tokens from Firestore: ${err.message}`);
+      return [];
+    }),
+  ]);
+
+  console.log(
+    `Discovered ${pairs.length} top liquid USDT futures pairs. Active mobile push devices: ${deviceTokens.length}.`
+  );
+
+  const qualified = [];
+
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
+    const batch = pairs.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (pair) => {
+        try {
+          const [candles15m, candles1h] = await Promise.all([
+            fetchCandles(pair.symbol, '15m', 220),
+            fetchCandles(pair.symbol, '1h', 220),
+          ]);
+          const eval15m = analyzeCandles(candles15m);
+          const eval1h = analyzeCandles(candles1h);
+
+          for (const tf of TIMEFRAMES) {
+            const evalPrimary = tf === '15m' ? eval15m : eval1h;
+            if (!evalPrimary) continue;
+            const evalHtf = tf === '15m' ? eval1h : null;
+            const pkg = buildSignalPackage({ pair, timeframe: tf, evalPrimary, evalHtf });
+            if (pkg) qualified.push(pkg);
+          }
+        } catch (err) {
+          console.warn(`Failed scanning ${pair.symbol}: ${err.message}`);
+        }
+      })
+    );
+  }
+
+  const bestBySymbol = new Map();
+  for (const sig of qualified) {
+    const existing = bestBySymbol.get(sig.symbol);
+    if (!existing) {
+      bestBySymbol.set(sig.symbol, sig);
+      continue;
+    }
+    const sigRank = (sig.tier === 'SNIPER' ? 1000 : 0) + sig.confidence * 10 + sig.adx14;
+    const exRank = (existing.tier === 'SNIPER' ? 1000 : 0) + existing.confidence * 10 + existing.adx14;
+    if (sigRank > exRank) bestBySymbol.set(sig.symbol, sig);
+  }
+
+  const topSignals = Array.from(bestBySymbol.values())
+    .sort((a, b) => {
+      const tierDiff = (b.tier === 'SNIPER' ? 1 : 0) - (a.tier === 'SNIPER' ? 1 : 0);
+      if (tierDiff !== 0) return tierDiff;
+      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+      return b.adx14 - a.adx14;
+    })
+    .slice(0, MAX_ALERTS_PER_RUN);
+
+  console.log(`Found ${bestBySymbol.size} qualified signal(s). Dispatching top ${topSignals.length}.`);
+
+  for (const sig of topSignals) {
+    const html = formatTelegramHtml(sig);
+    console.log(
+      `-> ${sig.symbol} [${sig.timeframe}] ${sig.direction} ${sig.confidence}% | Lev: ${sig.leverage}x | Entry: ${sig.entryPrice} | TP1: ${sig.tp1} (+10% ROI) | SL: ${sig.stopLoss}`
+    );
+
+    // 1. Send Telegram Alert
+    let telegramStatus = 'PENDING';
+    try {
+      const outcome = await sendTelegramAlert(html);
+      if (outcome.sent) {
+        telegramStatus = 'SENT';
+        console.log(`   Telegram sent (Message ID #${outcome.messageId})`);
+      }
+    } catch (err) {
+      telegramStatus = 'FAILED';
+      console.error(`   Telegram send failed for ${sig.symbol}: ${err.message}`);
+    }
+
+    // 2. Save Signal to Firestore (`signals` collection)
+    let isDuplicate = false;
+    try {
+      const fsRes = await saveSignalToFirestore(db, sig, telegramStatus);
+      if (fsRes.saved && !fsRes.alreadyExists) {
+        console.log(`   Saved signal ${sig.id} to Firestore.`);
+      } else if (fsRes.alreadyExists) {
+        isDuplicate = true;
+      }
+    } catch (err) {
+      console.error(`   Firestore save failed for ${sig.symbol}: ${err.message}`);
+    }
+
+    // 3. Send High-Priority Mobile Push Notification via FCM (`device_tokens`)
+    if (!isDuplicate && deviceTokens.length > 0) {
+      try {
+        const pushRes = await sendMobilePushNotifications(db, messaging, sig, deviceTokens);
+        console.log(
+          `   FCM Push dispatched: ${pushRes.sentCount} delivered, ${pushRes.failureCount} failed.`
+        );
+      } catch (err) {
+        console.error(`   FCM Push failed for ${sig.symbol}: ${err.message}`);
+      }
+    }
+  }
+
+  console.log(`[${formatBangladeshTime()}] 24/7 Dual-Channel Cloud Scan complete.`);
+}
+
+runCloudScan().catch((err) => {
+  console.error('Fatal cloud scanner error:', err);
+  process.exitCode = 1;
+});

@@ -1,0 +1,6 @@
+{
+  "name": "Asraful Crypto Signal Bot",
+  "description": "High-precision real-time cryptocurrency trading signal web application with multi-indicator confluence scoring, Binance live data, interactive charts, and Gemini AI analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

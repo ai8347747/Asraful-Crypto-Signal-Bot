@@ -1,0 +1,68 @@
+export interface IndicatorDefinition {
+  id: string;
+  name: string;
+  category:
+    | 'Trend & Moving Averages'
+    | 'Oscillators & Volatility'
+    | 'Volume, VPVR & Orderflow'
+    | 'SMC & Pivots'
+    | 'Confluence Checks'
+    | 'AI & Quantitative Suite';
+}
+
+export const ENABLED_INDICATORS_STORAGE_KEY = 'asraful_enabled_indicators_v1';
+
+export const CORE_INDICATOR_DEFINITIONS: IndicatorDefinition[] = [
+  // Trend & Moving Averages
+  { id: 'ema_ribbon', name: 'EMA Ribbon (20 / 50 / 200)', category: 'Trend & Moving Averages' },
+  { id: 'supertrend', name: 'Supertrend (10, 3)', category: 'Trend & Moving Averages' },
+  { id: 'adx_filter', name: 'ADX (14) Trend Strength (+DI / -DI)', category: 'Trend & Moving Averages' },
+  { id: 'ichimoku', name: 'Ichimoku Kumo Cloud & TK Cross', category: 'Trend & Moving Averages' },
+
+  // Oscillators & Volatility
+  { id: 'rsi_14', name: 'Relative Strength Index (RSI 14)', category: 'Oscillators & Volatility' },
+  { id: 'macd_12_26_9', name: 'MACD (12, 26, 9)', category: 'Oscillators & Volatility' },
+  { id: 'mfi_14', name: 'Money Flow Index (MFI 14)', category: 'Oscillators & Volatility' },
+  { id: 'rsi_macd_div', name: 'RSI / MACD Divergence Detector', category: 'Oscillators & Volatility' },
+  { id: 'ttm_squeeze', name: 'TTM Squeeze (BB 20,2 vs KC)', category: 'Oscillators & Volatility' },
+  { id: 'atr_sizing', name: 'Average True Range (ATR 14)', category: 'Oscillators & Volatility' },
+
+  // Volume, VPVR & Orderflow
+  { id: 'vwap_vol', name: 'Volume vs 20-SMA & Session VWAP', category: 'Volume, VPVR & Orderflow' },
+  { id: 'vpvr_profile', name: 'Volume Profile (VPVR POC / VAH / VAL)', category: 'Volume, VPVR & Orderflow' },
+  { id: 'cvd_obv', name: 'CVD / OBV Aggressive Flow', category: 'Volume, VPVR & Orderflow' },
+  { id: 'delta_river', name: 'Delta River Net Delta & Slope', category: 'Volume, VPVR & Orderflow' },
+  { id: 'footprint_imbalance', name: 'Footprint 300% Stacked Imbalance', category: 'Volume, VPVR & Orderflow' },
+  { id: 'footprint_absorption', name: 'Orderflow Absorption & Trapped Traders', category: 'Volume, VPVR & Orderflow' },
+
+  // SMC & Pivots
+  { id: 'smc_structure', name: 'SMC Market Structure (BOS / CHoCH)', category: 'SMC & Pivots' },
+  { id: 'smc_zones', name: 'SMC Order Blocks & Fair Value Gaps (FVG)', category: 'SMC & Pivots' },
+  { id: 'daily_weekly_pivots', name: 'Daily & Weekly Institutional Pivots', category: 'SMC & Pivots' },
+];
+
+export function loadEnabledIndicators(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(ENABLED_INDICATORS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, boolean>;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {};
+}
+
+export function saveEnabledIndicators(map: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(ENABLED_INDICATORS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function isIndicatorEnabled(map: Record<string, boolean>, id: string): boolean {
+  return map[id] !== false;
+}

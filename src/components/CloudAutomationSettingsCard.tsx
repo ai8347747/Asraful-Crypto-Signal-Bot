@@ -1,0 +1,451 @@
+import React, { useState } from 'react';
+import {
+  Send,
+  Cloud,
+  CheckCircle2,
+  AlertCircle,
+  Copy,
+  Check,
+  Eye,
+  EyeOff,
+  Terminal,
+  ShieldCheck,
+  Clock,
+  Smartphone,
+  BellRing,
+  KeyRound,
+  LogIn,
+  LogOut,
+} from 'lucide-react';
+import { TelegramTestResult } from '../utils/telegramLiveTest';
+
+export interface CloudAutomationSettingsCardProps {
+  botToken: string;
+  chatId: string;
+  onChangeBotToken: (val: string) => void;
+  onChangeChatId: (val: string) => void;
+  onSendTestAlert: () => Promise<void>;
+  onSaveCredentials?: () => void;
+  testStatus?: string | null;
+  testReport?: TelegramTestResult | null;
+  pushEnabled?: boolean;
+  pushLoading?: boolean;
+  pushStatusMessage?: string | null;
+  pushNeedsVapidKey?: boolean;
+  pushTokenPreview?: string;
+  vapidKey?: string;
+  onChangeVapidKey?: (val: string) => void;
+  onTogglePushNotifications?: () => Promise<void> | void;
+  firebaseUserEmail?: string | null;
+  onSignInGoogle?: () => Promise<void> | void;
+  onSignOutGoogle?: () => Promise<void> | void;
+}
+
+export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardProps> = ({
+  botToken,
+  chatId,
+  onChangeBotToken,
+  onChangeChatId,
+  onSendTestAlert,
+  onSaveCredentials,
+  testStatus,
+  testReport,
+  pushEnabled = false,
+  pushLoading = false,
+  pushStatusMessage,
+  pushNeedsVapidKey = false,
+  pushTokenPreview,
+  vapidKey = '',
+  onChangeVapidKey,
+  onTogglePushNotifications,
+  firebaseUserEmail,
+  onSignInGoogle,
+  onSignOutGoogle,
+}) => {
+  const [showToken, setShowToken] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const handleTestClick = async () => {
+    setIsTesting(true);
+    try {
+      await onSendTestAlert();
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleCopyText = (text: string, key: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedCmd(key);
+    setTimeout(() => setCopiedCmd(null), 1800);
+  };
+
+  const gitPushCommands = `git add .\ngit commit -m "Enable 24/7 Dual-Channel Push & Telegram Scanner"\ngit push origin main`;
+
+  return (
+    <div className="bg-[#151A23] border border-cyan-500/35 rounded-2xl p-5 sm:p-6 shadow-xl space-y-5 font-mono text-xs">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/20 to-emerald-500/20 border border-cyan-500/40 flex items-center justify-center text-cyan-400 shrink-0">
+            <Cloud className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 className="text-sm sm:text-base font-extrabold text-white tracking-wide">
+              24/7 Mobile Push, Telegram &amp; Cloud Automation
+            </h3>
+            <p className="text-[11px] text-slate-400 font-sans">
+              Dual-channel alerts via GitHub Actions every 15 minutes (<code className="text-cyan-300">scanner.js</code>): saves signals to Firestore, sends Telegram HTML alerts, and pushes high-priority FCM notifications even when the browser is closed.
+            </p>
+          </div>
+        </div>
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold self-start sm:self-auto">
+          <Clock className="w-3 h-3" />
+          Every 15m (Cron)
+        </span>
+      </div>
+
+      {/* Mobile Push Notifications (FCM + Service Worker + Firestore) */}
+      <div className="bg-[#111621] border border-emerald-500/30 rounded-xl p-4 space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Smartphone className="w-4 h-4 text-emerald-400" />
+              <span className="text-xs font-bold text-white uppercase tracking-wider">
+                24/7 Mobile Push Notifications (FCM)
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                  pushEnabled
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
+                {pushEnabled ? 'ACTIVE IN FIRESTORE' : 'OFF'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 font-sans">
+              Registers this device&apos;s FCM token into Firestore (<code className="text-cyan-300">device_tokens</code>) and listens in background via <code className="text-cyan-300">/firebase-messaging-sw.js</code>.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {firebaseUserEmail ? (
+              <div className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#0B1019] border border-slate-700 text-[10px] text-slate-300">
+                <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                <span className="truncate max-w-[150px]">{firebaseUserEmail}</span>
+                {onSignOutGoogle && (
+                  <button
+                    type="button"
+                    onClick={() => onSignOutGoogle()}
+                    className="text-slate-400 hover:text-white cursor-pointer"
+                    title="Sign out Google Sync"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              onSignInGoogle && (
+                <button
+                  type="button"
+                  onClick={() => onSignInGoogle()}
+                  className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Sign in with Google</span>
+                </button>
+              )
+            )}
+
+            {onTogglePushNotifications && (
+              <button
+                type="button"
+                disabled={pushLoading}
+                onClick={() => onTogglePushNotifications()}
+                className={`px-4 py-2 rounded-xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer disabled:opacity-60 ${
+                  pushEnabled
+                    ? 'bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-400/50 text-emerald-200'
+                    : 'bg-gradient-to-r from-emerald-600 to-cyan-600 hover:brightness-110 text-white shadow-lg shadow-emerald-600/20'
+                }`}
+              >
+                <BellRing className="w-3.5 h-3.5" />
+                <span>
+                  {pushLoading
+                    ? 'Configuring Push...'
+                    : pushEnabled
+                    ? '24/7 Mobile Push Enabled (Click to Pause)'
+                    : 'Enable 24/7 Mobile Push Notifications'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {(pushNeedsVapidKey || vapidKey) && onChangeVapidKey && (
+          <div>
+            <label className="text-[11px] text-slate-300 block mb-1 font-semibold flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+              <span>Firebase Web Push VAPID Public Key (Optional if default fails)</span>
+            </label>
+            <input
+              type="text"
+              placeholder="Paste Key pair from Firebase Console → Project Settings → Cloud Messaging → Web Push certificates"
+              value={vapidKey}
+              onChange={(e) => onChangeVapidKey(e.target.value)}
+              className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-emerald-500 text-[11px]"
+            />
+          </div>
+        )}
+
+        {pushTokenPreview && pushEnabled && (
+          <div className="text-[10.5px] text-slate-400 font-mono bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+            <span className="truncate">
+              Saved FCM Token: <span className="text-emerald-300">{pushTokenPreview.slice(0, 28)}...{pushTokenPreview.slice(-10)}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => handleCopyText(pushTokenPreview, 'fcm')}
+              className="text-slate-400 hover:text-white shrink-0 cursor-pointer"
+            >
+              {copiedCmd === 'fcm' ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+        )}
+
+        {pushStatusMessage && (
+          <div
+            className={`p-2.5 rounded-xl border text-[11px] flex items-start gap-2 ${
+              pushStatusMessage.toLowerCase().includes('fail') ||
+              pushStatusMessage.toLowerCase().includes('error') ||
+              pushStatusMessage.toLowerCase().includes('blocked') ||
+              pushStatusMessage.toLowerCase().includes('required')
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+            }`}
+          >
+            {pushStatusMessage.toLowerCase().includes('enabled') ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            )}
+            <span className="font-sans">{pushStatusMessage}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Telegram Bot Token & Chat ID Tester */}
+      <div className="bg-[#111621] border border-slate-800 rounded-xl p-4 space-y-3.5">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+            <Send className="w-3.5 h-3.5 text-emerald-400" />
+            Telegram Alert Credentials &amp; Live Tester
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+              botToken.trim() && chatId.trim()
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+            }`}
+          >
+            {botToken.trim() && chatId.trim() ? 'READY' : 'ENTER CREDENTIALS'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label className="text-[11px] text-slate-300 block mb-1 font-semibold">
+              TELEGRAM_BOT_TOKEN
+            </label>
+            <div className="relative">
+              <input
+                type={showToken ? 'text' : 'password'}
+                placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
+                value={botToken}
+                onChange={(e) => onChangeBotToken(e.target.value)}
+                className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white pr-9 focus:outline-none focus:border-cyan-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowToken(!showToken)}
+                className="absolute right-2.5 top-2 text-slate-400 hover:text-white cursor-pointer"
+                aria-label="Toggle Bot Token visibility"
+              >
+                {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="text-[11px] text-slate-300 block mb-1 font-semibold">
+              TELEGRAM_CHAT_ID
+            </label>
+            <input
+              type="text"
+              placeholder="-100123456789 or @your_channel"
+              value={chatId}
+              onChange={(e) => onChangeChatId(e.target.value)}
+              className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={handleTestClick}
+            disabled={isTesting}
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-emerald-600 hover:brightness-110 disabled:opacity-60 text-white font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-cyan-600/20 transition-all cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>{isTesting ? 'Sending Test Alert...' : 'Send Test Alert'}</span>
+          </button>
+
+          {onSaveCredentials && (
+            <button
+              type="button"
+              onClick={onSaveCredentials}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-xs transition-all cursor-pointer"
+            >
+              Save Bot Settings
+            </button>
+          )}
+        </div>
+
+        {testStatus && (
+          <div
+            className={`p-3 rounded-xl border text-[11px] space-y-1.5 ${
+              testStatus.startsWith('Error:') || testStatus.includes('FAILED')
+                ? 'bg-rose-500/15 border-rose-500/45 text-rose-300'
+                : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-200'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {testStatus.startsWith('Error:') || testStatus.includes('FAILED') ? (
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              )}
+              <span>{testStatus}</span>
+            </div>
+
+            {testReport && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800/80 text-[10px]">
+                <div>
+                  Token:{' '}
+                  <strong className={testReport.tokenVerified ? 'text-emerald-400' : 'text-rose-400'}>
+                    {testReport.tokenVerified ? 'PASS' : 'FAIL'}
+                  </strong>
+                </div>
+                <div>
+                  Chat ID:{' '}
+                  <strong className={testReport.chatIdVerified ? 'text-emerald-400' : 'text-rose-400'}>
+                    {testReport.chatIdVerified ? 'PASS' : 'FAIL'}
+                  </strong>
+                </div>
+                <div>
+                  Admin Post:{' '}
+                  <strong className={testReport.permissionsVerified ? 'text-emerald-400' : 'text-rose-400'}>
+                    {testReport.permissionsVerified ? 'PASS' : 'FAIL'}
+                  </strong>
+                </div>
+                <div>
+                  Status:{' '}
+                  <strong className={testReport.deliveryStatus === 'SUCCESS' ? 'text-emerald-400' : 'text-rose-400'}>
+                    {testReport.deliveryStatus}
+                  </strong>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Step-by-Step GitHub Actions Cloud Setup Instructions */}
+      <div className="bg-[#111621] border border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1.5">
+            <Terminal className="w-3.5 h-3.5" />
+            Step-by-Step GitHub Cloud Automation Guide
+          </span>
+          <span className="text-[10px] text-slate-400 font-sans">Runs free 24/7 even when browser is closed</span>
+        </div>
+
+        <ol className="space-y-2.5 text-[11px] font-sans text-slate-300 list-decimal list-inside">
+          <li>
+            <strong className="text-white">Push the repository to GitHub:</strong> Ensure{' '}
+            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">scanner.js</code>,{' '}
+            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">package.json</code>, and{' '}
+            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">.github/workflows/scanner.yml</code> are pushed to your GitHub repo.
+            <div className="mt-1.5 relative bg-[#0B1019] border border-slate-800 rounded-lg p-2.5 font-mono text-[10.5px] text-emerald-300 whitespace-pre">
+              {gitPushCommands}
+              <button
+                type="button"
+                onClick={() => handleCopyText(gitPushCommands, 'git')}
+                className="absolute right-2 top-2 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] flex items-center gap-1 cursor-pointer"
+              >
+                {copiedCmd === 'git' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                {copiedCmd === 'git' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </li>
+
+          <li>
+            <strong className="text-white">Add GitHub Repository Secrets:</strong> In GitHub open{' '}
+            <span className="text-cyan-300 font-semibold">Settings → Secrets and variables → Actions → New repository secret</span> and add:
+            <div className="mt-1.5 grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[10.5px]">
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-2.5 py-2 flex items-center justify-between">
+                <span className="text-amber-300 font-bold truncate">FIREBASE_SERVICE_ACCOUNT</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyText('FIREBASE_SERVICE_ACCOUNT', 'fsa')}
+                  className="text-slate-400 hover:text-white text-[10px] cursor-pointer ml-1"
+                >
+                  {copiedCmd === 'fsa' ? '✓' : 'Copy'}
+                </button>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-2.5 py-2 flex items-center justify-between">
+                <span className="text-amber-300 font-bold truncate">TELEGRAM_BOT_TOKEN</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyText('TELEGRAM_BOT_TOKEN', 'tok')}
+                  className="text-slate-400 hover:text-white text-[10px] cursor-pointer ml-1"
+                >
+                  {copiedCmd === 'tok' ? '✓' : 'Copy'}
+                </button>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-2.5 py-2 flex items-center justify-between">
+                <span className="text-amber-300 font-bold truncate">TELEGRAM_CHAT_ID</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyText('TELEGRAM_CHAT_ID', 'cid')}
+                  className="text-slate-400 hover:text-white text-[10px] cursor-pointer ml-1"
+                >
+                  {copiedCmd === 'cid' ? '✓' : 'Copy'}
+                </button>
+              </div>
+            </div>
+            <p className="mt-1.5 text-[10.5px] text-slate-400">
+              For <code className="text-amber-300 font-mono">FIREBASE_SERVICE_ACCOUNT</code>, paste the full JSON key downloaded from Firebase Console → Project Settings → Service Accounts → Generate new private key.
+            </p>
+          </li>
+
+          <li>
+            <strong className="text-white">Verify &amp; Trigger Workflow:</strong> Open the{' '}
+            <span className="text-cyan-300 font-semibold">Actions</span> tab in your GitHub repository, click{' '}
+            <span className="text-white font-semibold">24/7 Crypto Signal Cloud Scanner</span>, and click{' '}
+            <span className="text-emerald-400 font-semibold">Run workflow</span> to test immediately. Every triggered setup saves to Firestore, sends a Telegram HTML alert, and dispatches high-priority mobile push notifications.
+          </li>
+        </ol>
+
+        <div className="pt-2 border-t border-slate-800/80 flex items-center gap-2 text-[10.5px] text-slate-400 font-sans">
+          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>
+            Cloud alerts include Entry, Auto-Leverage (3x–20x from 1.4x ATR SL), TP1 (+10% ROI), Structural SL, and exact Bangladesh Time (BST / UTC+6).
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

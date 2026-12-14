@@ -1,0 +1,22 @@
+# Firestore Security Specification (`security_spec.md`)
+
+## 1. Data Invariants
+1. **Device Token Ownership**: A `device_tokens/{tokenId}` record can only be read, created, updated, or deleted by the authenticated, email-verified user whose `request.auth.uid` matches `ownerId`, or by the bootstrapped admin (`ai8347747@gmail.com`).
+2. **Valid Document IDs**: All `tokenId` and `signalId` path variables must satisfy `^[a-zA-Z0-9_\-]+$` and be at most 128 characters.
+3. **Immutable Ownership & Timestamps**: `ownerId`, `createdAt`, and (for signals) `id` / `createdAtMs` cannot be altered after creation. `createdAt` and `updatedAt` must equal `request.time`.
+4. **Terminal State Locking**: Signals reaching `COMPLETED` or `EXPIRED` cannot be modified by non-admin clients.
+5. **Strict Field Allowlisting**: Both `create` and `update` enforce strict `hasAll` / `hasOnly` / `affectedKeys().hasOnly()` gates to prevent shadow fields and payload poisoning.
+
+## 2. Adversarial "Dirty Dozen" Payloads (All Must Return PERMISSION_DENIED)
+1. **Unauthenticated Token Create**: `request.auth == null` writing to `/device_tokens/fcm_123`.
+2. **Unverified Email Token Create**: `request.auth.token.email_verified == false` writing to `/device_tokens/fcm_123`.
+3. **Spoofed Owner Token Create**: `incoming.ownerId != request.auth.uid` on `/device_tokens/fcm_123`.
+4. **Shadow Field Injection on Token**: Adding `isAdmin: true` to `/device_tokens/fcm_123`.
+5. **Oversized Token String**: `token.size() > 512` on `/device_tokens/fcm_123`.
+6. **Client-Forged Timestamp on Token**: `createdAt != request.time` on `/device_tokens/fcm_123`.
+7. **Cross-User Token Read/Delete**: Non-admin user reading another user's `/device_tokens/{otherTokenId}`.
+8. **Invalid Document ID Poisoning**: `tokenId` containing `/` or >128 chars or special characters.
+9. **Invalid Signal Symbol Format**: `symbol: "INVALID_TICKER"` violating `^[A-Z0-9]{2,20}USDT$`.
+10. **Non-Admin Modifying Shared Cloud Signal Core Prices**: Non-admin attempting `update` on `entryPrice` or `recommendedLeverage` of `/signals/{signalId}`.
+11. **Updating Terminal Signal**: Non-admin attempting to modify a signal whose `signalStatus == 'COMPLETED'`.
+12. **Blanket Unscoped Signal Write by Unauthenticated Client**: Any unauthenticated read/list/write to `/signals` or `/device_tokens`.

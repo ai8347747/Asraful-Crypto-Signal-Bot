@@ -1,0 +1,502 @@
+/**
+ * Live Multi-Coin Pure Technical Scanner
+ * Fetches >= 250 real OHLCV candles per pair and evaluates strict 6-pillar Pure Technical Confluence
+ * exclusively on confirmed closed candles (minimum 200 closed bars). Zero simulated/random candles.
+ */
+import {
+  HIGH_PROB_VOLUME_SPIKE_RATIO,
+  MIN_CORE_PILLARS,
+  MIN_CORE_PILLARS_HIGH_PROB,
+  MIN_CORE_PILLARS_SNIPER,
+  MIN_PRO_SCORE_HIGH_PROB,
+  MIN_PRO_SCORE_SNIPER,
+  MIN_PRO_SCORE_STANDARD,
+  MIN_SIGNAL_VOLUME_RATIO,
+  TechnicalConfluenceReport,
+  evaluatePureTechnicalConfluence,
+  validateHardTechnicalGate,
+} from './technicalEngine';
+import {
+  calculateVipSignalPackage,
+  fetchLiveBinanceTelemetry,
+  LiveBinanceTelemetry,
+} from './signalCalculator';
+import {
+  CentralSignalRecord,
+  formatDhakaTimestamp,
+  normalizeSignalRecord,
+} from './signalCenterStore';
+import {
+  fetchMultiExchangeKlines,
+  fetchVerifiedLivePrice,
+  isBlockedNonCryptoSymbol,
+  isVerifiedCryptoPair,
+} from '../services/multiExchangeFeed';
+import { evaluateNewsMacroGate, getCachedNewsSentinelSnapshot } from '../services/freeNewsEngine';
+import {
+  analyzeOrderflowFootprint,
+  fetchOrderflowSnapshot,
+  type OrderflowFootprintReport,
+} from './orderflowFootprintEngine';
+
+export interface ScanCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export const TRACKED_SCAN_PAIRS: { symbol: string; basePrice: number; vol: number; exchange: 'Binance Futures' | 'Bybit V5' }[] = [
+  { symbol: 'BTCUSDT', basePrice: 92450, vol: 0.015, exchange: 'Binance Futures' },
+  { symbol: 'ETHUSDT', basePrice: 3420, vol: 0.02, exchange: 'Binance Futures' },
+  { symbol: 'SOLUSDT', basePrice: 195.5, vol: 0.03, exchange: 'Binance Futures' },
+  { symbol: 'BNBUSDT', basePrice: 645, vol: 0.018, exchange: 'Binance Futures' },
+  { symbol: 'XRPUSDT', basePrice: 2.35, vol: 0.032, exchange: 'Binance Futures' },
+  { symbol: 'ADAUSDT', basePrice: 0.85, vol: 0.032, exchange: 'Binance Futures' },
+  { symbol: 'DOGEUSDT', basePrice: 0.38, vol: 0.04, exchange: 'Binance Futures' },
+  { symbol: 'AVAXUSDT', basePrice: 42.5, vol: 0.028, exchange: 'Bybit V5' },
+  { symbol: 'LINKUSDT', basePrice: 22.8, vol: 0.025, exchange: 'Bybit V5' },
+  { symbol: 'TONUSDT', basePrice: 6.15, vol: 0.026, exchange: 'Bybit V5' },
+  { symbol: 'ONDOUSDT', basePrice: 1.48, vol: 0.036, exchange: 'Binance Futures' },
+];
+
+export const SIGNAL_TIMEFRAMES = ['15m', '1h'] as const;
+
+export interface PairEvaluationSummary {
+  symbol: string;
+  timeframe?: string;
+  price: number;
+  direction: 'LONG' | 'SHORT' | 'WAIT';
+  confidence: number;
+  qualified: boolean;
+  smcReason: string;
+  technicalReport?: TechnicalConfluenceReport;
+  signal?: CentralSignalRecord;
+}
+
+export interface MultiCoinScanReport {
+  scannedAt: number;
+  scannedAtShortDhaka: string;
+  scannedAtFullDhaka: string;
+  timeframe: string;
+  pairsScanned: number;
+  thresholdUsed: number;
+  sniperMode: boolean;
+  highestPair: {
+    symbol: string;
+    confidence: number;
+    direction: 'LONG' | 'SHORT' | 'WAIT';
+  };
+  qualifiedSignals: CentralSignalRecord[];
+  allEvaluations: PairEvaluationSummary[];
+  usedFallbackData: boolean;
+}
+
+/**
+ * Fetches 250 real OHLCV candles from our multi-exchange proxy or direct Binance public API.
+ * Strictly NEVER generates simulated or random fallback candles.
+ */
+export async function fetchLiveKlinesForPair(
+  symbol: string,
+  timeframe: string
+): Promise<{ candles: ScanCandle[]; fallback: boolean }> {
+  const { candles, fallback } = await fetchMultiExchangeKlines(symbol, timeframe, 'AUTO', 0, 0.03, 250);
+  if (fallback || candles.length < 201) {
+    return { candles: [], fallback: true };
+  }
+  return { candles, fallback: false };
+}
+
+/**
+ * Evaluates a single coin strictly on confirmed closed candles (>= 200 bars)
+ * using the Pure Technical Analysis & Price Action Confluence Engine (`technicalEngine.ts`).
+ */
+export function evaluatePairCandles(
+  symbol: string,
+  exchange: 'Binance Futures' | 'Bybit V5',
+  timeframe: string,
+  candles: ScanCandle[],
+  sniperMode: boolean,
+  options: {
+    accountBalance?: number;
+    riskPercent?: number;
+    liveTelemetry?: LiveBinanceTelemetry;
+    lastCandleIsClosed?: boolean;
+    btcCandles15m?: ScanCandle[];
+    btcCandles1h?: ScanCandle[];
+    btcDominancePct?: number | null;
+    candles1h?: ScanCandle[];
+    candles4h?: ScanCandle[];
+    spotPrice?: number | null;
+    perpMarkPrice?: number | null;
+    basisPct?: number | null;
+    altBreadthPct?: number | null;
+    orderflowReport?: OrderflowFootprintReport;
+    verifiedLivePrice?: number;
+  } = {}
+): PairEvaluationSummary {
+  const threshold = sniperMode ? MIN_PRO_SCORE_SNIPER : MIN_PRO_SCORE_STANDARD;
+
+  // Strict Live Crypto Exchange Whitelist Guard (blocks CLUSDT and any non-crypto/unverified ticker)
+  if (isBlockedNonCryptoSymbol(symbol) || !isVerifiedCryptoPair(symbol)) {
+    return {
+      symbol,
+      price: candles[candles.length - 1]?.close || 0,
+      direction: 'WAIT',
+      confidence: 0,
+      qualified: false,
+      smcReason: `Blocked unverified/non-crypto ticker (${symbol})`,
+    };
+  }
+
+  const cachedGlobal = getCachedNewsSentinelSnapshot()?.globalMarket;
+  const btcDom = options.btcDominancePct ?? cachedGlobal?.btcDominancePct ?? null;
+
+  const tech = evaluatePureTechnicalConfluence({
+    symbol,
+    timeframe,
+    candles,
+    lastCandleIsClosed: options.lastCandleIsClosed ?? false,
+    liveObiPct: options.liveTelemetry?.obiPct,
+    fundingRatePct: options.liveTelemetry?.fundingRatePct,
+    openInterest: options.liveTelemetry?.openInterest,
+    oiChangePct: options.liveTelemetry?.oiChangePct,
+    btcCandles15m: options.btcCandles15m,
+    btcCandles1h: options.btcCandles1h,
+    btcDominancePct: btcDom,
+    candles1h: options.candles1h,
+    candles4h: options.candles4h,
+    spotPrice: options.spotPrice,
+    perpMarkPrice: options.perpMarkPrice,
+    basisPct: options.basisPct,
+    altBreadthPct: options.altBreadthPct,
+    orderflowReport: options.orderflowReport,
+  });
+
+  const currentPrice = tech.closePrice || candles[candles.length - 1]?.close || 0;
+  const effectiveScore = tech.weightedProScore ?? tech.confidence;
+  const coreCount = tech.corePillarsPassed ?? tech.passedCount;
+  const volRatio = tech.volumeRatio ?? 0;
+  const detectedTier =
+    tech.signalTier ??
+    (effectiveScore >= MIN_PRO_SCORE_SNIPER && coreCount >= MIN_CORE_PILLARS_SNIPER
+      ? 'SNIPER'
+      : 'HIGH_PROBABILITY');
+
+  const passesTierRules = sniperMode
+    ? detectedTier === 'SNIPER' &&
+      effectiveScore >= MIN_PRO_SCORE_SNIPER &&
+      coreCount >= MIN_CORE_PILLARS_SNIPER &&
+      volRatio >= MIN_SIGNAL_VOLUME_RATIO
+    : (detectedTier === 'SNIPER' &&
+        effectiveScore >= MIN_PRO_SCORE_SNIPER &&
+        coreCount >= MIN_CORE_PILLARS_SNIPER &&
+        volRatio >= MIN_SIGNAL_VOLUME_RATIO) ||
+      (effectiveScore >= MIN_PRO_SCORE_HIGH_PROB &&
+        coreCount >= MIN_CORE_PILLARS_HIGH_PROB &&
+        volRatio > HIGH_PROB_VOLUME_SPIKE_RATIO);
+
+  const smcReason = tech.qualified
+    ? `${tech.signalTierLabel || detectedTier} • ${tech.trendStructureLine} • Score ${effectiveScore}% (${coreCount}/6)`
+    : tech.blockedReason || `Waiting for ≥${MIN_CORE_PILLARS}/6 Pillars & ${threshold}% Pro Score`;
+
+  if (!tech.qualified || tech.direction === 'WAIT' || !passesTierRules || currentPrice <= 0) {
+    return {
+      symbol,
+      timeframe,
+      price: currentPrice,
+      direction: tech.direction,
+      confidence: effectiveScore,
+      qualified: false,
+      smcReason,
+      technicalReport: tech,
+    };
+  }
+
+  // Unbypassable Tier-Aware Hard-Gate Technical Validation
+  const hardGate = validateHardTechnicalGate(tech, tech.direction, detectedTier);
+  if (!hardGate.allowed) {
+    return {
+      symbol,
+      timeframe,
+      price: currentPrice,
+      direction: 'WAIT',
+      confidence: tech.confidence,
+      qualified: false,
+      smcReason: hardGate.reason || 'Blocked by Hard-Gate Technical Validation',
+      technicalReport: tech,
+    };
+  }
+
+  // Enforce Keyless Free News, Macro Calendar NEWS LOCK (±30m), Emergency Security Block & F&G > 80 filter
+  const newsGate = evaluateNewsMacroGate({
+    symbol,
+    direction: tech.direction,
+    confidence: tech.confidence,
+    fundingRatePct: options.liveTelemetry?.fundingRatePct,
+    enforceMacroLock: true,
+  });
+  if (!newsGate.allowed) {
+    return {
+      symbol,
+      price: currentPrice,
+      direction: 'WAIT',
+      confidence: tech.confidence,
+      qualified: false,
+      smcReason: newsGate.blockedReason || 'Blocked by News & Macro Sentinel',
+      technicalReport: tech,
+    };
+  }
+
+  const executionLivePrice =
+    options.verifiedLivePrice && options.verifiedLivePrice > 0 ? options.verifiedLivePrice : currentPrice;
+
+  const vip = calculateVipSignalPackage({
+    symbol,
+    direction: tech.direction,
+    currentPrice: executionLivePrice,
+    confidence: effectiveScore,
+    candles,
+    liveTelemetry: options.liveTelemetry,
+    accountBalance: options.accountBalance ?? 10000,
+    riskPercent: options.riskPercent ?? 2,
+    technicalReport: tech,
+    orderflowReport: options.orderflowReport,
+  });
+
+  if (!vip.antiSlippageValid || vip.setupStatus === 'WAIT FOR RETEST / CLOSE') {
+    return {
+      symbol,
+      price: executionLivePrice,
+      direction: 'WAIT',
+      confidence: tech.confidence,
+      qualified: false,
+      smcReason:
+        vip.setupStatus === 'WAIT FOR RETEST / CLOSE'
+          ? 'Waiting for 15m candle close inside confirmed breakout/retest zone'
+          : vip.antiSlippageReason || 'Aborted by Anti-Slippage Entry/SL Guard',
+      technicalReport: tech,
+    };
+  }
+
+  const createdAt = Date.now();
+  const dhaka = formatDhakaTimestamp(createdAt);
+
+  const signal: CentralSignalRecord = normalizeSignalRecord({
+    id: `sig_tech_${symbol}_${timeframe}_${createdAt}`,
+    symbol,
+    exchange,
+    timeframe,
+    direction: tech.direction,
+    confidence: effectiveScore,
+    livePriceAtSignal: vip.livePriceAtSignal,
+    setupStatus: vip.setupStatus,
+    slBasisLabel: vip.slBasisLabel,
+    signalTier: tech.signalTier ?? detectedTier,
+    signalTierLabel:
+      tech.signalTierLabel ||
+      ((tech.signalTier ?? detectedTier) === 'SNIPER'
+        ? '⚡ SNIPER (5/6+ MTF)'
+        : '🎯 HIGH-PROB (66%+)'),
+    entryPrice: vip.entryPrice,
+    entry: vip.entryPrice,
+    entryStart: vip.entryStart,
+    entryEnd: vip.entryEnd,
+    entryZone: vip.entryZone,
+    recommendedLeverage: vip.leverage,
+    marginMode: vip.marginMode,
+    stopLoss: vip.stopLoss,
+    slPercent: vip.slPercent,
+    slPercentAbs: vip.slPercentAbs,
+    slRoiPercent: vip.slRoiPercent,
+    tp1: vip.tpTargets[0].price,
+    tp2: vip.tpTargets[1].price,
+    tp3: vip.tpTargets[2].price,
+    tpTargets: vip.tpTargets,
+    riskRewardRatio: vip.sizing.rrRatio,
+    rrRatio: vip.sizing.rrRatio,
+    estimatedFeesUsdt: Number((vip.entryPrice * 0.0004).toFixed(2)),
+    createdAt,
+    formattedDhakaTime: dhaka.formatted,
+    telegramStatus: 'PENDING',
+    signalStatus: 'ACTIVE',
+    smcReason,
+    source: 'LIVE_SCANNER',
+    sizing: vip.sizing,
+    telemetry: vip.telemetry,
+  });
+
+  return {
+    symbol,
+    timeframe,
+    price: vip.entryPrice,
+    direction: tech.direction,
+    confidence: effectiveScore,
+    qualified: true,
+    smcReason,
+    technicalReport: tech,
+    signal,
+  };
+}
+
+/**
+ * Scans all tracked pairs across 15m, 1H, and 4H timeframes simultaneously using real 250-candle OHLCV arrays.
+ */
+export async function runLiveMultiCoinScan(
+  timeframe: string,
+  sniperMode: boolean,
+  accountBalance = 10000,
+  riskPercent = 2
+): Promise<MultiCoinScanReport> {
+  const thresholdUsed = sniperMode ? MIN_PRO_SCORE_SNIPER : MIN_PRO_SCORE_HIGH_PROB;
+  let usedFallbackData = false;
+
+  // Fetch live BTCUSDT 15m & 1h context once for the BTC Correlation & Dominance Guard
+  const [btc15mRes, btc1hRes] = await Promise.all([
+    fetchLiveKlinesForPair('BTCUSDT', '15m'),
+    fetchLiveKlinesForPair('BTCUSDT', '1h'),
+  ]);
+  const btcCandles15m = btc15mRes.candles;
+  const btcCandles1h = btc1hRes.candles;
+  const btcDominancePct = getCachedNewsSentinelSnapshot()?.globalMarket?.btcDominancePct ?? null;
+
+  const evalBatches = await Promise.all(
+    TRACKED_SCAN_PAIRS.map(async (pair) => {
+      const [tf15Res, tf1hRes, tf4hRes] = await Promise.all([
+        fetchLiveKlinesForPair(pair.symbol, '15m'),
+        fetchLiveKlinesForPair(pair.symbol, '1h'),
+        fetchLiveKlinesForPair(pair.symbol, '4h'),
+      ]);
+
+      const tfMap: Array<{ tf: string; candles: ScanCandle[]; fallback: boolean }> = [
+        { tf: '15m', candles: tf15Res.candles, fallback: tf15Res.fallback },
+        { tf: '1h', candles: tf1hRes.candles, fallback: tf1hRes.fallback },
+        { tf: '4h', candles: tf4hRes.candles, fallback: tf4hRes.fallback },
+      ];
+
+      const pairEvals: PairEvaluationSummary[] = [];
+      for (const entry of tfMap) {
+        if (entry.fallback || entry.candles.length < 201) {
+          usedFallbackData = true;
+          pairEvals.push({
+            symbol: pair.symbol,
+            timeframe: entry.tf,
+            price: 0,
+            direction: 'WAIT',
+            confidence: 0,
+            qualified: false,
+            smcReason: `Waiting for ≥ 200 live ${entry.tf} candles`,
+          });
+          continue;
+        }
+
+        const prelim = evaluatePairCandles(pair.symbol, pair.exchange, entry.tf, entry.candles, sniperMode, {
+          accountBalance,
+          riskPercent,
+          lastCandleIsClosed: false,
+          btcCandles15m,
+          btcCandles1h,
+          btcDominancePct,
+          candles1h: tf1hRes.candles.length >= 60 ? tf1hRes.candles : undefined,
+          candles4h: tf4hRes.candles.length >= 60 ? tf4hRes.candles : undefined,
+        });
+
+        if (prelim.qualified) {
+          const [liveTelemetry, verifiedTicker, ofSnap] = await Promise.all([
+            fetchLiveBinanceTelemetry(pair.symbol),
+            fetchVerifiedLivePrice(pair.symbol),
+            fetchOrderflowSnapshot(pair.symbol, entry.tf, 800),
+          ]);
+          if (!verifiedTicker || verifiedTicker.price <= 0) {
+            pairEvals.push({
+              symbol: pair.symbol,
+              timeframe: entry.tf,
+              price: 0,
+              direction: 'WAIT',
+              confidence: 0,
+              qualified: false,
+              smcReason: 'Aborted: unable to verify live Binance/Bybit ticker price',
+            });
+            continue;
+          }
+          if (Math.abs(verifiedTicker.price - prelim.price) / verifiedTicker.price > 0.05) {
+            pairEvals.push({
+              symbol: pair.symbol,
+              timeframe: entry.tf,
+              price: verifiedTicker.price,
+              direction: 'WAIT',
+              confidence: 0,
+              qualified: false,
+              smcReason: 'Aborted: candle close diverged >5% from live verified ticker price',
+            });
+            continue;
+          }
+          const orderflowReport = analyzeOrderflowFootprint({
+            symbol: pair.symbol,
+            timeframe: entry.tf,
+            candles: entry.candles,
+            trades: ofSnap?.trades || [],
+            spotPrice: ofSnap?.spotPrice ?? null,
+            perpMarkPrice: ofSnap?.perpMarkPrice ?? verifiedTicker.price,
+            basisPct: ofSnap?.basisPct ?? null,
+            sourceLabel: ofSnap?.source || 'BINANCE_FUTURES_AGG',
+          });
+          pairEvals.push(
+            evaluatePairCandles(pair.symbol, pair.exchange, entry.tf, entry.candles, sniperMode, {
+              accountBalance,
+              riskPercent,
+              liveTelemetry: {
+                ...liveTelemetry,
+                obiPct: ofSnap?.depth?.obiPct ?? liveTelemetry.obiPct,
+              },
+              lastCandleIsClosed: false,
+              btcCandles15m,
+              btcCandles1h,
+              btcDominancePct,
+              candles1h: tf1hRes.candles.length >= 60 ? tf1hRes.candles : undefined,
+              candles4h: tf4hRes.candles.length >= 60 ? tf4hRes.candles : undefined,
+              spotPrice: ofSnap?.spotPrice ?? null,
+              perpMarkPrice: ofSnap?.perpMarkPrice ?? verifiedTicker.price,
+              basisPct: ofSnap?.basisPct ?? null,
+              orderflowReport,
+              verifiedLivePrice: verifiedTicker.price,
+            })
+          );
+        } else {
+          pairEvals.push(prelim);
+        }
+      }
+      return pairEvals;
+    })
+  );
+
+  const evaluations = evalBatches.flat();
+  const sortedByConf = [...evaluations].sort((a, b) => b.confidence - a.confidence);
+  const top = sortedByConf[0] || { symbol: 'BTCUSDT', confidence: 0, direction: 'WAIT' as const };
+  const qualifiedSignals = sortedByConf
+    .filter((e) => e.qualified && e.signal)
+    .map((e) => e.signal as CentralSignalRecord);
+
+  const scannedAt = Date.now();
+  const dhaka = formatDhakaTimestamp(scannedAt);
+
+  return {
+    scannedAt,
+    scannedAtShortDhaka: dhaka.shortTimeStr,
+    scannedAtFullDhaka: dhaka.formatted,
+    timeframe: timeframe || '15m+1h+4h',
+    pairsScanned: evaluations.length,
+    thresholdUsed,
+    sniperMode,
+    highestPair: {
+      symbol: top.symbol,
+      confidence: top.confidence,
+      direction: top.direction,
+    },
+    qualifiedSignals,
+    allEvaluations: sortedByConf,
+    usedFallbackData,
+  };
+}
