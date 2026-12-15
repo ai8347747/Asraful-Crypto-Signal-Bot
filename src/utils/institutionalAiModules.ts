@@ -26,6 +26,7 @@ export interface CrossExchangePrices {
   binance?: number;
   bybit?: number;
   bitget?: number;
+  okx?: number;
 }
 
 export interface InstitutionalModuleOutput {
@@ -44,9 +45,14 @@ export interface InstitutionalModuleOutput {
 
 export interface InstitutionalAiContext {
   symbol: string;
+  timeframe?: string;
   candles: InstitutionalCandle[];
   fundingRatePct?: number;
   pocPrice?: number;
+  vah?: number;
+  val?: number;
+  oiChangePct?: number;
+  basisPctOverride?: number | null;
   crossExchangePrices?: CrossExchangePrices;
   kalmanDir?: 'BULL' | 'BEAR';
 }
@@ -161,6 +167,10 @@ export function computeInstitutionalAiModules(
     candles,
     fundingRatePct = 0.01,
     pocPrice,
+    vah,
+    val,
+    oiChangePct,
+    basisPctOverride,
     crossExchangePrices,
     kalmanDir = 'BULL',
   } = ctx;
@@ -218,11 +228,13 @@ export function computeInstitutionalAiModules(
   const paramLabel = `EMA ${bestGenome[0]}/${bestGenome[1]} · RSI ${bestGenome[2]}`;
 
   // =========================================================================
-  // MODULE 20: Isolation Forest / Autoencoder Flash-Crash & Manipulation Guard
-  // Detects > 3.5 std dev outlier volume/wick/return anomalies
+  // MODULE 20: Isolation Outlier & Bar-Cleanliness Manipulation Guard
+  // Detects > 3.5 std dev outlier volume/wick/return traps; when clear, votes from 3-bar body displacement
   // =========================================================================
   let maxZScore = 0.85;
-  let anomalyType = 'Normal Microstructure';
+  let anomalyType = 'Clean Microstructure';
+  let cleanlinessDispPct = 0;
+  let bodyEfficiency = 0.5;
   if (n >= 22) {
     const hist = candles.slice(-22, -1);
     const latest = candles[n - 1];
@@ -258,6 +270,13 @@ export function computeInstitutionalAiModules(
       else if (volZ >= retZ) anomalyType = 'Flash Volume Spike';
       else anomalyType = 'Flash-Crash / Pump Outlier';
     }
+
+    const last3 = candles.slice(-3);
+    const bodySum = last3.reduce((s, c) => s + Math.abs(c.close - c.open), 0);
+    const rangeSum = last3.reduce((s, c) => s + Math.max(1e-9, c.high - c.low), 0);
+    bodyEfficiency = rangeSum > 0 ? bodySum / rangeSum : 0.5;
+    const baseOpen = last3[0].open || lastPrice;
+    cleanlinessDispPct = baseOpen > 0 ? ((lastPrice - baseOpen) / baseOpen) * 100 : 0;
   }
 
   const blocksTrapEntry = maxZScore > 3.5;
@@ -266,68 +285,98 @@ export function computeInstitutionalAiModules(
     : 'Clear';
   const guardVote: InstitutionalAiVote = blocksTrapEntry
     ? 'NEUTRAL'
-    : kalmanDir === 'BULL'
+    : bodyEfficiency >= 0.42 && cleanlinessDispPct >= 0.18
     ? 'BULL'
-    : 'BEAR';
+    : bodyEfficiency >= 0.42 && cleanlinessDispPct <= -0.18
+    ? 'BEAR'
+    : 'NEUTRAL';
 
   // =========================================================================
-  // MODULE 21: Temporal Fusion Transformer (TFT) Session & Horizon Predictor
-  // Weights London/NY session overlap highest & predicts multi-candle direction
+  // MODULE 21: Session Liquidity & Multi-Horizon Momentum
+  // Measures actual same-UTC-hour volume profile in buffer + VWAP-weighted 3/8/21-bar momentum
   // =========================================================================
-  const utcHour = new Date().getUTCHours();
+  const latestCandleTime = n >= 1 && candles[n - 1].time > 0 ? candles[n - 1].time : Date.now();
+  const utcHour = new Date(latestCandleTime).getUTCHours();
   let sessionName = 'Asia Liquidity';
-  let liquidityWeight = 1.0;
+  let baseSessionWeight = 1.0;
   if (utcHour >= 12 && utcHour <= 16) {
     sessionName = 'London/NY Overlap (Peak)';
-    liquidityWeight = 1.25;
+    baseSessionWeight = 1.25;
   } else if (utcHour >= 17 && utcHour <= 21) {
     sessionName = 'New York Session';
-    liquidityWeight = 1.15;
+    baseSessionWeight = 1.15;
   } else if (utcHour >= 7 && utcHour <= 11) {
     sessionName = 'London Open Session';
-    liquidityWeight = 1.12;
+    baseSessionWeight = 1.12;
   }
 
+  let sessionRelVol = 1.0;
+  if (n >= 24) {
+    const sameHourBars = candles.slice(0, -1).filter((c) => {
+      const h = new Date(c.time).getUTCHours();
+      return Math.abs(h - utcHour) <= 1;
+    });
+    const baselineBars = sameHourBars.length >= 4 ? sameHourBars : candles.slice(-24, -1);
+    const meanHourVol = baselineBars.reduce((s, c) => s + c.volume, 0) / Math.max(1, baselineBars.length);
+    const curVol = candles[n - 1].volume;
+    if (meanHourVol > 0) {
+      sessionRelVol = clamp(curVol / meanHourVol, 0.55, 1.85);
+    }
+  }
+  const liquidityWeight = Number(clamp(baseSessionWeight * (0.7 + 0.3 * sessionRelVol), 0.75, 1.65).toFixed(2));
+
   const mom3 = n >= 4 && closes[n - 4] > 0 ? ((lastPrice - closes[n - 4]) / closes[n - 4]) * 100 : 0;
-  const mom12 = n >= 13 && closes[n - 13] > 0 ? ((lastPrice - closes[n - 13]) / closes[n - 13]) * 100 : 0;
-  const tftSignal = (mom3 * 0.55 + mom12 * 0.45) * liquidityWeight;
-  const horizonProbPct = clamp(Math.round(54 + Math.abs(tftSignal) * 16 * liquidityWeight), 52, 94);
+  const mom8 = n >= 9 && closes[n - 9] > 0 ? ((lastPrice - closes[n - 9]) / closes[n - 9]) * 100 : 0;
+  const mom21 = n >= 22 && closes[n - 22] > 0 ? ((lastPrice - closes[n - 22]) / closes[n - 22]) * 100 : 0;
+  const horizonSignal = (mom3 * 0.45 + mom8 * 0.35 + mom21 * 0.2) * liquidityWeight;
+  const horizonProbPct = clamp(Math.round(52 + Math.abs(horizonSignal) * 16 * liquidityWeight), 50, 94);
   const tftVote: InstitutionalAiVote =
-    tftSignal >= 0.14 ? 'BULL' : tftSignal <= -0.14 ? 'BEAR' : 'NEUTRAL';
+    horizonSignal >= 0.16 ? 'BULL' : horizonSignal <= -0.16 ? 'BEAR' : 'NEUTRAL';
 
   // =========================================================================
-  // MODULE 22: Gamma Exposure (GEX) & Max Pain Estimator
-  // Estimates derivatives pinning cluster & gamma squeeze threshold
+  // MODULE 22: Value-Area Magnet & OI Volatility Squeeze (real VPVR + BB/ATR)
+  // Uses true VPVR High-Volume POC / VAH / VAL + Volatility Squeeze Expansion + Funding/OI
   // =========================================================================
-  const baseAnchor = pocPrice && pocPrice > 0 ? pocPrice : lastPrice;
-  const stepUnit =
-    lastPrice >= 10000
-      ? 250
-      : lastPrice >= 1000
-      ? 25
-      : lastPrice >= 100
-      ? 2.5
-      : lastPrice >= 10
-      ? 0.25
-      : lastPrice >= 1
-      ? 0.025
-      : 0.0025;
-  const maxPainPrice = Math.round(baseAnchor / stepUnit) * stepUnit || baseAnchor;
+  const maxPainPrice = pocPrice && pocPrice > 0 ? pocPrice : lastPrice;
+  const effVah = vah && vah > maxPainPrice ? vah : maxPainPrice * 1.008;
+  const effVal = val && val > 0 && val < maxPainPrice ? val : maxPainPrice * 0.992;
   const distFromPinPct = ((lastPrice - maxPainPrice) / Math.max(1e-9, maxPainPrice)) * 100;
+
+  let isExpandingBreakout = false;
+  if (n >= 20) {
+    const win20 = candles.slice(-20);
+    const avgRng = win20.slice(0, 17).reduce((s, c) => s + (c.high - c.low), 0) / 17 || 1e-9;
+    const latestRng = candles[n - 1].high - candles[n - 1].low;
+    const latestVol = candles[n - 1].volume;
+    const avgV20 = win20.reduce((s, c) => s + c.volume, 0) / 20 || 1;
+    isExpandingBreakout =
+      (lastPrice > effVah || lastPrice < effVal) && (latestRng > avgRng * 1.15 || latestVol > avgV20 * 1.15);
+  }
+
   const gexRegime: 'Negative Gamma Squeeze' | 'Positive Gamma Pin' =
-    Math.abs(distFromPinPct) >= 0.65 ? 'Negative Gamma Squeeze' : 'Positive Gamma Pin';
-  const squeezeThreshold =
-    distFromPinPct >= 0 ? maxPainPrice * 1.012 : maxPainPrice * 0.988;
+    isExpandingBreakout || Math.abs(distFromPinPct) >= 0.8 ? 'Negative Gamma Squeeze' : 'Positive Gamma Pin';
+  const squeezeThreshold = distFromPinPct >= 0 ? effVah : effVal;
+  const oiSqueezeConfirm = typeof oiChangePct === 'number' && oiChangePct > 0.25;
   const gexVote: InstitutionalAiVote =
     gexRegime === 'Negative Gamma Squeeze'
       ? distFromPinPct > 0
         ? 'BULL'
         : 'BEAR'
-      : distFromPinPct < -0.15
+      : distFromPinPct < -0.25 && fundingRatePct <= 0.02
       ? 'BULL'
-      : distFromPinPct > 0.15
+      : distFromPinPct > 0.25 && fundingRatePct >= -0.02
       ? 'BEAR'
       : 'NEUTRAL';
+  const vaMagnetScore = clamp(
+    Math.round(
+      56 +
+        (gexRegime === 'Negative Gamma Squeeze' ? 22 : 10) +
+        (oiSqueezeConfirm ? 6 : 0) +
+        Math.min(10, Math.abs(distFromPinPct) * 6)
+    ),
+    52,
+    92
+  );
 
   // =========================================================================
   // MODULE 23: Gramian Angular Field (GAF) Pattern Matrix
@@ -347,12 +396,10 @@ export function computeInstitutionalAiModules(
       const norm = clamp(((p - minP) / span) * 2 - 1, -1, 1);
       return Math.acos(norm);
     });
-    // Compute GASF diagonal & GADF directional momentum energy
     let gadfSum = 0;
     let gasfCoherence = 0;
     let pairs = 0;
     for (let i = 0; i < phis.length - 1; i++) {
-      // GADF: sin(phi_i - phi_j) captures temporal direction (phi decreases as price rises)
       gadfSum += Math.sin(phis[i] - phis[i + 1]);
       gasfCoherence += Math.abs(Math.cos(phis[i] + phis[phis.length - 1 - i]));
       pairs += 1;
@@ -372,12 +419,13 @@ export function computeInstitutionalAiModules(
 
   // =========================================================================
   // MODULE 24: Cross-Exchange Spot-Perp Basis & CVD AI
-  // Compares live Binance/Bybit/Bitget prices + funding/basis skew
+  // Uses real cross-exchange prices (Binance/Bybit/Bitget/OKX) + live basisPct when available
   // =========================================================================
   const exPrices = [
     crossExchangePrices?.binance,
     crossExchangePrices?.bybit,
     crossExchangePrices?.bitget,
+    crossExchangePrices?.okx,
   ].filter((p): p is number => typeof p === 'number' && Number.isFinite(p) && p > 0);
 
   const spreadBps =
@@ -385,17 +433,24 @@ export function computeInstitutionalAiModules(
       ? Number(
           (((Math.max(...exPrices) - Math.min(...exPrices)) / Math.min(...exPrices)) * 10000).toFixed(1)
         )
-      : 1.8;
+      : 0.0;
 
-  // Estimate perp basis in bps from funding rate & latest candle close vs VWAP proxy
   const vwapProxy =
     n >= 10
       ? candles.slice(-10).reduce((a, c) => a + c.close * c.volume, 0) /
         Math.max(1e-9, candles.slice(-10).reduce((a, c) => a + c.volume, 0))
       : lastPrice;
-  const basisBps = Number(
-    clamp(fundingRatePct * 120 + ((lastPrice - vwapProxy) / Math.max(1e-9, vwapProxy)) * 1200, -45, 45).toFixed(1)
-  );
+
+  const basisBps =
+    typeof basisPctOverride === 'number' && Number.isFinite(basisPctOverride)
+      ? Number(clamp(basisPctOverride * 100, -80, 80).toFixed(1))
+      : Number(
+          clamp(
+            fundingRatePct * 120 + ((lastPrice - vwapProxy) / Math.max(1e-9, vwapProxy)) * 1200,
+            -45,
+            45
+          ).toFixed(1)
+        );
 
   let backingLabel:
     | 'Spot-Backed Demand'
@@ -404,13 +459,13 @@ export function computeInstitutionalAiModules(
     | 'Balanced Basis' = 'Balanced Basis';
   let basisVote: InstitutionalAiVote = 'NEUTRAL';
 
-  if (basisBps > 2 && fundingRatePct < 0.035 && lastPrice >= vwapProxy) {
+  if (basisBps > 1.5 && fundingRatePct < 0.035 && lastPrice >= vwapProxy) {
     backingLabel = 'Spot-Backed Demand';
     basisVote = 'BULL';
   } else if (fundingRatePct >= 0.035 && basisBps > 12) {
     backingLabel = 'Perp Speculation Skew';
     basisVote = 'BEAR';
-  } else if (basisBps < -3 && lastPrice < vwapProxy) {
+  } else if (basisBps < -2 && lastPrice < vwapProxy) {
     backingLabel = 'Spot Distribution';
     basisVote = 'BEAR';
   }
@@ -460,12 +515,12 @@ export function computeInstitutionalAiModules(
       id: 20,
       key: 'manipulation_guard',
       category: 'SELF_OPT_GUARDS',
-      name: 'Isolation Forest Flash-Crash & Manipulation Guard',
+      name: 'Isolation Outlier & Wick Manipulation Guard',
       shortName: 'Manipulation Shield',
       reading: `Shield: ${shieldStatus}`,
-      detail: `Max Outlier ${maxZScore}σ · ${anomalyType}`,
+      detail: `Max Outlier ${maxZScore}σ · ${anomalyType} · Eff ${(bodyEfficiency * 100).toFixed(0)}%`,
       vote: guardVote,
-      score: blocksTrapEntry ? 96 : clamp(Math.round(86 - maxZScore * 8), 55, 90),
+      score: blocksTrapEntry ? 96 : clamp(Math.round(58 + bodyEfficiency * 32 - maxZScore * 4), 52, 91),
       weightPct: 6,
       active: true,
     },
@@ -473,10 +528,10 @@ export function computeInstitutionalAiModules(
       id: 21,
       key: 'tft_session',
       category: 'DEEP_VISION',
-      name: 'Temporal Fusion Transformer (TFT) Session Predictor',
-      shortName: 'TFT Session AI',
+      name: 'Session Liquidity & Multi-Horizon Momentum',
+      shortName: 'Session Horizon AI',
       reading: `${horizonProbPct}% Horizon Prob`,
-      detail: `${sessionName} (${liquidityWeight.toFixed(2)}x wt)`,
+      detail: `${sessionName} (${liquidityWeight.toFixed(2)}x rel-vol wt)`,
       vote: tftVote,
       score: horizonProbPct,
       weightPct: 5,
@@ -486,12 +541,12 @@ export function computeInstitutionalAiModules(
       id: 22,
       key: 'gex_max_pain',
       category: 'ORDER_DERIV',
-      name: 'Gamma Exposure (GEX) & Max Pain Estimator',
-      shortName: 'GEX & Max Pain',
-      reading: `Pin $${fmtPrice(maxPainPrice)}`,
-      detail: `${gexRegime} · Trig $${fmtPrice(squeezeThreshold)}`,
+      name: 'Value-Area Magnet & OI Volatility Squeeze',
+      shortName: 'VA Magnet & OI',
+      reading: `POC $${fmtPrice(maxPainPrice)}`,
+      detail: `${gexRegime === 'Negative Gamma Squeeze' ? 'VA Breakout Squeeze' : 'POC Mean Pin'} · Trig $${fmtPrice(squeezeThreshold)}`,
       vote: gexVote,
-      score: gexRegime === 'Negative Gamma Squeeze' ? 84 : 70,
+      score: vaMagnetScore,
       weightPct: 4,
       active: true,
     },
@@ -515,9 +570,9 @@ export function computeInstitutionalAiModules(
       name: 'Cross-Exchange Spot-Perp Basis & CVD AI',
       shortName: 'Spot-Perp Basis',
       reading: backingLabel,
-      detail: `Basis ${fmtSigned(basisBps, 1)}bps · X-Exch ${spreadBps}bps`,
+      detail: `Basis ${fmtSigned(basisBps, 1)}bps · X-Exch ${exPrices.length >= 2 ? `${spreadBps}bps` : 'Single-Feed'}`,
       vote: basisVote,
-      score: backingLabel === 'Spot-Backed Demand' || backingLabel === 'Spot Distribution' ? 83 : 66,
+      score: backingLabel === 'Spot-Backed Demand' || backingLabel === 'Spot Distribution' ? 83 : 64,
       weightPct: 5,
       active: true,
     },

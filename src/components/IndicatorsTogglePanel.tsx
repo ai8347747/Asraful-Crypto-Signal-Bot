@@ -1,5 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Sliders, Search } from 'lucide-react';
+import {
+  Search,
+  ArrowUpDown,
+  ChevronDown,
+  ChevronUp,
+  Flame,
+} from 'lucide-react';
 import {
   CORE_INDICATOR_DEFINITIONS,
   IndicatorDefinition,
@@ -7,25 +13,279 @@ import {
 } from '../utils/indicatorRegistry';
 import { TechnicalConfluenceReport } from '../utils/technicalEngine';
 import { AiIndicatorSuiteResult } from '../utils/aiIndicatorsEngine';
+import {
+  IndicatorAccuracyStats,
+  PersistedIndicatorAccuracyState,
+  getIndicatorStats,
+  loadIndicatorAccuracyState,
+} from '../utils/indicatorPerformanceStore';
+import { loadAllIndicatorConfigs } from '../utils/indicatorConfigStore';
+import { CentralSignalRecord } from '../utils/signalCenterStore';
+import { DiscoveredPair } from '../services/multiExchangeFeed';
+import { IndicatorDetailModal } from './IndicatorDetailModal';
+
+export type IndicatorSortMode =
+  | 'default'
+  | 'highest_all'
+  | 'highest_today'
+  | 'lowest_win';
+
+type FilterChipId =
+  | 'all'
+  | 'top'
+  | 'Trend & Moving Averages'
+  | 'Oscillators & Volatility'
+  | 'Volume, VPVR & Orderflow'
+  | 'SMC & Pivots'
+  | 'Confluence Checks'
+  | 'AI & Quantitative Suite';
 
 export interface IndicatorsTogglePanelProps {
   report: TechnicalConfluenceReport;
   aiSuite?: AiIndicatorSuiteResult;
   enabledMap: Record<string, boolean>;
+  accuracyState?: PersistedIndicatorAccuracyState;
+  signals?: CentralSignalRecord[];
+  discoveredPairs?: DiscoveredPair[];
+  defaultSymbol?: string;
   onToggleIndicator: (id: string) => void;
   onSetAllIndicators: (ids: string[], enabled: boolean) => void;
+  onSelectSignal?: (sig: CentralSignalRecord) => void;
 }
+
+const SORT_LABELS: Record<IndicatorSortMode, string> = {
+  default: 'Default',
+  highest_all: 'Highest All-Time Win %',
+  highest_today: 'Highest Today Win %',
+  lowest_win: 'Lowest Win % (Underperforming)',
+};
+
+function getWinPctColor(winPct: number | null): {
+  stroke: string;
+  text: string;
+  glow: string;
+} {
+  if (winPct === null) {
+    return { stroke: '#475569', text: 'text-slate-400', glow: 'rgba(148,163,184,0.15)' };
+  }
+  if (winPct >= 65) {
+    return { stroke: '#10B981', text: 'text-emerald-400', glow: 'rgba(16,185,129,0.28)' };
+  }
+  if (winPct >= 50) {
+    return { stroke: '#F59E0B', text: 'text-amber-400', glow: 'rgba(245,158,11,0.28)' };
+  }
+  return { stroke: '#F43F5E', text: 'text-rose-400', glow: 'rgba(244,63,94,0.28)' };
+}
+
+/**
+ * Splits "EMA Ribbon (20 / 50 / 200)" or "ADX (14) Trend Strength (+DI / -DI)"
+ * into a bold clean title + concise subtitle matching Bybit Pro / TradingView card hierarchy.
+ */
+function splitIndicatorTitle(name: string, category: string): {
+  title: string;
+  subtitle: string;
+} {
+  const trimmed = name.trim();
+  // Pattern: "ADX (14) Trend Strength (+DI / -DI)" -> Title: "ADX (14)", Subtitle: "Trend Strength (+DI / -DI)"
+  const parenMidMatch = trimmed.match(/^([^()]+\([^)]+\))\s+(.+)$/);
+  if (parenMidMatch) {
+    return {
+      title: parenMidMatch[1].trim(),
+      subtitle: parenMidMatch[2].trim(),
+    };
+  }
+  // Pattern: "Delta River Net Delta & Slope" -> keep concise
+  const parenEndMatch = trimmed.match(/^([^(]+)\(([^)]+)\)$/);
+  if (parenEndMatch) {
+    const base = parenEndMatch[1].trim();
+    const inner = parenEndMatch[2].trim();
+    // If parenthetical is short numeric parameters (like "20 / 50 / 200" or "10, 3"), keep in title
+    if (/^[\d\s,/.-]+$/.test(inner)) {
+      return {
+        title: trimmed,
+        subtitle: category.replace(' & Moving Averages', ' Alignment'),
+      };
+    }
+    return {
+      title: base,
+      subtitle: inner,
+    };
+  }
+  return {
+    title: trimmed,
+    subtitle: category,
+  };
+}
+
+/**
+ * Circular SVG Win-Rate Progress Ring (Left of every indicator card)
+ */
+const WinRateRing: React.FC<{
+  winPct: number | null;
+  tp: number;
+  sl: number;
+}> = React.memo(({ winPct, tp, sl }) => {
+  const size = 46;
+  const strokeWidth = 3.5;
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const pct = winPct !== null ? Math.max(0, Math.min(100, winPct)) : 0;
+  const dashOffset = circumference - (pct / 100) * circumference;
+  const { stroke, text } = getWinPctColor(winPct);
+
+  return (
+    <div
+      className="relative flex flex-col items-center justify-center shrink-0"
+      title={`All-Time: ${winPct !== null ? `${winPct.toFixed(1)}%` : '--'} (${tp} TP / ${sl} SL)`}
+    >
+      <div className="relative w-[46px] h-[46px] flex items-center justify-center">
+        <svg width={size} height={size} className="-rotate-90">
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke="rgba(148,163,184,0.14)"
+            strokeWidth={strokeWidth}
+          />
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke={stroke}
+            strokeWidth={strokeWidth}
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={winPct !== null ? dashOffset : circumference}
+            className="transition-all duration-300"
+          />
+        </svg>
+        <span className={`absolute text-[11px] font-mono font-bold tabular-nums ${text}`}>
+          {winPct !== null ? `${Math.round(winPct)}%` : '--'}
+        </span>
+      </div>
+      {(tp > 0 || sl > 0) && (
+        <span className="text-[9px] font-mono text-slate-500 tabular-nums leading-none mt-0.5">
+          {tp}/{sl}
+        </span>
+      )}
+    </div>
+  );
+});
+WinRateRing.displayName = 'WinRateRing';
+
+/**
+ * Compact Mini Sparkline Wave / Bar Preview (Right of card before ON/OFF toggle)
+ * Deterministic per indicator shape + tinted dynamically by live bias / win rate.
+ */
+const MiniIndicatorSparkline: React.FC<{
+  id: string;
+  category: string;
+  winPct: number | null;
+  enabled: boolean;
+}> = React.memo(({ id, category, winPct, enabled }) => {
+  // Hash indicator id for distinct realistic wave shapes
+  let seed = 0;
+  for (let i = 0; i < id.length; i++) {
+    seed = (seed * 31 + id.charCodeAt(i)) % 997;
+  }
+
+  const isBarMode =
+    category === 'Volume, VPVR & Orderflow' && (id.includes('vpvr') || id.includes('footprint'));
+  const isPositive = winPct === null ? seed % 3 !== 0 : winPct >= 55;
+  const primaryColor = !enabled ? '#475569' : isPositive ? '#10B981' : '#F43F5E';
+  const secondaryColor = !enabled ? '#334155' : isPositive ? '#F43F5E' : '#10B981';
+
+  if (isBarMode) {
+    const heights = [6, 11, 16, 9, 19, 14, 21, 12];
+    return (
+      <svg width="46" height="24" viewBox="0 0 46 24" className="shrink-0 opacity-90" aria-hidden="true">
+        {heights.map((baseH, idx) => {
+          const h = Math.max(4, ((baseH + ((seed + idx * 7) % 9)) % 20) + 3);
+          const isUpBar = (idx + seed) % 3 !== 0;
+          return (
+            <rect
+              key={idx}
+              x={idx * 5.6 + 1}
+              y={23 - h}
+              width="3.6"
+              rx="1"
+              height={h}
+              fill={!enabled ? '#334155' : isUpBar ? '#10B981' : '#F43F5E'}
+              opacity={isUpBar ? 0.85 : 0.65}
+            />
+          );
+        })}
+      </svg>
+    );
+  }
+
+  // Dual-wave institutional sparkline (emerald + rose reference curves)
+  const pts1: string[] = [];
+  const pts2: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const x = 2 + i * 6;
+    const wave1 = Math.sin((i + (seed % 7)) * 0.95) * 6 + (isPositive ? 15 - i * 1.15 : 8 + i * 1.15);
+    const wave2 = Math.cos((i + (seed % 5)) * 0.85) * 5 + 13;
+    pts1.push(`${x.toFixed(1)},${Math.max(3, Math.min(21, wave1)).toFixed(1)}`);
+    pts2.push(`${x.toFixed(1)},${Math.max(3, Math.min(21, wave2)).toFixed(1)}`);
+  }
+
+  return (
+    <svg width="46" height="24" viewBox="0 0 46 24" className="shrink-0 opacity-90" aria-hidden="true">
+      <polyline
+        fill="none"
+        stroke={secondaryColor}
+        strokeWidth="1.2"
+        strokeOpacity="0.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={pts2.join(' ')}
+      />
+      <polyline
+        fill="none"
+        stroke={primaryColor}
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={pts1.join(' ')}
+      />
+    </svg>
+  );
+});
+MiniIndicatorSparkline.displayName = 'MiniIndicatorSparkline';
 
 export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
   report,
   aiSuite,
   enabledMap,
+  accuracyState,
+  signals = [],
+  discoveredPairs = [],
+  defaultSymbol = 'BTCUSDT',
   onToggleIndicator,
   onSetAllIndicators,
+  onSelectSignal,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<IndicatorSortMode>('default');
+  const [activeFilter, setActiveFilter] = useState<FilterChipId>('all');
+  const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
+  const [selectedIndicatorId, setSelectedIndicatorId] = useState<string | null>(null);
+  const [configVersion, setConfigVersion] = useState(0);
 
-  // Build complete deduplicated list of ALL indicators across core, 18+ checks, and 25 AI modules
+  const savedConfigs = useMemo(() => {
+    void configVersion;
+    return loadAllIndicatorConfigs();
+  }, [configVersion]);
+
+  const resolvedAccuracyState = useMemo(
+    () => accuracyState ?? loadIndicatorAccuracyState(),
+    [accuracyState]
+  );
+
+  // Build complete deduplicated list of ALL indicators across core, confluence checks, and AI modules
   const allIndicators: IndicatorDefinition[] = useMemo(() => {
     const seen = new Set<string>();
     const list: IndicatorDefinition[] = [];
@@ -66,18 +326,97 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
     return list;
   }, [report, aiSuite]);
 
+  const enrichedIndicators = useMemo(() => {
+    return allIndicators.map((ind, index) => ({
+      ...ind,
+      defaultIndex: index,
+      stats: getIndicatorStats(resolvedAccuracyState, ind.id),
+    }));
+  }, [allIndicators, resolvedAccuracyState]);
+
+  const filterChips = useMemo(
+    (): { id: FilterChipId; label: string; hot?: boolean }[] => [
+      { id: 'all', label: `All (${allIndicators.length})` },
+      { id: 'top', label: 'Top Performers', hot: true },
+      { id: 'Trend & Moving Averages', label: 'Trend' },
+      { id: 'Oscillators & Volatility', label: 'Oscillators' },
+      { id: 'Volume, VPVR & Orderflow', label: 'Orderflow' },
+      { id: 'SMC & Pivots', label: 'SMC' },
+      { id: 'Confluence Checks', label: 'Confluence' },
+      { id: 'AI & Quantitative Suite', label: 'AI Suite' },
+    ],
+    [allIndicators.length]
+  );
+
   const filteredIndicators = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return allIndicators;
-    return allIndicators.filter(
-      (item) =>
-        item.name.toLowerCase().includes(q) ||
-        item.category.toLowerCase().includes(q)
-    );
-  }, [allIndicators, searchQuery]);
+    let base = enrichedIndicators;
+
+    if (activeFilter === 'top') {
+      const highWinners = base.filter(
+        (item) => item.stats.allTimeWinPct !== null && item.stats.allTimeWinPct >= 65
+      );
+      if (highWinners.length > 0) {
+        base = [...highWinners].sort(
+          (a, b) => (b.stats.allTimeWinPct ?? -1) - (a.stats.allTimeWinPct ?? -1)
+        );
+      } else {
+        // Fallback when few signals resolved yet: show highest win% / most triggered
+        base = [...base]
+          .sort((a, b) => {
+            const wp = (b.stats.allTimeWinPct ?? -1) - (a.stats.allTimeWinPct ?? -1);
+            if (Math.abs(wp) > 0.01) return wp;
+            return b.stats.triggeredCount - a.stats.triggeredCount;
+          })
+          .slice(0, 15);
+      }
+    } else if (activeFilter !== 'all') {
+      base = base.filter((item) => item.category === activeFilter);
+    }
+
+    if (q) {
+      base = base.filter(
+        (item) =>
+          item.name.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q)
+      );
+    }
+
+    if (sortMode === 'default') return base;
+
+    return [...base].sort((a, b) => {
+      if (sortMode === 'highest_all') {
+        const aHas = a.stats.allTimeTotal > 0 ? 1 : 0;
+        const bHas = b.stats.allTimeTotal > 0 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
+        const diff = (b.stats.allTimeWinPct ?? -1) - (a.stats.allTimeWinPct ?? -1);
+        if (Math.abs(diff) > 0.001) return diff;
+        if (b.stats.allTimeTp !== a.stats.allTimeTp) return b.stats.allTimeTp - a.stats.allTimeTp;
+        return b.stats.allTimeTotal - a.stats.allTimeTotal;
+      }
+
+      if (sortMode === 'highest_today') {
+        const aHas = a.stats.todayTotal > 0 ? 1 : 0;
+        const bHas = b.stats.todayTotal > 0 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
+        const diff = (b.stats.todayWinPct ?? -1) - (a.stats.todayWinPct ?? -1);
+        if (Math.abs(diff) > 0.001) return diff;
+        if (b.stats.todayTp !== a.stats.todayTp) return b.stats.todayTp - a.stats.todayTp;
+        return (b.stats.allTimeWinPct ?? -1) - (a.stats.allTimeWinPct ?? -1);
+      }
+
+      const aHas = a.stats.allTimeTotal > 0 ? 1 : 0;
+      const bHas = b.stats.allTimeTotal > 0 ? 1 : 0;
+      if (bHas !== aHas) return bHas - aHas;
+      const diff = (a.stats.allTimeWinPct ?? 999) - (b.stats.allTimeWinPct ?? 999);
+      if (Math.abs(diff) > 0.001) return diff;
+      if (b.stats.allTimeSl !== a.stats.allTimeSl) return b.stats.allTimeSl - a.stats.allTimeSl;
+      return a.defaultIndex - b.defaultIndex;
+    });
+  }, [enrichedIndicators, activeFilter, searchQuery, sortMode]);
 
   const grouped = useMemo(() => {
-    const map = new Map<string, IndicatorDefinition[]>();
+    const map = new Map<string, typeof filteredIndicators>();
     for (const item of filteredIndicators) {
       const existing = map.get(item.category) || [];
       existing.push(item);
@@ -93,134 +432,368 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
 
   const allIds = useMemo(() => allIndicators.map((i) => i.id), [allIndicators]);
 
-  return (
-    <section className="space-y-4 pb-8">
-      {/* Compact Header with Search & All ON/OFF Controls */}
-      <div className="rounded-[22px] bg-[#0D1424] border border-slate-800/80 p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-orange-500 to-amber-600 flex items-center justify-center text-white shadow-lg shadow-orange-500/20 shrink-0">
-              <Sliders className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-base sm:text-lg font-extrabold text-white tracking-tight">
-                Indicators
-              </h2>
-              <p className="text-xs text-slate-400 tabular-nums">
-                {enabledCount} of {allIndicators.length} Active
-              </p>
-            </div>
+  const navList = useMemo(
+    () => (filteredIndicators.length > 0 ? filteredIndicators : enrichedIndicators),
+    [filteredIndicators, enrichedIndicators]
+  );
+
+  const selectedIndicatorEntry = useMemo(() => {
+    if (!selectedIndicatorId) return null;
+    const idx = navList.findIndex((item) => item.id === selectedIndicatorId);
+    if (idx >= 0) return { item: navList[idx], index: idx, list: navList };
+    const fallbackIdx = enrichedIndicators.findIndex((item) => item.id === selectedIndicatorId);
+    if (fallbackIdx >= 0) {
+      return {
+        item: enrichedIndicators[fallbackIdx],
+        index: fallbackIdx,
+        list: enrichedIndicators,
+      };
+    }
+    return null;
+  }, [selectedIndicatorId, navList, enrichedIndicators]);
+
+  if (selectedIndicatorEntry) {
+    const { item, index, list } = selectedIndicatorEntry;
+    return (
+      <IndicatorDetailModal
+        indicator={item}
+        indicatorIndex={index}
+        totalIndicators={list.length}
+        enabled={isIndicatorEnabled(enabledMap, item.id)}
+        stats={item.stats}
+        signals={signals}
+        enabledMap={enabledMap}
+        discoveredPairs={discoveredPairs}
+        defaultSymbol={defaultSymbol}
+        onBack={() => setSelectedIndicatorId(null)}
+        onPrev={() => {
+          const prevIdx = (index - 1 + list.length) % list.length;
+          setSelectedIndicatorId(list[prevIdx].id);
+        }}
+        onNext={() => {
+          const nextIdx = (index + 1) % list.length;
+          setSelectedIndicatorId(list[nextIdx].id);
+        }}
+        onToggleIndicator={onToggleIndicator}
+        onSelectSignal={onSelectSignal}
+        onConfigSaved={() => setConfigVersion((v) => v + 1)}
+      />
+    );
+  }
+
+  const toggleCategoryAccordion = (category: string) => {
+    setCollapsedCategories((prev) => ({
+      ...prev,
+      [category]: !prev[category],
+    }));
+  };
+
+  const renderIndicatorCard = (
+    ind: IndicatorDefinition & { stats: IndicatorAccuracyStats },
+    rankNumber?: number
+  ) => {
+    const enabled = isIndicatorEnabled(enabledMap, ind.id);
+    const voteWeight = savedConfigs[ind.id]?.voteWeight ?? 1;
+    const { title, subtitle } = splitIndicatorTitle(ind.name, ind.category);
+    const {
+      allTimeTp,
+      allTimeSl,
+      allTimeWinPct,
+      todayTp,
+      todaySl,
+      todayWinPct,
+      triggeredCount,
+    } = ind.stats;
+
+    const todayPctStr = todayWinPct !== null ? `${todayWinPct.toFixed(1)}%` : '--';
+    const todayColor = getWinPctColor(todayWinPct).text;
+
+    return (
+      <div
+        key={ind.id}
+        onClick={() => setSelectedIndicatorId(ind.id)}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setSelectedIndicatorId(ind.id);
+          }
+        }}
+        className={`rounded-2xl px-3.5 py-3 flex items-center justify-between gap-3 border backdrop-blur-md transition-all duration-150 cursor-pointer select-none group ${
+          enabled
+            ? 'bg-[#101827]/85 border-white/[0.08] hover:border-emerald-500/40 hover:bg-[#131E32]/95'
+            : 'bg-[#0C121E]/75 border-white/[0.05] hover:border-white/[0.12] opacity-80'
+        }`}
+      >
+        {/* Left: Circular SVG Win-Rate Progress Ring */}
+        <WinRateRing winPct={allTimeWinPct} tp={allTimeTp} sl={allTimeSl} />
+
+        {/* Center: Bold Name, Concise Subtitle, Single-Line Today & Triggered Stat Summary */}
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {rankNumber !== undefined && (
+              <span className="text-[11px] font-mono font-bold text-slate-500 tabular-nums shrink-0">
+                #{rankNumber}
+              </span>
+            )}
+            <span
+              className={`text-sm font-bold tracking-tight truncate group-hover:text-emerald-300 transition-colors ${
+                enabled ? 'text-white' : 'text-slate-400'
+              }`}
+            >
+              {title}
+            </span>
+            {voteWeight > 1 && (
+              <span className="text-[10px] font-mono font-bold text-amber-400 tabular-nums shrink-0">
+                {voteWeight}x
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="text-[11px] text-slate-400 truncate leading-snug">{subtitle}</div>
+
+          <div className="text-[11px] font-mono text-slate-400 tabular-nums truncate pt-0.5">
+            <span>Today: </span>
+            <span className={`font-semibold ${todayColor}`}>{todayPctStr}</span>
+            <span className="text-slate-500">
+              {' '}
+              ({todayTp} TP / {todaySl} SL)
+            </span>
+            <span className="text-slate-600 mx-1.5">•</span>
+            <span className="text-slate-400">
+              Triggered: <strong className="text-slate-200">{triggeredCount}</strong>{' '}
+              {triggeredCount === 1 ? 'signal' : 'signals'}
+            </span>
+          </div>
+        </div>
+
+        {/* Right: Mini Sparkline Preview + Sleek Isolated ON/OFF Toggle */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="hidden xs:block sm:block">
+            <MiniIndicatorSparkline
+              id={ind.id}
+              category={ind.category}
+              winPct={allTimeWinPct}
+              enabled={enabled}
+            />
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enabled}
+            aria-label={`Toggle ${ind.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleIndicator(ind.id);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.stopPropagation();
+              }
+            }}
+            className="p-1 -m-1 rounded-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+          >
+            <div
+              className={`relative w-11 h-6 rounded-full transition-all duration-200 ${
+                enabled
+                  ? 'bg-emerald-500 shadow-[0_0_12px_rgba(16,185,129,0.45)]'
+                  : 'bg-slate-700/90'
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                  enabled ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </div>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section className="space-y-4 pb-24">
+      {/* Top Header: Indicators Title + Active Counter + Compact ALL ON / ALL OFF Pill */}
+      <div className="space-y-3.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-2xl font-extrabold text-white tracking-tight leading-tight">
+              Indicators
+            </h2>
+            <p className="text-xs text-slate-400 font-mono tabular-nums mt-0.5">
+              {enabledCount} of {allIndicators.length} Active
+            </p>
+          </div>
+
+          {/* Compact Segmented ALL ON / ALL OFF Pill */}
+          <div className="inline-flex items-center rounded-xl bg-[#101827]/90 border border-white/[0.1] p-0.5 shrink-0">
             <button
               type="button"
               onClick={() => onSetAllIndicators(allIds, true)}
-              className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold transition-all cursor-pointer"
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
+                enabledCount === allIndicators.length
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : 'text-slate-300 hover:text-white'
+              }`}
             >
-              All ON
+              ALL ON
             </button>
+            <span className="text-slate-700 text-xs select-none">/</span>
             <button
               type="button"
               onClick={() => onSetAllIndicators(allIds, false)}
-              className="px-3 py-1.5 rounded-xl bg-[#080E1B] hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-bold transition-all cursor-pointer"
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
+                enabledCount === 0
+                  ? 'bg-rose-500/20 text-rose-300'
+                  : 'text-slate-300 hover:text-white'
+              }`}
             >
-              All OFF
+              ALL OFF
             </button>
           </div>
         </div>
 
-        {/* Search Input */}
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search indicator name..."
-            className="w-full pl-10 pr-9 py-2.5 rounded-xl bg-[#080E1B] border border-slate-800 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-          />
-          {searchQuery && (
+        {/* Search Input + Win % Sorting Dropdown */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search indicator name..."
+              className="w-full pl-10 pr-9 py-2.5 rounded-xl bg-[#101827]/85 border border-white/[0.08] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500/60 transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs cursor-pointer"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          <div className="relative shrink-0 sm:w-60">
+            <ArrowUpDown className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <select
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as IndicatorSortMode)}
+              aria-label="Sort indicators by accuracy"
+              className="w-full pl-9 pr-8 py-2.5 rounded-xl bg-[#101827]/85 border border-white/[0.08] text-xs font-mono font-semibold text-slate-200 focus:outline-none focus:border-emerald-500/60 cursor-pointer appearance-none"
+            >
+              {(Object.keys(SORT_LABELS) as IndicatorSortMode[]).map((mode) => (
+                <option key={mode} value={mode} className="bg-[#0D1424] text-slate-100">
+                  Sort: {SORT_LABELS[mode]}
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-slate-500">
+              ▼
+            </span>
+          </div>
+        </div>
+
+        {/* Horizontal Scrollable Filter Pills */}
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+          {filterChips.map((chip) => {
+            const isActive = activeFilter === chip.id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => setActiveFilter(chip.id)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                  isActive
+                    ? 'bg-emerald-500/15 border-emerald-500/70 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
+                    : 'bg-[#101827]/80 border-white/[0.08] text-slate-300 hover:border-white/[0.18] hover:text-white'
+                }`}
+              >
+                <span>{chip.label}</span>
+                {chip.hot && <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Indicator Cards: Collapsible Category Accordions in Default Mode, or Ranked Leaderboard */}
+      {filteredIndicators.length === 0 ? (
+        <div className="rounded-2xl bg-[#101827]/80 border border-white/[0.08] p-8 text-center space-y-2">
+          <p className="text-sm font-semibold text-slate-200">No indicators match your filter</p>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setActiveFilter('all');
+              setSortMode('default');
+            }}
+            className="text-xs font-mono text-emerald-400 hover:text-emerald-300 cursor-pointer"
+          >
+            Reset filters
+          </button>
+        </div>
+      ) : sortMode === 'default' && activeFilter !== 'top' ? (
+        <div className="space-y-4">
+          {grouped.map(([category, items]) => {
+            const isCollapsed = Boolean(collapsedCategories[category]);
+            const activeInCat = items.filter((i) => isIndicatorEnabled(enabledMap, i.id)).length;
+            return (
+              <div key={category} className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => toggleCategoryAccordion(category)}
+                  aria-expanded={!isCollapsed}
+                  className="w-full flex items-center justify-between gap-2 px-1 py-1 text-left group cursor-pointer"
+                >
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 group-hover:text-slate-200 transition-colors font-mono tabular-nums">
+                    {category.toUpperCase()} ({activeInCat}/{items.length} ON)
+                  </span>
+                  {isCollapsed ? (
+                    <ChevronDown className="w-4 h-4 text-slate-500 group-hover:text-slate-200 transition-colors shrink-0" />
+                  ) : (
+                    <ChevronUp className="w-4 h-4 text-slate-500 group-hover:text-slate-200 transition-colors shrink-0" />
+                  )}
+                </button>
+
+                {!isCollapsed && (
+                  <div className="space-y-2">
+                    {items.map((ind) => renderIndicatorCard(ind))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 font-mono">
+              {activeFilter === 'top' && sortMode === 'default'
+                ? `TOP PERFORMERS (${filteredIndicators.length})`
+                : `${SORT_LABELS[sortMode].toUpperCase()} (${filteredIndicators.length})`}
+            </span>
             <button
               type="button"
-              onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs cursor-pointer"
+              onClick={() => {
+                setSortMode('default');
+                setActiveFilter('all');
+              }}
+              className="text-[11px] font-mono text-slate-400 hover:text-emerald-300 cursor-pointer"
             >
-              ✕
+              Show Categories
             </button>
-          )}
-        </div>
-      </div>
-
-      {/* Pure Name + ON/OFF Toggle List Grouped by Category */}
-      <div className="space-y-4">
-        {grouped.map(([category, items]) => (
-          <div
-            key={category}
-            className="rounded-[22px] bg-[#0D1424] border border-slate-800/80 overflow-hidden"
-          >
-            <div className="px-4 py-3 bg-[#090F1D] border-b border-slate-800/80 flex items-center justify-between">
-              <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
-                {category}
-              </h3>
-              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                {items.filter((i) => isIndicatorEnabled(enabledMap, i.id)).length}/{items.length} ON
-              </span>
-            </div>
-
-            <div className="divide-y divide-slate-800/60">
-              {items.map((ind) => {
-                const enabled = isIndicatorEnabled(enabledMap, ind.id);
-                return (
-                  <div
-                    key={ind.id}
-                    onClick={() => onToggleIndicator(ind.id)}
-                    role="switch"
-                    aria-checked={enabled}
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onToggleIndicator(ind.id);
-                      }
-                    }}
-                    className="px-4 py-3.5 flex items-center justify-between gap-4 hover:bg-[#121C32] transition-colors cursor-pointer select-none min-h-[54px]"
-                  >
-                    <span
-                      className={`text-sm font-semibold truncate ${
-                        enabled ? 'text-white' : 'text-slate-500'
-                      }`}
-                    >
-                      {ind.name}
-                    </span>
-
-                    <div className="flex items-center gap-2.5 shrink-0">
-                      <span
-                        className={`text-[11px] font-bold font-mono w-7 text-right ${
-                          enabled ? 'text-emerald-400' : 'text-slate-500'
-                        }`}
-                      >
-                        {enabled ? 'ON' : 'OFF'}
-                      </span>
-                      <div
-                        className={`relative w-11 h-6 rounded-full transition-colors duration-200 ${
-                          enabled ? 'bg-emerald-500' : 'bg-slate-700'
-                        }`}
-                      >
-                        <span
-                          className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${
-                            enabled ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
           </div>
-        ))}
-      </div>
+          <div className="space-y-2">
+            {filteredIndicators.map((ind, idx) => renderIndicatorCard(ind, idx + 1))}
+          </div>
+        </div>
+      )}
     </section>
   );
 };

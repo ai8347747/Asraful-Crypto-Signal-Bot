@@ -13,6 +13,15 @@ import {
 
 export type TakeProfitTarget = MultiTierTakeProfit;
 
+export interface EntryIndicatorSnapshotItem {
+  id: string;
+  name: string;
+  category: string;
+  signal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED';
+  badge: string;
+  reading: string;
+}
+
 export interface CentralSignalRecord {
   id: string;
   symbol: string;
@@ -64,6 +73,11 @@ export interface CentralSignalRecord {
   signalTierLabel?: string;
   slTrailedToBreakeven?: boolean;
   originalStopLoss?: number;
+  slHitAt?: number;
+  slHitPrice?: number;
+  slHitReasonSummary?: string;
+  enabledIndicatorIdsAtEntry?: string[];
+  entryIndicatorSnapshot?: EntryIndicatorSnapshotItem[];
 }
 
 export type SignalItem = CentralSignalRecord;

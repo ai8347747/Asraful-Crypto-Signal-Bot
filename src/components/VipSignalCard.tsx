@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Copy, Check, ExternalLink, Send } from 'lucide-react';
+import { Copy, Check, ExternalLink, Send, ShieldAlert, ArrowUpRight } from 'lucide-react';
 import {
   CentralSignalRecord,
   formatSignalPrice,
@@ -15,6 +15,7 @@ interface VipSignalCardProps {
   isLatest?: boolean;
   onSelect?: (signal: CentralSignalRecord) => void;
   onResendTelegram?: (signal: CentralSignalRecord) => void;
+  onOpenSlFailureAnalysis?: (signal: CentralSignalRecord) => void;
 }
 
 export const VipSignalCard: React.FC<VipSignalCardProps> = ({
@@ -22,6 +23,7 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   isLatest = false,
   onSelect,
   onResendTelegram,
+  onOpenSlFailureAnalysis,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -510,11 +512,24 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 pr-10 sm:pr-0">
           <span className="text-[9px] text-slate-500 truncate">
             {sig.priceSource || 'Global Aggregated'}
           </span>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
+            {onSelect && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelect(sig);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border bg-sky-500/12 border-sky-500/40 text-sky-300 hover:bg-sky-500/25 text-[10px] font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span>View Signal</span>
+                <ArrowUpRight className="w-3 h-3 shrink-0" />
+              </button>
+            )}
             {onResendTelegram && (
               <button
                 type="button"
@@ -522,26 +537,43 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
                   e.stopPropagation();
                   onResendTelegram(sig);
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border bg-emerald-600/20 border-emerald-500/50 text-emerald-300 hover:bg-emerald-600/35 text-[10px] font-bold transition-all"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border bg-emerald-600/20 border-emerald-500/50 text-emerald-300 hover:bg-emerald-600/35 text-[10px] font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Send className="w-3 h-3" />
+                <Send className="w-3 h-3 shrink-0" />
                 {sig.telegramStatus === 'SENT' ? 'Resend TG' : 'Send TG'}
               </button>
             )}
             <button
               type="button"
               onClick={handleCopyVip}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-bold transition-all ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 copied
                   ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
                   : 'bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-700 hover:text-white'
               }`}
             >
-              {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              {copied ? <Check className="w-3 h-3 text-emerald-400 shrink-0" /> : <Copy className="w-3 h-3 shrink-0" />}
               {copied ? 'Copied ✓' : 'Copy VIP Signal'}
             </button>
           </div>
         </div>
+
+        {sig.signalStatus === 'SL HIT' && onOpenSlFailureAnalysis && (
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSlFailureAnalysis(sig);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-rose-500/12 to-amber-500/12 hover:from-rose-500/22 hover:to-amber-500/22 border border-rose-500/35 hover:border-amber-400/50 text-amber-200 hover:text-white text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <span>SL Failure Analysis</span>
+              <ArrowUpRight className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            </button>
+          </div>
+        )}
       </div>
     </article>
   );

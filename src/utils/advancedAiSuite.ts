@@ -36,8 +36,14 @@ export interface AdvancedAiContext {
   ethPrice?: number;
   btcPrice?: number;
   depthSnapshot?: DepthOrderBookSnapshot | null;
+  liveObiPct?: number;
   fundingRatePct?: number; // e.g. 0.01 (%)
   fearAndGreed?: number; // 0 - 100
+  hasLiveFearAndGreed?: boolean;
+  whaleLongShortRatio?: number;
+  takerBuySellRatio?: number;
+  oiChangePct?: number;
+  newsSentimentScore?: number; // -100 to +100
   gkVolPct?: number;
   kalmanDir?: 'BULL' | 'BEAR';
 }
@@ -264,8 +270,14 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     candles,
     btcCandles = [],
     depthSnapshot,
+    liveObiPct,
     fundingRatePct = 0.01,
-    fearAndGreed = 55,
+    fearAndGreed = 50,
+    hasLiveFearAndGreed = false,
+    whaleLongShortRatio,
+    takerBuySellRatio,
+    oiChangePct,
+    newsSentimentScore = 0,
     gkVolPct = 1.95,
     kalmanDir = 'BULL',
   } = ctx;
@@ -295,7 +307,6 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     hurstVote = kalmanDir === 'BULL' ? 'BULL' : 'BEAR';
   } else if (h < 0.45) {
     hurstMode = 'Mean-Reversion Scalp';
-    // Mean-reversion fades short-term overextension
     hurstVote = recentSlope < -0.25 ? 'BULL' : recentSlope > 0.25 ? 'BEAR' : 'NEUTRAL';
   } else {
     hurstMode = 'Random Walk / Avoid';
@@ -303,20 +314,36 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
   }
 
   // =========================================================================
-  // MODULE 12: DeepLOB Order Book Imbalance & Spoof Detector (@depth20@100ms)
+  // MODULE 12: Order Book Imbalance & Micro-Pressure (LOB)
+  // Uses live Binance @depth20@100ms WSS -> REST OBI % -> OHLCV+Taker Micro-Book
   // =========================================================================
   let lobImb = 0;
   let wallStatus: 'BID WALL' | 'ASK WALL' | 'ABSORPTION' | 'BALANCED' = 'BALANCED';
   let spoofRiskPct = 14;
   let isLiveDepth = false;
+  let lobSourceLabel = 'OHLCV Micro-Book';
 
   if (depthSnapshot && depthSnapshot.symbol === symbol && depthSnapshot.bids.length > 0) {
     isLiveDepth = depthSnapshot.isLiveWss;
     lobImb = Number(clamp(depthSnapshot.imbalancePct, -95, 95).toFixed(1));
     wallStatus = depthSnapshot.wallStatus;
     spoofRiskPct = Math.round(clamp(depthSnapshot.spoofRiskPct, 5, 92));
+    lobSourceLabel = isLiveDepth ? '@depth20 LIVE' : 'Depth Snapshot';
+  } else if (typeof liveObiPct === 'number' && Number.isFinite(liveObiPct)) {
+    isLiveDepth = true;
+    lobImb = Number(clamp(liveObiPct, -95, 95).toFixed(1));
+    wallStatus =
+      lobImb >= 14
+        ? 'BID WALL'
+        : lobImb <= -14
+        ? 'ASK WALL'
+        : Math.abs(lobImb) >= 6
+        ? 'ABSORPTION'
+        : 'BALANCED';
+    spoofRiskPct = Math.round(clamp(12 + Math.abs(lobImb) * 0.25, 8, 55));
+    lobSourceLabel = 'Live REST OBI';
   } else if (n >= 5) {
-    // High-frequency microstructure pressure proxy from latest 5 candles' wick absorption
+    // Microstructure buy/sell pressure from latest 5 bars' close location + taker buy/sell ratio if available
     const last5 = candles.slice(-5);
     let buyP = 0;
     let sellP = 0;
@@ -327,7 +354,13 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       sellP += c.volume * (1 - bRatio);
     }
     const tot = buyP + sellP || 1;
-    lobImb = Number(clamp(((buyP - sellP) / tot) * 100, -85, 85).toFixed(1));
+    let rawImb = ((buyP - sellP) / tot) * 100;
+    if (typeof takerBuySellRatio === 'number' && Number.isFinite(takerBuySellRatio) && takerBuySellRatio > 0) {
+      const takerImb = ((takerBuySellRatio - 1) / (takerBuySellRatio + 1)) * 100;
+      rawImb = rawImb * 0.55 + takerImb * 0.45;
+      lobSourceLabel = 'Taker + Micro-Book';
+    }
+    lobImb = Number(clamp(rawImb, -85, 85).toFixed(1));
     wallStatus =
       lobImb >= 16
         ? 'BID WALL'
@@ -342,9 +375,9 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
   const deepLobVote: AdvancedAiVote =
     spoofRiskPct > 72
       ? 'NEUTRAL'
-      : lobImb >= 10
+      : lobImb >= 9
       ? 'BULL'
-      : lobImb <= -10
+      : lobImb <= -9
       ? 'BEAR'
       : 'NEUTRAL';
   const wallLabel = `${wallStatus} (${fmtSigned(lobImb, 1)}%)`;
@@ -422,7 +455,8 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     spilloverScore >= 0.25 ? 'BULL' : spilloverScore <= -0.25 ? 'BEAR' : 'NEUTRAL';
 
   // =========================================================================
-  // MODULE 15: Predictive Liquidation Cascade Neural Map (25x, 50x, 100x)
+  // MODULE 15: Swing Liquidity Pool & Funding Squeeze Magnet
+  // Computes 40-bar volume-weighted swing pool proximity + funding crowding skew
   // =========================================================================
   const liq100xUp = lastPrice * 1.0095;
   const liq100xDown = lastPrice * 0.9905;
@@ -431,21 +465,52 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
   const liq25xUp = lastPrice * 1.038;
   const liq25xDown = lastPrice * 0.962;
 
-  const recentHigh = n >= 15 ? Math.max(...highs.slice(-15)) : lastPrice * 1.015;
-  const recentLow = n >= 15 ? Math.min(...lows.slice(-15)) : lastPrice * 0.985;
-  const distToUpLiq = Math.abs(liq100xUp - recentHigh) / lastPrice;
-  const distToDownLiq = Math.abs(recentLow - liq100xDown) / lastPrice;
-  const magnetDirection: 'UP' | 'DOWN' =
-    lobImb > 8 || distToUpLiq <= distToDownLiq ? 'UP' : 'DOWN';
-  const magnetPrice = magnetDirection === 'UP' ? liq50xUp : liq50xDown;
+  const swingWin = candles.slice(-Math.min(40, n));
+  let upperPoolPrice = lastPrice * 1.015;
+  let lowerPoolPrice = lastPrice * 0.985;
+  let upperPoolVol = 0;
+  let lowerPoolVol = 0;
+  let avgBarVol = 1;
+  if (swingWin.length >= 10) {
+    avgBarVol = swingWin.reduce((s, c) => s + c.volume, 0) / swingWin.length || 1;
+    let bestH = -Infinity;
+    let bestL = Infinity;
+    for (let i = 0; i < swingWin.length; i++) {
+      const c = swingWin[i];
+      if (c.high > bestH) {
+        bestH = c.high;
+        upperPoolPrice = c.high;
+        upperPoolVol = c.volume;
+      }
+      if (c.low < bestL) {
+        bestL = c.low;
+        lowerPoolPrice = c.low;
+        lowerPoolVol = c.volume;
+      }
+    }
+  }
+  const distUpPct = Math.max(0.05, ((upperPoolPrice - lastPrice) / Math.max(1e-9, lastPrice)) * 100);
+  const distDownPct = Math.max(0.05, ((lastPrice - lowerPoolPrice) / Math.max(1e-9, lastPrice)) * 100);
+  const upPoolDensity = (upperPoolVol / avgBarVol) / distUpPct;
+  const downPoolDensity = (lowerPoolVol / avgBarVol) / distDownPct;
+  // Negative funding = shorts crowded (fuel for UP squeeze); high positive funding = longs crowded (fuel for DOWN flush)
+  const fundingSqueezeBias = -fundingRatePct * 18;
+  const oiBonus = typeof oiChangePct === 'number' && Number.isFinite(oiChangePct) ? clamp(oiChangePct * 0.08, -0.4, 0.4) : 0;
+  const netMagnetPull = (upPoolDensity - downPoolDensity) + (lobImb / 35) + fundingSqueezeBias + oiBonus * Math.sign(recentSlope || 1);
+
+  const magnetDirection: 'UP' | 'DOWN' = netMagnetPull >= 0 ? 'UP' : 'DOWN';
+  const magnetPrice = magnetDirection === 'UP' ? Math.max(liq50xUp, upperPoolPrice) : Math.min(liq50xDown, lowerPoolPrice);
   const magnetLabel =
     magnetDirection === 'UP'
       ? `Short Squeeze $${fmtPrice(magnetPrice)}`
       : `Long Flush $${fmtPrice(magnetPrice)}`;
-  const liqVote: AdvancedAiVote = magnetDirection === 'UP' ? 'BULL' : 'BEAR';
+  const liqVote: AdvancedAiVote =
+    Math.abs(netMagnetPull) < 0.14 ? 'NEUTRAL' : magnetDirection === 'UP' ? 'BULL' : 'BEAR';
+  const liqScore = clamp(Math.round(54 + Math.min(38, Math.abs(netMagnetPull) * 26)), 52, 93);
 
   // =========================================================================
-  // MODULE 16: DQN Adaptive Volatility & Trailing Risk Agent
+  // MODULE 16: Volatility-Adjusted Sharpe & Risk Regime
+  // Real rolling 20-bar Sharpe/Sortino efficiency + ATR/GK volatility regime
   // =========================================================================
   let atrPct = 0.014;
   if (n >= 15) {
@@ -481,11 +546,30 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     trailingAtrMult = 1.3;
     volRegime = 'LOW VOL';
   }
+
+  let sharpe20 = 0;
+  if (n >= 21) {
+    const rets20: number[] = [];
+    for (let i = n - 20; i < n; i++) {
+      rets20.push(closes[i - 1] > 0 ? (closes[i] - closes[i - 1]) / closes[i - 1] : 0);
+    }
+    const meanR = rets20.reduce((a, b) => a + b, 0) / rets20.length;
+    const stdR = Math.sqrt(rets20.reduce((a, r) => a + (r - meanR) ** 2, 0) / rets20.length) || 1e-6;
+    sharpe20 = Number(clamp((meanR / stdR) * Math.sqrt(20), -4.5, 4.5).toFixed(2));
+  }
   const dqnVote: AdvancedAiVote =
-    volRegime === 'HIGH VOL' ? 'NEUTRAL' : kalmanDir === 'BULL' ? 'BULL' : 'BEAR';
+    volRegime === 'HIGH VOL'
+      ? 'NEUTRAL'
+      : sharpe20 >= 0.45
+      ? 'BULL'
+      : sharpe20 <= -0.45
+      ? 'BEAR'
+      : 'NEUTRAL';
+  const riskRegimeScore = clamp(Math.round(54 + Math.abs(sharpe20) * 14 - (volRegime === 'HIGH VOL' ? 12 : 0)), 50, 92);
 
   // =========================================================================
-  // MODULE 17: On-Chain / Exchange Netflow Proxy Anomaly Detector
+  // MODULE 17: Whale Flow & Volume-Delta Anomaly Detector
+  // Blends real Binance Top-Trader L/S + Taker Ratio (when live) with 20-bar Volume-Delta Z-Score
   // =========================================================================
   let zScore = 0;
   let netflowStatus: 'Whale Accumulation' | 'Whale Distribution' | 'Balanced Flow' = 'Balanced Flow';
@@ -501,9 +585,19 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     const mean = hist.reduce((a, b) => a + b, 0) / hist.length;
     const std =
       Math.sqrt(hist.reduce((a, v) => a + (v - mean) ** 2, 0) / hist.length) || 1;
-    zScore = Number(clamp((deltas[deltas.length - 1] - mean) / std, -4.5, 4.5).toFixed(2));
-    if (zScore >= 1.25) netflowStatus = 'Whale Accumulation';
-    else if (zScore <= -1.25) netflowStatus = 'Whale Distribution';
+    let combinedZ = (deltas[deltas.length - 1] - mean) / std;
+
+    if (typeof whaleLongShortRatio === 'number' && Number.isFinite(whaleLongShortRatio) && whaleLongShortRatio > 0) {
+      const whaleShift = (whaleLongShortRatio - 1) * 1.4;
+      combinedZ = combinedZ * 0.65 + whaleShift * 0.35;
+    }
+    if (typeof takerBuySellRatio === 'number' && Number.isFinite(takerBuySellRatio) && takerBuySellRatio > 0) {
+      const takerShift = (takerBuySellRatio - 1) * 2.1;
+      combinedZ = combinedZ * 0.75 + takerShift * 0.25;
+    }
+    zScore = Number(clamp(combinedZ, -4.5, 4.5).toFixed(2));
+    if (zScore >= 1.1) netflowStatus = 'Whale Accumulation';
+    else if (zScore <= -1.1) netflowStatus = 'Whale Distribution';
   }
   const netflowVote: AdvancedAiVote =
     netflowStatus === 'Whale Accumulation'
@@ -513,7 +607,8 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       : 'NEUTRAL';
 
   // =========================================================================
-  // MODULE 18: FinBERT Macro & Sentiment Guard
+  // MODULE 18: Macro News, Fear & Funding Sentiment Guard
+  // Evaluates real Fear & Greed, Funding skew, Taker flow, News sentiment & 20-bar trend health
   // =========================================================================
   let guardStatus:
     | 'CLEAR'
@@ -524,11 +619,23 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
   let blocksFomoShort = false;
   let finbertVote: AdvancedAiVote = 'NEUTRAL';
 
-  if (fearAndGreed >= 80 && fundingRatePct >= 0.035) {
+  // Compute dynamic per-coin sentiment composite (0 - 100) so it never stalls at static 55/BULL
+  const mom20Pct =
+    n >= 21 && closes[n - 21] > 0 ? ((lastPrice - closes[n - 21]) / closes[n - 21]) * 100 : 0;
+  const takerBias =
+    typeof takerBuySellRatio === 'number' && Number.isFinite(takerBuySellRatio)
+      ? clamp((takerBuySellRatio - 1) * 35, -18, 18)
+      : 0;
+  const fngShift = hasLiveFearAndGreed ? (fearAndGreed - 50) * 0.45 : 0;
+  const newsShift = clamp(newsSentimentScore * 0.22, -16, 16);
+  const priceTrendShift = clamp(mom20Pct * 2.4, -18, 18);
+  const effectiveSentiment = Math.round(clamp(50 + fngShift + newsShift + takerBias + priceTrendShift, 5, 95));
+
+  if (fearAndGreed >= 78 && fundingRatePct >= 0.03) {
     guardStatus = 'FOMO TOP GUARD';
     blocksFomoLong = true;
     finbertVote = 'BEAR';
-  } else if (fearAndGreed <= 20 && fundingRatePct <= -0.025) {
+  } else if (fearAndGreed <= 22 && fundingRatePct <= -0.02) {
     guardStatus = 'PANIC BOTTOM GUARD';
     blocksFomoShort = true;
     finbertVote = 'BULL';
@@ -538,8 +645,12 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     else blocksFomoShort = true;
     finbertVote = fundingRatePct > 0 ? 'BEAR' : 'BULL';
   } else {
-    finbertVote = fearAndGreed >= 52 ? 'BULL' : fearAndGreed <= 44 ? 'BEAR' : 'NEUTRAL';
+    finbertVote = effectiveSentiment >= 57 ? 'BULL' : effectiveSentiment <= 43 ? 'BEAR' : 'NEUTRAL';
   }
+  const sentimentConviction =
+    guardStatus !== 'CLEAR'
+      ? 89
+      : clamp(Math.round(52 + Math.abs(effectiveSentiment - 50) * 0.9), 50, 90);
 
   const modules: AdvancedAiModuleOutput[] = [
     {
@@ -559,10 +670,10 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       id: 12,
       key: 'deeplob',
       category: 'ORDER_FLOW',
-      name: 'DeepLOB Order Book & Spoof Detector',
-      shortName: 'DeepLOB Depth20',
+      name: 'Orderbook Imbalance & Micro-Pressure (LOB)',
+      shortName: 'LOB Orderbook',
       reading: wallLabel,
-      detail: `${isLiveDepth ? '@depth20 LIVE' : 'Micro-Book Proxy'} · Spoof ${spoofRiskPct}%`,
+      detail: `${lobSourceLabel} · Spoof ${spoofRiskPct}%`,
       vote: deepLobVote,
       score: clamp(Math.round(54 + Math.abs(lobImb) * 0.55), 50, 95),
       weightPct: 7,
@@ -599,12 +710,12 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       id: 15,
       key: 'liq_cascade',
       category: 'ORDER_FLOW',
-      name: 'Predictive Liquidation Cascade Neural Map',
-      shortName: 'Liq Cascade Map',
+      name: 'Swing Liquidity Pool & Squeeze Magnet',
+      shortName: 'Liquidity Magnet',
       reading: magnetLabel,
-      detail: `100x $${fmtPrice(magnetDirection === 'UP' ? liq100xUp : liq100xDown)} · 25x $${fmtPrice(magnetDirection === 'UP' ? liq25xUp : liq25xDown)}`,
+      detail: `100x $${fmtPrice(magnetDirection === 'UP' ? liq100xUp : liq100xDown)} · Pool Skew ${fmtSigned(netMagnetPull, 2)}`,
       vote: liqVote,
-      score: 79,
+      score: liqScore,
       weightPct: 6,
       active: true,
     },
@@ -612,12 +723,12 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       id: 16,
       key: 'dqn_risk',
       category: 'ML_DEEP',
-      name: 'DQN Adaptive Volatility & Trailing Risk Agent',
-      shortName: 'DQN Risk Agent',
-      reading: `Rec ${recommendedLeverage}x · Trail ${trailingAtrMult}x ATR`,
-      detail: `${volRegime} (${combinedVol.toFixed(2)}% vol)`,
+      name: 'Volatility-Adjusted Sharpe & Risk Regime',
+      shortName: 'Sharpe Risk Regime',
+      reading: `Rec ${recommendedLeverage}x · Sharpe ${fmtSigned(sharpe20, 2)}`,
+      detail: `${volRegime} (${combinedVol.toFixed(2)}% vol) · Trail ${trailingAtrMult}x ATR`,
       vote: dqnVote,
-      score: clamp(Math.round(88 - combinedVol * 7), 56, 92),
+      score: riskRegimeScore,
       weightPct: 5,
       active: true,
     },
@@ -625,10 +736,10 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       id: 17,
       key: 'netflow_whale',
       category: 'ORDER_FLOW',
-      name: 'On-Chain / Exchange Netflow Anomaly Detector',
-      shortName: 'Whale Netflow AI',
+      name: 'Whale Flow & Volume-Delta Anomaly',
+      shortName: 'Whale Flow AI',
       reading: netflowStatus,
-      detail: `Spot/Fut CVD Z-Score ${fmtSigned(zScore, 2)}σ`,
+      detail: `Flow Z-Score ${fmtSigned(zScore, 2)}σ${typeof whaleLongShortRatio === 'number' ? ` · L/S ${whaleLongShortRatio.toFixed(2)}` : ''}`,
       vote: netflowVote,
       score: clamp(Math.round(56 + Math.abs(zScore) * 14), 50, 94),
       weightPct: 6,
@@ -638,12 +749,12 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       id: 18,
       key: 'finbert_guard',
       category: 'ML_DEEP',
-      name: 'FinBERT Macro & Sentiment Guard',
-      shortName: 'FinBERT Guard',
-      reading: guardStatus,
+      name: 'Macro News, Fear & Funding Guard',
+      shortName: 'Macro & Funding Guard',
+      reading: guardStatus === 'CLEAR' ? `Score ${effectiveSentiment}/100 (${finbertVote})` : guardStatus,
       detail: `F&G ${fearAndGreed}/100 · Funding ${fmtSigned(fundingRatePct, 3)}%`,
       vote: finbertVote,
-      score: guardStatus === 'CLEAR' ? 76 : 89,
+      score: sentimentConviction,
       weightPct: 5,
       active: true,
     },
@@ -698,7 +809,7 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
       status: guardStatus,
       blocksFomoLong,
       blocksFomoShort,
-      sentimentScore: fearAndGreed,
+      sentimentScore: effectiveSentiment,
       vote: finbertVote,
     },
     modules,

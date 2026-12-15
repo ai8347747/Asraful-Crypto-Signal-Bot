@@ -21,3 +21,40 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* Sleek Trading Terminal Range Sliders (Bybit Pro / TradingView style) */
+input[type="range"].terminal-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  outline: none;
+}
+
+input[type="range"].terminal-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #0d1524;
+  border: 2.5px solid #10b981;
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.45);
+  cursor: pointer;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+input[type="range"].terminal-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.7);
+}
+
+input[type="range"].terminal-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #0d1524;
+  border: 2.5px solid #10b981;
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.45);
+  cursor: pointer;
+}

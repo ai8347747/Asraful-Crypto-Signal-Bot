@@ -18,8 +18,13 @@ import {
   analyzeOrderflowFootprint,
 } from './orderflowFootprintEngine';
 import { formatSignalPrice } from './signalCenterStore';
-import { isIndicatorEnabled } from './indicatorRegistry';
+import { isIndicatorEnabled, loadEnabledIndicators } from './indicatorRegistry';
+import { loadAllIndicatorConfigs } from './indicatorConfigStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
+import { computeProIndicators, ProIndicatorsSnapshot } from './proIndicators';
+import { evaluateFreeCryptoAgentCouncil, FreeAgentCouncilVerdict } from './freeCryptoAgentCouncil';
+import { FreeCryptoProIntel, getCachedFreeProIntel } from '../services/freeCryptoIntelApi';
+import { NewsSentinelSnapshot, getCachedNewsSentinelSnapshot } from '../services/freeNewsEngine';
 
 export type IndicatorCategoryName =
   | 'Trend & Moving Averages'
@@ -98,11 +103,14 @@ export interface ScannedCoinRawBundle {
   aiSuite: AiIndicatorSuiteResult;
   smcResult: SMCAnalysisResult;
   orderflowReport: OrderflowFootprintReport;
+  proIndicators?: ProIndicatorsSnapshot;
+  agentVerdict?: FreeAgentCouncilVerdict;
+  btcTrendBias?: 'BULL' | 'BEAR' | 'NEUTRAL';
   allIndicators: EvaluatedIndicatorItem[];
 }
 
-export const SIGNAL_CONFIDENCE_THRESHOLD = 66;
-export const SNIPER_CONFIDENCE_THRESHOLD = 75;
+export const SIGNAL_CONFIDENCE_THRESHOLD = 74;
+export const SNIPER_CONFIDENCE_THRESHOLD = 80;
 
 /**
  * Shared live scan cache keyed by `${symbol}_${timeframe}` so Scanner and Analytics tabs
@@ -116,8 +124,9 @@ export function buildEvaluatedIndicatorItems(params: {
   aiSuite?: AiIndicatorSuiteResult;
   smcResult?: SMCAnalysisResult;
   orderflowReport?: OrderflowFootprintReport;
+  proIndicators?: ProIndicatorsSnapshot;
 }): EvaluatedIndicatorItem[] {
-  const { report, institutionalData, aiSuite, smcResult, orderflowReport } = params;
+  const { report, institutionalData, aiSuite, smcResult, orderflowReport, proIndicators } = params;
   const items: EvaluatedIndicatorItem[] = [];
   const checks = report?.advancedTech?.checks || [];
   const pillars = report?.pillars || [];
@@ -216,6 +225,40 @@ export function buildEvaluatedIndicatorItems(params: {
         : 'Kumo Equilibrium'),
     detail: 'Price position relative to Senkou Span A/B Kumo cloud and Tenkan/Kijun cross.',
   });
+
+  if (proIndicators) {
+    items.push({
+      id: 'hma_trend',
+      name: 'Hull Moving Average (HMA 21 / 55)',
+      category: 'Trend & Moving Averages',
+      signal: proIndicators.hmaBias,
+      badge: proIndicators.hmaBias === 'NEUTRAL' ? 'FLAT' : `${proIndicators.hmaBias} SLOPE`,
+      reading: `HMA21 $${formatSignalPrice(proIndicators.hma21)} · HMA55 $${formatSignalPrice(proIndicators.hma55)}`,
+      detail: 'Ultra-low-lag weighted moving average slope confirming clean institutional trend continuation.',
+    });
+
+    const kerSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
+      proIndicators.ker14 < 0.22
+        ? 'BLOCKED'
+        : proIndicators.ker14 >= 0.34
+        ? report.direction === 'SHORT'
+          ? 'BEARISH'
+          : report.direction === 'LONG'
+          ? 'BULLISH'
+          : 'NEUTRAL'
+        : 'NEUTRAL';
+    items.push({
+      id: 'ker_14',
+      name: 'Kaufman Efficiency Ratio (KER 14)',
+      category: 'Trend & Moving Averages',
+      signal: kerSignal,
+      badge: `KER ${proIndicators.ker14.toFixed(2)}`,
+      reading: `Trend Purity ${(proIndicators.ker14 * 100).toFixed(0)}% (${
+        proIndicators.ker14 >= 0.35 ? 'Clean Trend' : proIndicators.ker14 < 0.22 ? 'Noisy Chop' : 'Developing'
+      })`,
+      detail: 'Measures net directional travel vs total candle noise to filter out choppy whipsaws.',
+    });
+  }
 
   // 2. Oscillators & Volatility (Bidirectional: momentum + oversold bounce / overbought rejection)
   const rsiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
@@ -319,6 +362,81 @@ export function buildEvaluatedIndicatorItems(params: {
     reading: atrPillar?.reading || `ATR ${formatTechnicalNumber(report.atr14)} (${atrPct.toFixed(2)}% per bar)`,
     detail: 'Volatility range used for dynamic stop-loss placement and target scaling.',
   });
+
+  if (proIndicators) {
+    items.push({
+      id: 'stoch_rsi',
+      name: 'Stochastic RSI (14, 3, 3)',
+      category: 'Oscillators & Volatility',
+      signal: proIndicators.stochRsiBias,
+      badge: `K ${proIndicators.stochRsiK} / D ${proIndicators.stochRsiD}`,
+      reading: `StochRSI %K ${proIndicators.stochRsiK.toFixed(1)} · %D ${proIndicators.stochRsiD.toFixed(1)}`,
+      detail:
+        proIndicators.stochRsiBias === 'BLOCKED'
+          ? 'Extreme exhaustion zone — blocks chasing overheated entries.'
+          : 'Tracks precision pullback momentum crossovers inside active trends.',
+    });
+
+    items.push({
+      id: 'cci_20',
+      name: 'Commodity Channel Index (CCI 20)',
+      category: 'Oscillators & Volatility',
+      signal: proIndicators.cciBias,
+      badge: `CCI ${proIndicators.cci20 >= 0 ? '+' : ''}${proIndicators.cci20.toFixed(0)}`,
+      reading: `CCI(20) ${proIndicators.cci20.toFixed(1)} (${
+        Math.abs(proIndicators.cci20) > 220 ? 'Climax Exhaustion' : 'Healthy Impulse'
+      })`,
+      detail: 'Identifies institutional momentum breakouts while blocking >±220 climax traps.',
+    });
+
+    items.push({
+      id: 'williams_r',
+      name: 'Williams %R (14)',
+      category: 'Oscillators & Volatility',
+      signal: proIndicators.williamsBias,
+      badge: `%R ${proIndicators.williamsR14.toFixed(0)}`,
+      reading: `Williams %R(14) ${proIndicators.williamsR14.toFixed(1)}`,
+      detail: 'Measures close location inside 14-bar range to catch high-probability continuations.',
+    });
+
+    items.push({
+      id: 'choppiness_14',
+      name: 'Choppiness Index (CHOP 14) Chop Guard',
+      category: 'Oscillators & Volatility',
+      signal: proIndicators.isChoppyMarket
+        ? 'BLOCKED'
+        : proIndicators.choppiness14 <= 50
+        ? report.direction === 'SHORT'
+          ? 'BEARISH'
+          : report.direction === 'LONG'
+          ? 'BULLISH'
+          : 'NEUTRAL'
+        : 'NEUTRAL',
+      badge: proIndicators.isChoppyMarket ? `CHOP ${proIndicators.choppiness14} TRAP` : `CHOP ${proIndicators.choppiness14}`,
+      reading: `CHOP(14) ${proIndicators.choppiness14.toFixed(1)} · ${
+        proIndicators.isChoppyMarket ? 'Sideways Range Veto' : 'Trending Regime Confirmed'
+      }`,
+      detail: 'Hard regime filter that blocks sideways chop markets (>58.5) where stop-losses get swept.',
+    });
+
+    items.push({
+      id: 'zscore_20',
+      name: 'Mean-Reversion Z-Score (20) Anti-Chase',
+      category: 'Oscillators & Volatility',
+      signal: proIndicators.isOverextendedChase
+        ? 'BLOCKED'
+        : proIndicators.zScore20 > 0.35 && proIndicators.zScore20 < 1.85
+        ? 'BULLISH'
+        : proIndicators.zScore20 < -0.35 && proIndicators.zScore20 > -1.85
+        ? 'BEARISH'
+        : 'NEUTRAL',
+      badge: `Z ${proIndicators.zScore20 >= 0 ? '+' : ''}${proIndicators.zScore20.toFixed(2)}σ`,
+      reading: `${proIndicators.zScore20.toFixed(2)}σ from 20-bar mean (${
+        proIndicators.isOverextendedChase ? 'Overextended Chase Block' : 'Optimal Entry Band'
+      })`,
+      detail: 'Prevents entering parabolic pumps/dumps (>±2.15σ) that immediately snap back into SL.',
+    });
+  }
 
   // 3. Volume, VPVR & Orderflow
   items.push({
@@ -475,6 +593,36 @@ export function buildEvaluatedIndicatorItems(params: {
     });
   }
 
+  if (proIndicators) {
+    items.push({
+      id: 'price_action_sweep',
+      name: 'Candle Liquidity Sweep & Wick Guard',
+      category: 'SMC & Pivots',
+      signal: proIndicators.priceActionBias,
+      badge: proIndicators.priceActionLabel,
+      reading: `Body ${(proIndicators.candleBodyRatio * 100).toFixed(0)}% · Upper Wick ${(
+        proIndicators.upperWickRatio * 100
+      ).toFixed(0)}% · Lower Wick ${(proIndicators.lowerWickRatio * 100).toFixed(0)}%`,
+      detail: 'Confirms strong impulse/sweep closes and blocks extreme rejection wick exhaustion traps.',
+    });
+
+    items.push({
+      id: 'rs_vs_btc',
+      name: 'Relative Strength vs BTC (20-Bar Alpha)',
+      category: 'Confluence Checks',
+      signal: proIndicators.rsVsBtcBias,
+      badge:
+        proIndicators.rsVsBtcPct === null
+          ? 'BTC BASE'
+          : `${proIndicators.rsVsBtcPct >= 0 ? '+' : ''}${proIndicators.rsVsBtcPct.toFixed(2)}% vs BTC`,
+      reading:
+        proIndicators.rsVsBtcPct === null
+          ? 'Benchmark pair / BTC reference'
+          : `20-bar Alpha ${proIndicators.rsVsBtcPct >= 0 ? '+' : ''}${proIndicators.rsVsBtcPct.toFixed(2)}% relative to BTC`,
+      detail: 'Identifies coins leading BTC on Longs and lagging BTC on Shorts for higher TP1 follow-through.',
+    });
+  }
+
   // 5. Additional Confluence Checks
   const coreIds = new Set(items.map((i) => i.id));
   for (const chk of checks) {
@@ -521,19 +669,44 @@ export function aggregateIndicatorsWithEnabledMap(
   aggregate: IndicatorAggregateResult;
 } {
   const enabledIndicators = allIndicators.filter((item) => isIndicatorEnabled(enabledMap, item.id));
-  const bullVotes = enabledIndicators.filter((i) => i.signal === 'BULLISH').length;
-  const bearVotes = enabledIndicators.filter((i) => i.signal === 'BEARISH').length;
-  const blockedVotes = enabledIndicators.filter((i) => i.signal === 'BLOCKED').length;
-  const neutralVotes = enabledIndicators.filter((i) => i.signal === 'NEUTRAL').length;
+  const savedConfigs = loadAllIndicatorConfigs();
+  const weightOf = (id: string): number => {
+    const w = savedConfigs[id]?.voteWeight;
+    return typeof w === 'number' && Number.isFinite(w) ? Math.max(1, Math.min(5, Math.round(w))) : 1;
+  };
+
+  let bullVotes = 0;
+  let bearVotes = 0;
+  let weightedBull = 0;
+  let weightedBear = 0;
+  let blockedVotes = 0;
+  let neutralVotes = 0;
+
+  for (const ind of enabledIndicators) {
+    const w = weightOf(ind.id);
+    if (ind.signal === 'BULLISH') {
+      bullVotes += 1;
+      weightedBull += w;
+    } else if (ind.signal === 'BEARISH') {
+      bearVotes += 1;
+      weightedBear += w;
+    } else if (ind.signal === 'BLOCKED') {
+      blockedVotes += 1;
+    } else {
+      neutralVotes += 1;
+    }
+  }
+
   const directionalTotal = bullVotes + bearVotes;
+  const weightedDirectionalTotal = weightedBull + weightedBear;
 
   let direction: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
   let confidence = 0;
 
-  if (enabledIndicators.length > 0 && directionalTotal > 0) {
-    const majority = Math.max(bullVotes, bearVotes);
-    direction = bullVotes >= bearVotes ? 'LONG' : 'SHORT';
-    const dominancePct = (majority / directionalTotal) * 100;
+  if (enabledIndicators.length > 0 && weightedDirectionalTotal > 0) {
+    const majority = Math.max(weightedBull, weightedBear);
+    direction = weightedBull >= weightedBear ? 'LONG' : 'SHORT';
+    const dominancePct = (majority / weightedDirectionalTotal) * 100;
     const participationFactor = Math.min(
       1,
       directionalTotal / Math.max(3, enabledIndicators.length * 0.45)
@@ -543,7 +716,7 @@ export function aggregateIndicatorsWithEnabledMap(
     confidence = Math.max(0, Math.min(98, Math.round(rawScore - blockedPenalty)));
   }
 
-  const voteLead = Math.abs(bullVotes - bearVotes);
+  const voteLead = Math.abs(weightedBull - weightedBear);
   const isSniperTier =
     confidence >= SNIPER_CONFIDENCE_THRESHOLD &&
     voteLead >= 3 &&
@@ -616,6 +789,41 @@ export function aggregateIndicatorsWithEnabledMap(
 }
 
 /**
+ * Enforces the user's live Indicators tab ON/OFF switchboard in all signal generation pipelines.
+ */
+export function evaluateEnabledIndicatorsGate(params: {
+  allIndicators: EvaluatedIndicatorItem[];
+  enabledMap: Record<string, boolean>;
+  direction: 'LONG' | 'SHORT';
+  minConfidence?: number;
+}): {
+  allowed: boolean;
+  reason?: string;
+  aggregate: IndicatorAggregateResult;
+} {
+  const { allIndicators, enabledMap, direction, minConfidence = 58 } = params;
+  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, enabledMap);
+
+  if (aggregate.enabledCount === 0) {
+    return {
+      allowed: false,
+      aggregate,
+      reason: 'All indicators are toggled OFF in Indicators tab',
+    };
+  }
+
+  if (aggregate.direction !== direction || aggregate.confidence < minConfidence) {
+    return {
+      allowed: false,
+      aggregate,
+      reason: `Active Indicators tab gate blocked ${direction} (${aggregate.direction} ${aggregate.confidence}% · ${aggregate.bullVotes}B/${aggregate.bearVotes}S across ${aggregate.enabledCount} active)`,
+    };
+  }
+
+  return { allowed: true, aggregate };
+}
+
+/**
  * Runs ALL institutional, technical, SMC, orderflow, and AI quantitative engines on real OHLCV candles
  * for any crypto coin in the market.
  */
@@ -628,16 +836,64 @@ export function analyzeCoinWithAllIndicators(params: {
   btcCandles1h?: TechnicalCandle[];
   candles1h?: TechnicalCandle[];
   candles4h?: TechnicalCandle[];
+  altBreadthPct?: number | null;
+  liveObiPct?: number | null;
+  fundingRatePct?: number;
+  openInterest?: number | null;
+  oiChangePct?: number | null;
+  spotPrice?: number | null;
+  basisPct?: number | null;
+  proIntel?: FreeCryptoProIntel | null;
+  newsSentinel?: NewsSentinelSnapshot | null;
+  enabledMap?: Record<string, boolean>;
 }): ScannedCoinRawBundle {
-  const { pair, timeframe, candles, sourceUsed, btcCandles15m, btcCandles1h, candles1h, candles4h } = params;
+  const {
+    pair,
+    timeframe,
+    candles,
+    sourceUsed,
+    btcCandles15m,
+    btcCandles1h,
+    candles1h,
+    candles4h,
+    altBreadthPct,
+    liveObiPct,
+    fundingRatePct,
+    openInterest,
+    oiChangePct,
+    spotPrice,
+    basisPct,
+    proIntel,
+    newsSentinel,
+    enabledMap,
+  } = params;
   const lastCandle = candles[candles.length - 1];
   const livePrice = lastCandle?.close || pair.markPrice || 0;
+  const resolvedNews = newsSentinel ?? getCachedNewsSentinelSnapshot();
+  const resolvedIntel = proIntel ?? getCachedFreeProIntel(pair.symbol);
+  const symUpper = pair.symbol.toUpperCase();
+  const resolvedFunding =
+    typeof fundingRatePct === 'number' && Number.isFinite(fundingRatePct)
+      ? fundingRatePct
+      : resolvedIntel?.fundingRatePct ??
+        resolvedNews?.fundingBySymbol?.[symUpper]?.fundingRatePct ??
+        undefined;
+  const resolvedObi = liveObiPct ?? resolvedIntel?.obiPct ?? undefined;
+  const resolvedOi = openInterest ?? resolvedIntel?.oiUsd ?? null;
+  const resolvedOiChange =
+    oiChangePct ?? resolvedIntel?.oiChange15mPct ?? resolvedIntel?.oiChange1hPct ?? null;
+  const resolvedSpot = spotPrice ?? resolvedIntel?.indexPrice ?? null;
+  const resolvedBasis = basisPct ?? resolvedIntel?.basisPct ?? null;
+  const resolvedBtcDom = resolvedNews?.globalMarket?.btcDominancePct ?? null;
+  const resolvedMcapChange = resolvedNews?.globalMarket?.mcapChange24hPct ?? null;
 
   const orderflowReport = analyzeOrderflowFootprint({
     symbol: pair.symbol,
     timeframe,
     candles,
-    perpMarkPrice: livePrice,
+    spotPrice: resolvedSpot,
+    perpMarkPrice: resolvedIntel?.markPrice ?? livePrice,
+    basisPct: resolvedBasis,
     sourceLabel: sourceUsed,
   });
 
@@ -645,11 +901,20 @@ export function analyzeCoinWithAllIndicators(params: {
     symbol: pair.symbol,
     timeframe,
     candles,
+    liveObiPct: resolvedObi,
+    fundingRatePct: resolvedFunding,
+    openInterest: resolvedOi,
+    oiChangePct: resolvedOiChange,
     btcCandles15m: btcCandles15m && btcCandles15m.length >= 55 ? btcCandles15m : undefined,
     btcCandles1h: btcCandles1h && btcCandles1h.length >= 55 ? btcCandles1h : undefined,
+    btcDominancePct: resolvedBtcDom,
     candles1h: candles1h && candles1h.length >= 55 ? candles1h : undefined,
     candles4h: candles4h && candles4h.length >= 55 ? candles4h : undefined,
-    perpMarkPrice: livePrice,
+    spotPrice: resolvedSpot ?? orderflowReport.spotPrice,
+    perpMarkPrice: resolvedIntel?.markPrice ?? livePrice,
+    basisPct: resolvedBasis ?? orderflowReport.basisPct,
+    altBreadthPct,
+    mcapChange24hPct: resolvedMcapChange,
     orderflowReport: {
       summaryLine: orderflowReport.summaryLine,
       confidenceBonus: orderflowReport.confidenceBonus,
@@ -673,8 +938,36 @@ export function analyzeCoinWithAllIndicators(params: {
     timeframe,
     candles,
     btcCandles: btcCandles1h && btcCandles1h.length >= 55 ? btcCandles1h : undefined,
+    liveObiPct: resolvedObi,
+    fundingRatePct: resolvedFunding,
+    oiChangePct: resolvedOiChange,
+    basisPct: resolvedBasis ?? orderflowReport.basisPct,
+    newsSentinel: resolvedNews,
+    proIntel: resolvedIntel,
     crossExchangePrices: pair.prices,
   });
+
+  const btcRef =
+    btcCandles15m && btcCandles15m.length >= 25
+      ? btcCandles15m
+      : btcCandles1h && btcCandles1h.length >= 25
+      ? btcCandles1h
+      : undefined;
+  const proIndicators = computeProIndicators(candles, btcRef);
+
+  // Derive live BTC regime bias from 1H or 15m BTC candles
+  let btcTrendBias: 'BULL' | 'BEAR' | 'NEUTRAL' = 'NEUTRAL';
+  const btcTrendSrc = btcCandles1h && btcCandles1h.length >= 25 ? btcCandles1h : btcCandles15m;
+  if (btcTrendSrc && btcTrendSrc.length >= 22) {
+    const bClosed = btcTrendSrc.slice(0, -1);
+    const bLast = bClosed[bClosed.length - 1];
+    const bPrev = bClosed[bClosed.length - 15] || bClosed[0];
+    if (bLast && bPrev && bPrev.close > 0) {
+      const chg = ((bLast.close - bPrev.close) / bPrev.close) * 100;
+      if (chg >= 0.4) btcTrendBias = 'BULL';
+      else if (chg <= -0.4) btcTrendBias = 'BEAR';
+    }
+  }
 
   const allIndicators = buildEvaluatedIndicatorItems({
     report,
@@ -682,6 +975,24 @@ export function analyzeCoinWithAllIndicators(params: {
     aiSuite,
     smcResult,
     orderflowReport,
+    proIndicators,
+  });
+
+  const activeEnabledMap = enabledMap ?? loadEnabledIndicators();
+  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, activeEnabledMap);
+  const agentVerdict = evaluateFreeCryptoAgentCouncil({
+    symbol: pair.symbol,
+    direction: aggregate.direction,
+    indicatorConfidence: aggregate.confidence,
+    bullVotes: aggregate.bullVotes,
+    bearVotes: aggregate.bearVotes,
+    blockedVotes: aggregate.blockedVotes,
+    report,
+    proIndicators,
+    orderflowReport,
+    proIntel: resolvedIntel ?? null,
+    newsSentinel: resolvedNews ?? null,
+    btcTrendBias,
   });
 
   return {
@@ -698,6 +1009,9 @@ export function analyzeCoinWithAllIndicators(params: {
     aiSuite,
     smcResult,
     orderflowReport,
+    proIndicators,
+    agentVerdict,
+    btcTrendBias,
     allIndicators,
   };
 }

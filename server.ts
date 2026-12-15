@@ -1769,6 +1769,234 @@ Rules:
     }
   });
 
+  // 100% Free Multi-Source Pro Crypto Intelligence API (/api/market/pro-intel/:symbol)
+  // Aggregates keyless live public endpoints: Binance Futures (Whale Top Trader Positions, Taker Buy/Sell Ratio,
+  // Global Retail L/S, OI 15m/1H Delta, Premium Basis & Funding, Orderbook OBI), Bybit V5 Linear, and OKX Swap Funding.
+  const proIntelCache = new Map<string, { expiresAt: number; payload: any }>();
+
+  app.get('/api/market/pro-intel/:symbol', async (req, res) => {
+    const symbol = String(req.params.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+
+    const now = Date.now();
+    const cached = proIntelCache.get(symbol);
+    if (cached && cached.expiresAt > now) {
+      return res.json(cached.payload);
+    }
+
+    try {
+      const fetchT = (url: string, ms = 4500) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), ms);
+        return fetch(url, {
+          signal: ctrl.signal,
+          headers: { 'User-Agent': 'AsrafulCryptoProIntel/1.0' },
+        }).finally(() => clearTimeout(timer));
+      };
+
+      const baseCoin = symbol.replace(/USDT$/, '');
+      const okxInstId = `${baseCoin}-USDT-SWAP`;
+
+      const [
+        premiumRes,
+        oiHistRes,
+        topPosRes,
+        globalLsRes,
+        takerRes,
+        depthRes,
+        bybitRes,
+        okxFundRes,
+      ] = await Promise.allSettled([
+        fetchT(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`),
+        fetchT(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(symbol)}&period=15m&limit=5`),
+        fetchT(`https://fapi.binance.com/futures/data/topLongShortPositionRatio?symbol=${encodeURIComponent(symbol)}&period=15m&limit=2`),
+        fetchT(`https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encodeURIComponent(symbol)}&period=15m&limit=1`),
+        fetchT(`https://fapi.binance.com/futures/data/takerlongshortRatio?symbol=${encodeURIComponent(symbol)}&period=15m&limit=4`),
+        fetchT(`https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(symbol)}&limit=20`),
+        fetchT(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`),
+        fetchT(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(okxInstId)}`),
+      ]);
+
+      const sourcesOnline: string[] = [];
+      let markPrice: number | null = null;
+      let indexPrice: number | null = null;
+      let basisPct: number | null = null;
+      let binanceFundingPct: number | null = null;
+
+      if (premiumRes.status === 'fulfilled' && premiumRes.value.ok) {
+        const p: any = await premiumRes.value.json();
+        const mk = parseFloat(p?.markPrice);
+        const ix = parseFloat(p?.indexPrice);
+        const fr = parseFloat(p?.lastFundingRate);
+        if (Number.isFinite(mk) && mk > 0) markPrice = mk;
+        if (Number.isFinite(ix) && ix > 0) indexPrice = ix;
+        if (markPrice && indexPrice) {
+          basisPct = Number((((markPrice - indexPrice) / indexPrice) * 100).toFixed(4));
+        }
+        if (Number.isFinite(fr)) {
+          binanceFundingPct = Number((fr * 100).toFixed(4));
+          sourcesOnline.push('Binance Futures');
+        }
+      }
+
+      let oiUsd: number | null = null;
+      let oiChange15mPct: number | null = null;
+      let oiChange1hPct: number | null = null;
+      if (oiHistRes.status === 'fulfilled' && oiHistRes.value.ok) {
+        const arr: any = await oiHistRes.value.json();
+        if (Array.isArray(arr) && arr.length >= 2) {
+          const latest = arr[arr.length - 1];
+          const prev1 = arr[arr.length - 2];
+          const oldest = arr[0];
+          const latestVal = parseFloat(latest?.sumOpenInterestValue);
+          const prevVal = parseFloat(prev1?.sumOpenInterestValue);
+          const oldVal = parseFloat(oldest?.sumOpenInterestValue);
+          if (Number.isFinite(latestVal) && latestVal > 0) oiUsd = Math.round(latestVal);
+          if (Number.isFinite(latestVal) && Number.isFinite(prevVal) && prevVal > 0) {
+            oiChange15mPct = Number((((latestVal - prevVal) / prevVal) * 100).toFixed(2));
+          }
+          if (Number.isFinite(latestVal) && Number.isFinite(oldVal) && oldVal > 0) {
+            oiChange1hPct = Number((((latestVal - oldVal) / oldVal) * 100).toFixed(2));
+          }
+        }
+      }
+
+      let whaleLongShortRatio: number | null = null;
+      let whaleLongPct: number | null = null;
+      let whaleTrend: 'ACCUMULATING' | 'DISTRIBUTING' | 'NEUTRAL' = 'NEUTRAL';
+      if (topPosRes.status === 'fulfilled' && topPosRes.value.ok) {
+        const arr: any = await topPosRes.value.json();
+        if (Array.isArray(arr) && arr.length >= 1) {
+          const cur = arr[arr.length - 1];
+          const prev = arr.length >= 2 ? arr[arr.length - 2] : null;
+          const r = parseFloat(cur?.longShortRatio);
+          const lp = parseFloat(cur?.longAccount);
+          if (Number.isFinite(r) && r > 0) whaleLongShortRatio = Number(r.toFixed(3));
+          if (Number.isFinite(lp)) whaleLongPct = Number((lp * 100).toFixed(1));
+          const prevR = prev ? parseFloat(prev?.longShortRatio) : NaN;
+          if (Number.isFinite(r) && Number.isFinite(prevR)) {
+            if (r > prevR * 1.015) whaleTrend = 'ACCUMULATING';
+            else if (r < prevR * 0.985) whaleTrend = 'DISTRIBUTING';
+          }
+        }
+      }
+
+      let retailLongPct: number | null = null;
+      if (globalLsRes.status === 'fulfilled' && globalLsRes.value.ok) {
+        const arr: any = await globalLsRes.value.json();
+        if (Array.isArray(arr) && arr.length >= 1) {
+          const lp = parseFloat(arr[0]?.longAccount);
+          if (Number.isFinite(lp)) retailLongPct = Number((lp * 100).toFixed(1));
+        }
+      }
+
+      let takerBuySellRatio: number | null = null;
+      let takerRatioAvg4: number | null = null;
+      if (takerRes.status === 'fulfilled' && takerRes.value.ok) {
+        const arr: any = await takerRes.value.json();
+        if (Array.isArray(arr) && arr.length >= 1) {
+          const vals = arr
+            .map((x: any) => parseFloat(x?.buySellRatio))
+            .filter((v: number) => Number.isFinite(v) && v > 0);
+          if (vals.length > 0) {
+            takerBuySellRatio = Number(vals[vals.length - 1].toFixed(3));
+            takerRatioAvg4 = Number((vals.reduce((a: number, b: number) => a + b, 0) / vals.length).toFixed(3));
+          }
+        }
+      }
+
+      let obiPct: number | null = null;
+      if (depthRes.status === 'fulfilled' && depthRes.value.ok) {
+        const depth: any = await depthRes.value.json();
+        if (Array.isArray(depth?.bids) && Array.isArray(depth?.asks)) {
+          const bidVol = depth.bids.reduce((sum: number, lvl: any) => sum + (parseFloat(lvl[1]) || 0), 0);
+          const askVol = depth.asks.reduce((sum: number, lvl: any) => sum + (parseFloat(lvl[1]) || 0), 0);
+          const total = bidVol + askVol;
+          if (total > 0) {
+            obiPct = Number((((bidVol - askVol) / total) * 100).toFixed(1));
+          }
+        }
+      }
+
+      let bybitPrice: number | null = null;
+      let bybitFundingPct: number | null = null;
+      if (bybitRes.status === 'fulfilled' && bybitRes.value.ok) {
+        const bJson: any = await bybitRes.value.json();
+        const item = bJson?.result?.list?.[0];
+        if (item) {
+          const lp = parseFloat(item.lastPrice);
+          const fr = parseFloat(item.fundingRate);
+          if (Number.isFinite(lp) && lp > 0) bybitPrice = lp;
+          if (Number.isFinite(fr)) bybitFundingPct = Number((fr * 100).toFixed(4));
+          sourcesOnline.push('Bybit V5');
+        }
+      }
+
+      let okxFundingPct: number | null = null;
+      if (okxFundRes.status === 'fulfilled' && okxFundRes.value.ok) {
+        const oJson: any = await okxFundRes.value.json();
+        const item = oJson?.data?.[0];
+        if (item) {
+          const fr = parseFloat(item.fundingRate);
+          if (Number.isFinite(fr)) {
+            okxFundingPct = Number((fr * 100).toFixed(4));
+            sourcesOnline.push('OKX Swap');
+          }
+        }
+      }
+
+      const fundingSamples = [binanceFundingPct, bybitFundingPct, okxFundingPct].filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v)
+      );
+      const avgFundingPct =
+        fundingSamples.length > 0
+          ? Number((fundingSamples.reduce((a, b) => a + b, 0) / fundingSamples.length).toFixed(4))
+          : null;
+
+      // Cross-exchange spread check (detects outlier bad ticks)
+      const crossExchangeSpreadPct =
+        markPrice && bybitPrice
+          ? Number((Math.abs((markPrice - bybitPrice) / markPrice) * 100).toFixed(3))
+          : null;
+
+      const payload = {
+        symbol,
+        fetchedAt: now,
+        sourcesOnline,
+        markPrice,
+        indexPrice,
+        bybitPrice,
+        crossExchangeSpreadPct,
+        basisPct,
+        fundingRatePct: avgFundingPct ?? binanceFundingPct,
+        binanceFundingPct,
+        bybitFundingPct,
+        okxFundingPct,
+        oiUsd,
+        oiChange15mPct,
+        oiChange1hPct,
+        whaleLongShortRatio,
+        whaleLongPct,
+        whaleTrend,
+        retailLongPct,
+        takerBuySellRatio,
+        takerRatioAvg4,
+        obiPct,
+      };
+
+      if (proIntelCache.size > 120) {
+        const firstKey = proIntelCache.keys().next().value;
+        if (firstKey) proIntelCache.delete(firstKey);
+      }
+      proIntelCache.set(symbol, { expiresAt: now + 20_000, payload });
+      res.json(payload);
+    } catch {
+      res.json({ symbol, fetchedAt: now, sourcesOnline: [] });
+    }
+  });
+
   // Keyless Free News, Macro Calendar & Market Sentiment Proxy (/api/news/sentinel)
   // Aggregates 5 allowlisted free public endpoints with server-side caching & CORS-safe delivery:
   // 1. ForexFactory USD High-Impact Economic Calendar (https://nfs.faireconomy.media/ff_calendar_thisweek.json)

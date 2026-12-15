@@ -15,16 +15,23 @@ export const ENABLED_INDICATORS_STORAGE_KEY = 'asraful_enabled_indicators_v1';
 export const CORE_INDICATOR_DEFINITIONS: IndicatorDefinition[] = [
   // Trend & Moving Averages
   { id: 'ema_ribbon', name: 'EMA Ribbon (20 / 50 / 200)', category: 'Trend & Moving Averages' },
+  { id: 'hma_trend', name: 'Hull Moving Average (HMA 21 / 55)', category: 'Trend & Moving Averages' },
   { id: 'supertrend', name: 'Supertrend (10, 3)', category: 'Trend & Moving Averages' },
   { id: 'adx_filter', name: 'ADX (14) Trend Strength (+DI / -DI)', category: 'Trend & Moving Averages' },
   { id: 'ichimoku', name: 'Ichimoku Kumo Cloud & TK Cross', category: 'Trend & Moving Averages' },
+  { id: 'ker_14', name: 'Kaufman Efficiency Ratio (KER 14)', category: 'Trend & Moving Averages' },
 
   // Oscillators & Volatility
   { id: 'rsi_14', name: 'Relative Strength Index (RSI 14)', category: 'Oscillators & Volatility' },
+  { id: 'stoch_rsi', name: 'Stochastic RSI (14, 3, 3)', category: 'Oscillators & Volatility' },
   { id: 'macd_12_26_9', name: 'MACD (12, 26, 9)', category: 'Oscillators & Volatility' },
+  { id: 'cci_20', name: 'Commodity Channel Index (CCI 20)', category: 'Oscillators & Volatility' },
+  { id: 'williams_r', name: 'Williams %R (14)', category: 'Oscillators & Volatility' },
   { id: 'mfi_14', name: 'Money Flow Index (MFI 14)', category: 'Oscillators & Volatility' },
   { id: 'rsi_macd_div', name: 'RSI / MACD Divergence Detector', category: 'Oscillators & Volatility' },
   { id: 'ttm_squeeze', name: 'TTM Squeeze (BB 20,2 vs KC)', category: 'Oscillators & Volatility' },
+  { id: 'choppiness_14', name: 'Choppiness Index (CHOP 14) Chop Guard', category: 'Oscillators & Volatility' },
+  { id: 'zscore_20', name: 'Mean-Reversion Z-Score (20) Anti-Chase', category: 'Oscillators & Volatility' },
   { id: 'atr_sizing', name: 'Average True Range (ATR 14)', category: 'Oscillators & Volatility' },
 
   // Volume, VPVR & Orderflow
@@ -38,7 +45,11 @@ export const CORE_INDICATOR_DEFINITIONS: IndicatorDefinition[] = [
   // SMC & Pivots
   { id: 'smc_structure', name: 'SMC Market Structure (BOS / CHoCH)', category: 'SMC & Pivots' },
   { id: 'smc_zones', name: 'SMC Order Blocks & Fair Value Gaps (FVG)', category: 'SMC & Pivots' },
+  { id: 'price_action_sweep', name: 'Candle Liquidity Sweep & Wick Guard', category: 'SMC & Pivots' },
   { id: 'daily_weekly_pivots', name: 'Daily & Weekly Institutional Pivots', category: 'SMC & Pivots' },
+
+  // Confluence Checks
+  { id: 'rs_vs_btc', name: 'Relative Strength vs BTC (20-Bar Alpha)', category: 'Confluence Checks' },
 ];
 
 export function loadEnabledIndicators(): Record<string, boolean> {

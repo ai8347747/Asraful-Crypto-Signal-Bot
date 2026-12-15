@@ -56,6 +56,15 @@ import {
   analyzeOrderflowFootprint,
   fetchOrderflowSnapshot,
 } from './orderflowFootprintEngine';
+import { computeProIndicators } from './proIndicators';
+import { evaluateFreeCryptoAgentCouncil } from './freeCryptoAgentCouncil';
+import { fetchFreeCryptoProIntel } from '../services/freeCryptoIntelApi';
+import { calculateInstitutionalIndicators } from './institutionalIndicators';
+import { computeAiIndicatorSuite } from './aiIndicatorsEngine';
+import { analyzeSMC } from './smcEngine';
+import { buildEvaluatedIndicatorItems, evaluateEnabledIndicatorsGate } from './indicatorEvaluator';
+import { loadEnabledIndicators } from './indicatorRegistry';
+import { buildCompactEntrySnapshot } from './indicatorPerformanceStore';
 
 export type ScannerSpeedMode = 'ULTRA_FAST' | 'TURBO_1S' | 'STANDARD_5S';
 
@@ -1207,7 +1216,7 @@ export class RealtimeTickEngine {
       const buffered1h = this.candleBuffers.get(`${baseSignal.symbol}_1h`);
       const buffered4h = this.candleBuffers.get(`${baseSignal.symbol}_4h`);
 
-      const [liveTelemetry, verifiedTicker, orderflowSnap, htf1hRes, htf4hRes] = await Promise.all([
+      const [liveTelemetry, verifiedTicker, orderflowSnap, htf1hRes, htf4hRes, proIntel] = await Promise.all([
         fetchLiveBinanceTelemetry(baseSignal.symbol),
         fetchVerifiedLivePrice(baseSignal.symbol),
         fetchOrderflowSnapshot(baseSignal.symbol, tf, 1000),
@@ -1217,6 +1226,7 @@ export class RealtimeTickEngine {
         buffered4h && buffered4h.length >= 60
           ? Promise.resolve({ candles: buffered4h, fallback: false })
           : fetchMultiExchangeKlines(baseSignal.symbol, '4h', this.priceSource, 0, 0.03, 220),
+        fetchFreeCryptoProIntel(baseSignal.symbol).catch(() => null),
       ]);
       if (!verifiedTicker || !Number.isFinite(verifiedTicker.price) || verifiedTicker.price <= 0) {
         return;
@@ -1243,9 +1253,16 @@ export class RealtimeTickEngine {
       // Re-evaluate Tiered Confluence with Live Orderflow, HTF 1H/4H, Basis & Alt Breadth
       const btc15m = this.candleBuffers.get('BTCUSDT_15m');
       const btc1h = this.candleBuffers.get('BTCUSDT_1h');
-      const btcDom = getCachedNewsSentinelSnapshot()?.globalMarket?.btcDominancePct ?? null;
+      const cachedNews = getCachedNewsSentinelSnapshot();
+      const btcDom = cachedNews?.globalMarket?.btcDominancePct ?? null;
+      const mcapChange24hPct = cachedNews?.globalMarket?.mcapChange24hPct ?? null;
       const altBreadthPct = this.computeTop20AltBreadthPct();
-      const resolvedObiPct = orderflowSnap?.depth?.obiPct ?? liveTelemetry.obiPct;
+      const resolvedObiPct = orderflowSnap?.depth?.obiPct ?? liveTelemetry.obiPct ?? proIntel?.obiPct ?? undefined;
+      const resolvedFundingPct = liveTelemetry.fundingRatePct ?? proIntel?.fundingRatePct ?? undefined;
+      const resolvedOi = liveTelemetry.openInterest ?? proIntel?.oiUsd ?? null;
+      const resolvedOiChange =
+        liveTelemetry.oiChangePct ?? proIntel?.oiChange15mPct ?? proIntel?.oiChange1hPct ?? null;
+      const resolvedBasisPct = orderflowSnap?.basisPct ?? proIntel?.basisPct ?? null;
 
       const enrichedReport = evaluatePureTechnicalConfluence({
         symbol: baseSignal.symbol,
@@ -1253,18 +1270,19 @@ export class RealtimeTickEngine {
         candles: candlesSnapshot,
         lastCandleIsClosed: false,
         liveObiPct: resolvedObiPct,
-        fundingRatePct: liveTelemetry.fundingRatePct,
-        openInterest: liveTelemetry.openInterest,
-        oiChangePct: liveTelemetry.oiChangePct,
+        fundingRatePct: resolvedFundingPct,
+        openInterest: resolvedOi,
+        oiChangePct: resolvedOiChange,
         btcCandles15m: btc15m,
         btcCandles1h: btc1h,
         btcDominancePct: btcDom,
         candles1h: !htf1hRes.fallback && htf1hRes.candles.length >= 60 ? htf1hRes.candles : undefined,
         candles4h: !htf4hRes.fallback && htf4hRes.candles.length >= 60 ? htf4hRes.candles : undefined,
-        spotPrice: orderflowSnap?.spotPrice ?? null,
+        spotPrice: orderflowSnap?.spotPrice ?? proIntel?.indexPrice ?? null,
         perpMarkPrice: orderflowSnap?.perpMarkPrice ?? verifiedTicker.price,
-        basisPct: orderflowSnap?.basisPct ?? null,
+        basisPct: resolvedBasisPct,
         altBreadthPct,
+        mcapChange24hPct,
         orderflowReport,
       });
 
@@ -1334,6 +1352,68 @@ export class RealtimeTickEngine {
         return;
       }
 
+      // 4b. Pro-Indicators + Indicators Tab Switchboard Gate + Free 6-Agent Council Gate
+      const proInds = computeProIndicators(candlesSnapshot, btc15m || btc1h);
+      const rtEnabledMap = loadEnabledIndicators();
+      const rtEvaluatedAtEntry = buildEvaluatedIndicatorItems({
+        report: enrichedReport,
+        institutionalData: calculateInstitutionalIndicators(candlesSnapshot),
+        aiSuite: computeAiIndicatorSuite({
+          symbol: baseSignal.symbol,
+          timeframe: tf,
+          candles: candlesSnapshot,
+          btcCandles: btc1h && btc1h.length >= 55 ? btc1h : undefined,
+          liveObiPct: resolvedObiPct,
+          fundingRatePct: resolvedFundingPct,
+          oiChangePct: resolvedOiChange,
+          basisPct: resolvedBasisPct,
+          newsSentinel: cachedNews,
+          proIntel,
+          crossExchangePrices: pairMeta?.prices,
+        }),
+        smcResult: analyzeSMC(candlesSnapshot),
+        orderflowReport,
+        proIndicators: proInds,
+      });
+      const rtToggleGate = evaluateEnabledIndicatorsGate({
+        allIndicators: rtEvaluatedAtEntry,
+        enabledMap: rtEnabledMap,
+        direction: baseSignal.direction,
+      });
+      if (!rtToggleGate.allowed) {
+        return;
+      }
+
+      let btcTrendBias: 'BULL' | 'BEAR' | 'NEUTRAL' = 'NEUTRAL';
+      const btcSrc = btc1h && btc1h.length >= 25 ? btc1h : btc15m;
+      if (btcSrc && btcSrc.length >= 22) {
+        const bClosed = btcSrc.slice(0, -1);
+        const bLast = bClosed[bClosed.length - 1];
+        const bPrev = bClosed[bClosed.length - 15] || bClosed[0];
+        if (bLast && bPrev && bPrev.close > 0) {
+          const chg = ((bLast.close - bPrev.close) / bPrev.close) * 100;
+          if (chg >= 0.4) btcTrendBias = 'BULL';
+          else if (chg <= -0.4) btcTrendBias = 'BEAR';
+        }
+      }
+      const agentVerdict = evaluateFreeCryptoAgentCouncil({
+        symbol: baseSignal.symbol,
+        direction: baseSignal.direction,
+        indicatorConfidence: Math.max(finalScore, rtToggleGate.aggregate.confidence),
+        bullVotes: rtToggleGate.aggregate.bullVotes,
+        bearVotes: rtToggleGate.aggregate.bearVotes,
+        blockedVotes: rtToggleGate.aggregate.blockedVotes,
+        report: enrichedReport,
+        proIndicators: proInds,
+        orderflowReport,
+        proIntel,
+        newsSentinel: cachedNews,
+        btcTrendBias,
+      });
+      if (!agentVerdict.approved) {
+        return;
+      }
+
       const exactTriggerMs = Date.now();
       const dhaka = formatDhakaTimestamp(exactTriggerMs);
       const confirmedEntryPrice = verifiedTicker.price;
@@ -1342,7 +1422,7 @@ export class RealtimeTickEngine {
         symbol: baseSignal.symbol,
         direction: baseSignal.direction,
         currentPrice: confirmedEntryPrice,
-        confidence: finalScore,
+        confidence: Math.max(finalScore, agentVerdict.consensusScore),
         candles: candlesSnapshot,
         liveTelemetry: {
           ...liveTelemetry,
@@ -1354,7 +1434,7 @@ export class RealtimeTickEngine {
         orderflowReport,
       });
 
-      // Strict Real-Time Anti-Slippage, Confirmed Entry Zone & Positive Expectancy Risk Guard
+      // Strict Real-Time Anti-Slippage, Confirmed Entry Zone & Protected Structural SL Guard
       if (!vip.antiSlippageValid || vip.setupStatus === 'WAIT FOR RETEST / CLOSE') {
         return;
       }
@@ -1366,18 +1446,26 @@ export class RealtimeTickEngine {
           ? (Math.abs(tp1Price - vip.entryPrice) / vip.entryPrice) * 100
           : 0;
       const tp1RrRatio = slMovePct > 0 ? tp1MovePct / slMovePct : 0;
-      if (slMovePct > 2.8 || tp1RrRatio < 1.2) {
+      if (slMovePct > 2.8 || tp1RrRatio < 0.82) {
         return;
       }
+
+      const rtEntrySnap = buildCompactEntrySnapshot({
+        evaluatedItems: rtEvaluatedAtEntry,
+        enabledMap: rtEnabledMap,
+      });
 
       const finalSignal: CentralSignalRecord = {
         ...baseSignal,
         id: `sig_tech_${baseSignal.symbol}_${baseSignal.timeframe}_${exactTriggerMs}`,
-        confidence: finalScore,
-        signalTier: finalTier,
+        confidence: Math.max(finalScore, agentVerdict.consensusScore),
+        signalTier: agentVerdict.tier === 'SNIPER' ? 'SNIPER' : finalTier,
         signalTierLabel:
-          enrichedReport.signalTierLabel ||
-          (finalTier === 'SNIPER' ? '⚡ SNIPER (5/6+ MTF)' : '🎯 HIGH-PROB (74%+ MTF)'),
+          agentVerdict.tier === 'SNIPER'
+            ? '⚡ SNIPER (6/6 Free Agents)'
+            : enrichedReport.signalTierLabel ||
+              (finalTier === 'SNIPER' ? '⚡ SNIPER (5/6+ MTF)' : '🎯 HIGH-PROB (74%+ MTF)'),
+        smcReason: `${agentVerdict.summary} · ${baseSignal.smcReason || ''}`.trim(),
         createdAt: exactTriggerMs,
         formattedDhakaTime: dhaka.formatted,
         source: 'AUTO_SCANNER',
@@ -1403,6 +1491,8 @@ export class RealtimeTickEngine {
         rrRatio: vip.sizing.rrRatio,
         sizing: vip.sizing,
         telemetry: vip.telemetry,
+        enabledIndicatorIdsAtEntry: rtEntrySnap.enabledIndicatorIdsAtEntry,
+        entryIndicatorSnapshot: rtEntrySnap.entryIndicatorSnapshot,
         exchangeAvailability: pairMeta?.exchanges || {
           binance: true,
           bybit: true,

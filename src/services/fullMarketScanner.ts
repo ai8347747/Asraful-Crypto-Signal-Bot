@@ -38,6 +38,16 @@ import {
   validateHardTechnicalGate,
 } from '../utils/technicalEngine';
 import { getCachedNewsSentinelSnapshot } from './freeNewsEngine';
+import { getCachedFreeProIntel } from './freeCryptoIntelApi';
+import { loadEnabledIndicators } from '../utils/indicatorRegistry';
+import {
+  buildEvaluatedIndicatorItems,
+  evaluateEnabledIndicatorsGate,
+} from '../utils/indicatorEvaluator';
+import { computeAiIndicatorSuite } from '../utils/aiIndicatorsEngine';
+import { calculateInstitutionalIndicators } from '../utils/institutionalIndicators';
+import { analyzeSMC } from '../utils/smcEngine';
+import { computeProIndicators } from '../utils/proIndicators';
 
 export type ScanCoverageMode = 'TOP_50' | 'TOP_100' | 'ALL_MARKET';
 export const MULTI_SIGNAL_TIMEFRAMES = ['15m', '1h'] as const;
@@ -554,7 +564,10 @@ export async function scanMarketPoolForCandidates(params: {
       : [...MULTI_SIGNAL_TIMEFRAMES];
 
   const pairLookup = new Map(mtfTargetPairs.map((p) => [p.symbol, p]));
-  const btcDom = getCachedNewsSentinelSnapshot()?.globalMarket?.btcDominancePct ?? null;
+  const cachedNews = getCachedNewsSentinelSnapshot();
+  const btcDom = cachedNews?.globalMarket?.btcDominancePct ?? null;
+  const mcapChange24hPct = cachedNews?.globalMarket?.mcapChange24hPct ?? null;
+  const enabledMap = loadEnabledIndicators();
 
   const top20Alts = mtfTargetPairs.filter((p) => p.symbol !== 'BTCUSDT').slice(0, 20);
   const computedAltBreadth =
@@ -602,6 +615,7 @@ export async function scanMarketPoolForCandidates(params: {
         const c1h = fetchedMap.get('1h')?.candles;
         const c4h = fetchedMap.get('4h')?.candles;
         const tfItems: QualifiedCandidate[] = [];
+        const cachedIntel = getCachedFreeProIntel(pair.symbol);
 
         for (const tf of scanTimeframes) {
           const hit = fetchedMap.get(tf);
@@ -611,12 +625,23 @@ export async function scanMarketPoolForCandidates(params: {
             timeframe: tf,
             candles: hit.candles,
             lastCandleIsClosed: false,
+            liveObiPct: cachedIntel?.obiPct ?? undefined,
+            fundingRatePct:
+              cachedIntel?.fundingRatePct ??
+              cachedNews?.fundingBySymbol?.[pair.symbol.toUpperCase()]?.fundingRatePct ??
+              undefined,
+            openInterest: cachedIntel?.oiUsd ?? undefined,
+            oiChangePct: cachedIntel?.oiChange15mPct ?? cachedIntel?.oiChange1hPct ?? undefined,
+            spotPrice: cachedIntel?.indexPrice ?? undefined,
+            perpMarkPrice: cachedIntel?.markPrice ?? pair.markPrice,
+            basisPct: cachedIntel?.basisPct ?? undefined,
             btcCandles15m: params.btcCandles15m && params.btcCandles15m.length >= 55 ? params.btcCandles15m : undefined,
             btcCandles1h: params.btcCandles1h && params.btcCandles1h.length >= 55 ? params.btcCandles1h : undefined,
             candles1h: c1h && c1h.length >= 60 ? c1h : undefined,
             candles4h: c4h && c4h.length >= 60 ? c4h : undefined,
             btcDominancePct: btcDom,
             altBreadthPct: computedAltBreadth,
+            mcapChange24hPct,
           });
           tfItems.push({
             pair,
@@ -672,7 +697,40 @@ export async function scanMarketPoolForCandidates(params: {
       if (tech.qualified && tierOk && setupConfirmed && (tech.direction === 'LONG' || tech.direction === 'SHORT')) {
         const hardCheck = validateHardTechnicalGate(tech, tech.direction, detectedTier);
         if (hardCheck.allowed) {
-          qualifiedCandidates.push(item);
+          const cachedIntel = getCachedFreeProIntel(pair.symbol);
+          const btcRef =
+            params.btcCandles15m && params.btcCandles15m.length >= 25
+              ? params.btcCandles15m
+              : params.btcCandles1h && params.btcCandles1h.length >= 25
+              ? params.btcCandles1h
+              : undefined;
+          const evaluatedAtCand = buildEvaluatedIndicatorItems({
+            report: tech,
+            institutionalData: calculateInstitutionalIndicators(item.candles),
+            aiSuite: computeAiIndicatorSuite({
+              symbol: pair.symbol,
+              timeframe: tf,
+              candles: item.candles,
+              btcCandles: params.btcCandles1h && params.btcCandles1h.length >= 55 ? params.btcCandles1h : undefined,
+              liveObiPct: cachedIntel?.obiPct ?? undefined,
+              fundingRatePct: cachedIntel?.fundingRatePct ?? undefined,
+              oiChangePct: cachedIntel?.oiChange15mPct ?? cachedIntel?.oiChange1hPct ?? undefined,
+              basisPct: cachedIntel?.basisPct ?? undefined,
+              newsSentinel: cachedNews,
+              proIntel: cachedIntel,
+              crossExchangePrices: pair.prices,
+            }),
+            smcResult: analyzeSMC(item.candles),
+            proIndicators: computeProIndicators(item.candles, btcRef),
+          });
+          const toggleGate = evaluateEnabledIndicatorsGate({
+            allIndicators: evaluatedAtCand,
+            enabledMap,
+            direction: tech.direction,
+          });
+          if (toggleGate.allowed) {
+            qualifiedCandidates.push(item);
+          }
         }
       }
     }

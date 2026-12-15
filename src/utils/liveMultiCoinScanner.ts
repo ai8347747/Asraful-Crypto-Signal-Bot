@@ -38,6 +38,17 @@ import {
   fetchOrderflowSnapshot,
   type OrderflowFootprintReport,
 } from './orderflowFootprintEngine';
+import { loadEnabledIndicators } from './indicatorRegistry';
+import {
+  buildEvaluatedIndicatorItems,
+  evaluateEnabledIndicatorsGate,
+} from './indicatorEvaluator';
+import { buildCompactEntrySnapshot } from './indicatorPerformanceStore';
+import { computeAiIndicatorSuite } from './aiIndicatorsEngine';
+import { calculateInstitutionalIndicators } from './institutionalIndicators';
+import { analyzeSMC } from './smcEngine';
+import { computeProIndicators } from './proIndicators';
+import { getCachedFreeProIntel } from '../services/freeCryptoIntelApi';
 
 export interface ScanCandle {
   time: number;
@@ -151,27 +162,37 @@ export function evaluatePairCandles(
     };
   }
 
-  const cachedGlobal = getCachedNewsSentinelSnapshot()?.globalMarket;
+  const cachedNews = getCachedNewsSentinelSnapshot();
+  const cachedGlobal = cachedNews?.globalMarket;
+  const cachedIntel = getCachedFreeProIntel(symbol);
   const btcDom = options.btcDominancePct ?? cachedGlobal?.btcDominancePct ?? null;
+  const mcapChange24hPct = cachedGlobal?.mcapChange24hPct ?? null;
+  const resolvedFunding = options.liveTelemetry?.fundingRatePct ?? cachedIntel?.fundingRatePct ?? undefined;
+  const resolvedObi = options.liveTelemetry?.obiPct ?? cachedIntel?.obiPct ?? undefined;
+  const resolvedOi = options.liveTelemetry?.openInterest ?? cachedIntel?.oiUsd ?? undefined;
+  const resolvedOiChange =
+    options.liveTelemetry?.oiChangePct ?? cachedIntel?.oiChange15mPct ?? cachedIntel?.oiChange1hPct ?? undefined;
+  const resolvedBasis = options.basisPct ?? cachedIntel?.basisPct ?? null;
 
   const tech = evaluatePureTechnicalConfluence({
     symbol,
     timeframe,
     candles,
     lastCandleIsClosed: options.lastCandleIsClosed ?? false,
-    liveObiPct: options.liveTelemetry?.obiPct,
-    fundingRatePct: options.liveTelemetry?.fundingRatePct,
-    openInterest: options.liveTelemetry?.openInterest,
-    oiChangePct: options.liveTelemetry?.oiChangePct,
+    liveObiPct: resolvedObi,
+    fundingRatePct: resolvedFunding,
+    openInterest: resolvedOi,
+    oiChangePct: resolvedOiChange,
     btcCandles15m: options.btcCandles15m,
     btcCandles1h: options.btcCandles1h,
     btcDominancePct: btcDom,
     candles1h: options.candles1h,
     candles4h: options.candles4h,
-    spotPrice: options.spotPrice,
-    perpMarkPrice: options.perpMarkPrice,
-    basisPct: options.basisPct,
+    spotPrice: options.spotPrice ?? cachedIntel?.indexPrice ?? null,
+    perpMarkPrice: options.perpMarkPrice ?? cachedIntel?.markPrice ?? null,
+    basisPct: resolvedBasis,
     altBreadthPct: options.altBreadthPct,
+    mcapChange24hPct,
     orderflowReport: options.orderflowReport,
   });
 
@@ -250,6 +271,54 @@ export function evaluatePairCandles(
     };
   }
 
+  const enabledMap = loadEnabledIndicators();
+  const btcRef =
+    options.btcCandles15m && options.btcCandles15m.length >= 25
+      ? options.btcCandles15m
+      : options.btcCandles1h && options.btcCandles1h.length >= 25
+      ? options.btcCandles1h
+      : undefined;
+  const evaluatedAtEntry = buildEvaluatedIndicatorItems({
+    report: tech,
+    institutionalData: calculateInstitutionalIndicators(candles),
+    aiSuite: computeAiIndicatorSuite({
+      symbol,
+      timeframe,
+      candles,
+      btcCandles: options.btcCandles1h && options.btcCandles1h.length >= 55 ? options.btcCandles1h : undefined,
+      liveObiPct: resolvedObi,
+      fundingRatePct: resolvedFunding,
+      oiChangePct: resolvedOiChange,
+      basisPct: resolvedBasis,
+      newsSentinel: cachedNews,
+      proIntel: cachedIntel,
+    }),
+    smcResult: analyzeSMC(candles),
+    orderflowReport: options.orderflowReport,
+    proIndicators: computeProIndicators(candles, btcRef),
+  });
+  const toggleGate = evaluateEnabledIndicatorsGate({
+    allIndicators: evaluatedAtEntry,
+    enabledMap,
+    direction: tech.direction,
+  });
+  if (!toggleGate.allowed) {
+    return {
+      symbol,
+      timeframe,
+      price: currentPrice,
+      direction: 'WAIT',
+      confidence: toggleGate.aggregate.confidence,
+      qualified: false,
+      smcReason: toggleGate.reason || 'Blocked by Indicators tab switchboard',
+      technicalReport: tech,
+    };
+  }
+  const entrySnap = buildCompactEntrySnapshot({
+    evaluatedItems: evaluatedAtEntry,
+    enabledMap,
+  });
+
   const executionLivePrice =
     options.verifiedLivePrice && options.verifiedLivePrice > 0 ? options.verifiedLivePrice : currentPrice;
 
@@ -326,6 +395,8 @@ export function evaluatePairCandles(
     source: 'LIVE_SCANNER',
     sizing: vip.sizing,
     telemetry: vip.telemetry,
+    enabledIndicatorIdsAtEntry: entrySnap.enabledIndicatorIdsAtEntry,
+    entryIndicatorSnapshot: entrySnap.entryIndicatorSnapshot,
   });
 
   return {

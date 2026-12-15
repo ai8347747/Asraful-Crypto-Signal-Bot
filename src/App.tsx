@@ -75,7 +75,19 @@ import { PortfolioSignalsChartPanel, PortfolioFilterMode } from './components/Po
 import { Top100MarketScannerPanel } from './components/Top100MarketScannerPanel';
 import { AutoTradingExchangePanel } from './components/AutoTradingExchangePanel';
 import { RoiRankingsPanel } from './components/RoiRankingsPanel';
-import { loadEnabledIndicators, saveEnabledIndicators } from './utils/indicatorRegistry';
+import { isIndicatorEnabled, loadEnabledIndicators, saveEnabledIndicators } from './utils/indicatorRegistry';
+import {
+  PersistedIndicatorAccuracyState,
+  buildCompactEntrySnapshot,
+  getLocalDateKey,
+  loadIndicatorAccuracyState,
+  reconcileIndicatorAccuracyWithSignals,
+  recordSignalOutcomeForIndicators,
+  recordSignalTriggeredForIndicators,
+} from './utils/indicatorPerformanceStore';
+import { fetchFreeCryptoProIntel, getCachedFreeProIntel } from './services/freeCryptoIntelApi';
+import { computeProIndicators } from './utils/proIndicators';
+import { evaluateFreeCryptoAgentCouncil } from './utils/freeCryptoAgentCouncil';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -125,7 +137,11 @@ import {
   validateHardTechnicalTelemetry,
   validateSignalConsistencyGate,
 } from './utils/technicalEngine';
-import { SIGNAL_CONFIDENCE_THRESHOLD } from './utils/indicatorEvaluator';
+import {
+  SIGNAL_CONFIDENCE_THRESHOLD,
+  buildEvaluatedIndicatorItems,
+  evaluateEnabledIndicatorsGate,
+} from './utils/indicatorEvaluator';
 import {
   NewsSentinelSnapshot,
   evaluateNewsMacroGate,
@@ -251,6 +267,17 @@ import {
   subscribeFirestoreSignals,
   syncSignalToFirestore,
 } from './services/firestoreSignalsSync';
+
+const EMPTY_EQUITY_CURVE: { index: number; equity: number }[] = [];
+const RECHARTS_TICK_10 = { fontSize: 10 } as const;
+const RECHARTS_DOMAIN_AUTO: [string, string] = ['auto', 'auto'];
+const RECHARTS_TOOLTIP_STYLE = {
+  backgroundColor: '#12161F',
+  borderColor: '#334155',
+  borderRadius: '8px',
+  fontSize: '12px',
+} as const;
+const RECHARTS_TOOLTIP_LABEL_STYLE = { color: '#94A3B8' } as const;
 
 interface Candle {
   time: number;
@@ -446,6 +473,13 @@ export default function App() {
   const [enabledIndicatorsMap, setEnabledIndicatorsMap] = useState<Record<string, boolean>>(() =>
     loadEnabledIndicators()
   );
+  const enabledIndicatorsMapRef = useRef<Record<string, boolean>>(enabledIndicatorsMap);
+  enabledIndicatorsMapRef.current = enabledIndicatorsMap;
+  const [indicatorAccuracyState, setIndicatorAccuracyState] = useState<PersistedIndicatorAccuracyState>(() =>
+    loadIndicatorAccuracyState()
+  );
+  const indicatorAccuracyDateRef = useRef<string>(indicatorAccuracyState.dateKey);
+  indicatorAccuracyDateRef.current = indicatorAccuracyState.dateKey;
 
   const handleToggleIndicator = useCallback((id: string) => {
     setEnabledIndicatorsMap((prev) => {
@@ -519,6 +553,7 @@ export default function App() {
   const [signalSubFilter, setSignalSubFilter] = useState<'all' | 'qualified' | 'long' | 'short' | 'rejected' | 'active' | 'completed' | 'tphit' | 'slhit' | 'expired'>('all');
   const [signalSearch, setSignalSearch] = useState<string>('');
   const [selectedSignalDetail, setSelectedSignalDetail] = useState<CentralSignalRecord | null>(null);
+  const [slPostMortemSignalId, setSlPostMortemSignalId] = useState<string | null>(null);
   const [signalCenterAlert, setSignalCenterAlert] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const [liveScanLog, setLiveScanLog] = useState<{
     lastScanTime: string;
@@ -1084,25 +1119,31 @@ export default function App() {
   }, [rtStats.altBreadthPct, discoveredPairs]);
 
   const liveTechnicalReport = useMemo(
-    () =>
-      evaluatePureTechnicalConfluence({
+    () => {
+      const cachedIntel = getCachedFreeProIntel(selectedSymbol);
+      return evaluatePureTechnicalConfluence({
         symbol: selectedSymbol,
         timeframe: selectedTimeframe,
         candles,
         lastCandleIsClosed: false,
-        liveObiPct: liveOrderflowSnapshot?.depth?.obiPct ?? depthSnapshot?.imbalancePct,
+        liveObiPct: liveOrderflowSnapshot?.depth?.obiPct ?? depthSnapshot?.imbalancePct ?? cachedIntel?.obiPct ?? undefined,
         fundingRatePct: fundingRate * 100,
-        openInterest: openInterest > 0 ? openInterest : null,
-        oiChangePct,
+        openInterest: openInterest > 0 ? openInterest : cachedIntel?.oiUsd ?? null,
+        oiChangePct: oiChangePct ?? cachedIntel?.oiChange15mPct ?? null,
         dailyCandles: dailyCandles.length >= 2 ? dailyCandles : undefined,
         btcCandles15m: btcCandles15m.length >= 55 ? btcCandles15m : undefined,
         btcCandles1h: btcCandles.length >= 55 ? btcCandles : undefined,
         btcDominancePct: newsSentinel?.globalMarket?.btcDominancePct ?? null,
         candles1h: candles1h.length >= 55 ? candles1h : undefined,
         candles4h: candles4h.length >= 55 ? candles4h : undefined,
+        spotPrice: liveOrderflowSnapshot?.spotPrice ?? cachedIntel?.indexPrice ?? null,
+        perpMarkPrice: liveOrderflowSnapshot?.perpMarkPrice ?? cachedIntel?.markPrice ?? null,
+        basisPct: liveOrderflowSnapshot?.basisPct ?? cachedIntel?.basisPct ?? null,
         altBreadthPct: top20AltBreadthPct,
+        mcapChange24hPct: newsSentinel?.globalMarket?.mcapChange24hPct ?? null,
         orderflowReport: liveOrderflowReport,
-      }),
+      });
+    },
     [
       selectedSymbol,
       selectedTimeframe,
@@ -1130,6 +1171,7 @@ export default function App() {
 
   const liveAiSuite = useMemo(() => {
     const activePairMeta = discoveredPairs.find((p) => p.symbol === selectedSymbol);
+    const cachedIntel = getCachedFreeProIntel(selectedSymbol);
     return computeAiIndicatorSuite({
       symbol: selectedSymbol,
       timeframe: selectedTimeframe,
@@ -1137,8 +1179,13 @@ export default function App() {
       geminiOverride: geminiCrossCheck,
       btcCandles,
       depthSnapshot,
+      liveObiPct: liveOrderflowSnapshot?.depth?.obiPct ?? depthSnapshot?.imbalancePct ?? cachedIntel?.obiPct,
       fundingRatePct: fundingRate * 100,
+      oiChangePct: oiChangePct ?? cachedIntel?.oiChange15mPct ?? null,
+      basisPct: liveOrderflowSnapshot?.basisPct ?? cachedIntel?.basisPct ?? null,
       fearAndGreed,
+      newsSentinel,
+      proIntel: cachedIntel,
       crossExchangePrices: activePairMeta?.prices,
     });
   }, [
@@ -1148,8 +1195,11 @@ export default function App() {
     geminiCrossCheck,
     btcCandles,
     depthSnapshot,
+    liveOrderflowSnapshot,
     fundingRate,
+    oiChangePct,
     fearAndGreed,
+    newsSentinel,
     discoveredPairs,
   ]);
 
@@ -1192,11 +1242,9 @@ export default function App() {
     }
   }, [candles, liveAiSuite, rtStats.livePrices, selectedSymbol]);
 
-  // Helper to optimistically update a signal record in React state while shared global Firestore onSnapshot remains the single source of truth
+  // Helper to immediately upsert confirmed signals into React state (updating Signals & Portfolio tabs live)
+  // while shared global Firestore onSnapshot & pushSignalToCloud keep all devices synchronized.
   const upsertSignalCenterRecord = useCallback((record: CentralSignalRecord) => {
-    if (!firebaseEmailVerified && record.source !== 'TEST_SIGNAL') {
-      return;
-    }
     const normalized = normalizeSignalRecord(record);
     setSignalCenterRecords((prev) => {
       const existsIdx = prev.findIndex((s) => s.id === normalized.id);
@@ -1207,9 +1255,11 @@ export default function App() {
       } else {
         next = [normalized, ...prev];
       }
-      return next.sort((a, b) => b.createdAt - a.createdAt);
+      const sorted = next.sort((a, b) => b.createdAt - a.createdAt);
+      savePersistedSignals(sorted);
+      return sorted;
     });
-  }, [firebaseEmailVerified]);
+  }, []);
 
   const pushSignalToCloud = useCallback((record: CentralSignalRecord) => {
     if (record.source === 'TEST_SIGNAL' || record.source === 'HISTORICAL') return;
@@ -1559,6 +1609,9 @@ export default function App() {
         telegramError: undefined,
       });
       upsertSignalCenterRecord(sendingSignal);
+      setIndicatorAccuracyState(
+        recordSignalTriggeredForIndicators(sendingSignal, enabledIndicatorsMapRef.current)
+      );
       playChime();
 
       // 2. Immediately on the very next line (without waiting for React re-renders),
@@ -2186,6 +2239,9 @@ export default function App() {
         let nextSlPercentAbs = sig.slPercentAbs;
         let nextSlRoiPercent = sig.slRoiPercent;
 
+        let nextSlHitAt = sig.slHitAt;
+        let nextSlHitPrice = sig.slHitPrice;
+
         if (tp1JustOrAlreadyHit) {
           if (sig.signalStatus === 'ACTIVE') {
             nextStatus = 'TP HIT';
@@ -2209,6 +2265,8 @@ export default function App() {
           (isLong ? livePx <= sig.stopLoss : livePx >= sig.stopLoss)
         ) {
           nextStatus = 'SL HIT';
+          nextSlHitAt = sig.slHitAt || now;
+          nextSlHitPrice = sig.slHitPrice || livePx;
         }
 
         const slChanged = slTrailedToBreakeven !== Boolean(sig.slTrailedToBreakeven);
@@ -2227,6 +2285,8 @@ export default function App() {
           slPercent: nextSlPercent,
           slPercentAbs: nextSlPercentAbs,
           slRoiPercent: nextSlRoiPercent,
+          slHitAt: nextSlHitAt,
+          slHitPrice: nextSlHitPrice,
         };
         if (slChanged || nextStatus !== sig.signalStatus) {
           changedForCloudSync.push(updatedSig);
@@ -2238,7 +2298,20 @@ export default function App() {
         savePersistedSignals(next);
         if (changedForCloudSync.length > 0) {
           queueMicrotask(() => {
-            changedForCloudSync.forEach((changedSig) => pushSignalToCloud(changedSig));
+            changedForCloudSync.forEach((changedSig) => {
+              pushSignalToCloud(changedSig);
+              if (changedSig.signalStatus === 'TP HIT' || changedSig.signalStatus === 'SL HIT') {
+                const updatedAcc = recordSignalOutcomeForIndicators(
+                  changedSig,
+                  changedSig.signalStatus === 'TP HIT' ? 'TP' : 'SL',
+                  changedSig.signalStatus === 'SL HIT'
+                    ? changedSig.slHitAt || now
+                    : changedSig.tpTargets?.find((t) => t.hit)?.hitTimestamp || now,
+                  enabledIndicatorsMapRef.current
+                );
+                setIndicatorAccuracyState(updatedAcc);
+              }
+            });
           });
         }
         return next;
@@ -2246,6 +2319,38 @@ export default function App() {
       return prev;
     });
   }, [pushSignalToCloud, rtStats.livePrices]);
+
+  // Reconcile per-indicator All-Time & Today accuracy + triggered counts across all signals + midnight reset
+  const lastAccuracySigCountRef = useRef<string>('');
+  useEffect(() => {
+    const resolvedSignature = signalCenterRecords
+      .map((s) => `${s.id}:${s.signalStatus}:${(s.tpTargets || []).filter((t) => t.hit).length}`)
+      .join('|');
+    const todayKey = getLocalDateKey();
+    const compositeKey = `${todayKey}::${resolvedSignature}`;
+    if (lastAccuracySigCountRef.current === compositeKey) return;
+    lastAccuracySigCountRef.current = compositeKey;
+
+    const reconciled = reconcileIndicatorAccuracyWithSignals(
+      signalCenterRecords,
+      enabledIndicatorsMapRef.current
+    );
+    setIndicatorAccuracyState(reconciled);
+  }, [signalCenterRecords]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const currentLocalDate = getLocalDateKey();
+      if (currentLocalDate !== indicatorAccuracyDateRef.current) {
+        const refreshed = reconcileIndicatorAccuracyWithSignals(
+          signalCenterRecords,
+          enabledIndicatorsMapRef.current
+        );
+        setIndicatorAccuracyState(refreshed);
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [signalCenterRecords]);
 
   // Update active positions PnL with live price fluctuations
   useEffect(() => {
@@ -2863,17 +2968,67 @@ export default function App() {
     setSignalCenterRecords((prev) => {
       const updated = prev.map((s) => {
         if (s.id !== id) return s;
-        updatedTarget = { ...s, signalStatus: status };
+        const sym = s.symbol.toUpperCase();
+        const livePx = rtStats.livePrices?.[sym];
+        updatedTarget = {
+          ...s,
+          signalStatus: status,
+          slHitAt: status === 'SL HIT' ? s.slHitAt || Date.now() : s.slHitAt,
+          slHitPrice: status === 'SL HIT' ? s.slHitPrice || livePx || s.stopLoss : s.slHitPrice,
+        };
         return updatedTarget;
       });
       savePersistedSignals(updated);
       if (updatedTarget) {
         const target = updatedTarget;
-        queueMicrotask(() => pushSignalToCloud(target));
+        queueMicrotask(() => {
+          pushSignalToCloud(target);
+          if (target.signalStatus === 'TP HIT' || target.signalStatus === 'SL HIT') {
+            const nextAcc = recordSignalOutcomeForIndicators(
+              target,
+              target.signalStatus === 'TP HIT' ? 'TP' : 'SL',
+              target.signalStatus === 'SL HIT' ? target.slHitAt || Date.now() : Date.now(),
+              enabledIndicatorsMapRef.current
+            );
+            setIndicatorAccuracyState(nextAcc);
+          }
+        });
       }
       return updated;
     });
-  }, [pushSignalToCloud]);
+  }, [pushSignalToCloud, rtStats.livePrices]);
+
+  const slHitSignals = useMemo(
+    () => signalCenterRecords.filter((s) => s.signalStatus === 'SL HIT'),
+    [signalCenterRecords]
+  );
+
+  const handleOpenSlFailureAnalysis = useCallback(
+    (sig: CentralSignalRecord) => {
+      const sym = sig.symbol.toUpperCase();
+      const livePx = rtStats.livePrices?.[sym];
+      if (sig.signalStatus !== 'SL HIT') {
+        const updated: CentralSignalRecord = {
+          ...sig,
+          signalStatus: 'SL HIT',
+          slHitAt: sig.slHitAt || Date.now(),
+          slHitPrice: sig.slHitPrice || livePx || sig.stopLoss,
+        };
+        setSignalCenterRecords((prev) => {
+          const next = prev.map((item) => (item.id === sig.id ? updated : item));
+          savePersistedSignals(next);
+          return next;
+        });
+        queueMicrotask(() => pushSignalToCloud(updated));
+      }
+      setSelectedSymbol(sig.symbol);
+      setUseFallback(false);
+      setSlPostMortemSignalId(sig.id);
+      setTechSubTab('indicators');
+      setActiveTab('technical-analysis');
+    },
+    [pushSignalToCloud, rtStats.livePrices]
+  );
 
   const handleDeleteCentralSignal = useCallback((id: string) => {
     setSignalCenterRecords((prev) => {
@@ -3096,6 +3251,7 @@ export default function App() {
         perpMarkPrice: ofSnap?.perpMarkPrice ?? verifiedTicker.price,
         basisPct: ofSnap?.basisPct ?? null,
         altBreadthPct: top20AltBreadthPct,
+        mcapChange24hPct: newsSentinel?.globalMarket?.mcapChange24hPct ?? null,
         orderflowReport,
       });
 
@@ -3189,6 +3345,41 @@ export default function App() {
       const dhaka = formatDhakaTimestamp(createdAt);
       const tierBadgeText = tech.signalTierLabel || (candTier === 'SNIPER' ? '⚡ SNIPER (75%+ MTF)' : '🎯 HIGH-PROB (66%+ Vol)');
       const smcReason = `${tierBadgeText} • ${tech.trendStructureLine} • Score ${effScore}% (${corePillars}/6 Pillars) • ADX ${tech.adx14.toFixed(1)}`;
+      const testProInds = computeProIndicators(
+        liveCandles,
+        btcCandles15m.length >= 25 ? btcCandles15m : btcCandles.length >= 25 ? btcCandles : undefined
+      );
+      const testEvaluatedAtEntry = buildEvaluatedIndicatorItems({
+        report: tech,
+        institutionalData: calculateInstitutionalIndicators(liveCandles),
+        aiSuite: computeAiIndicatorSuite({
+          symbol: pair.symbol,
+          timeframe: candTf,
+          candles: liveCandles,
+          btcCandles: btcCandles.length >= 55 ? btcCandles : undefined,
+          liveObiPct: ofSnap?.depth?.obiPct ?? liveTelemetry.obiPct,
+          fundingRatePct: liveTelemetry.fundingRatePct,
+          oiChangePct: liveTelemetry.oiChangePct,
+          basisPct: ofSnap?.basisPct ?? null,
+          newsSentinel,
+          crossExchangePrices: pair.prices,
+        }),
+        smcResult: analyzeSMC(liveCandles),
+        orderflowReport,
+        proIndicators: testProInds,
+      });
+      const testToggleGate = evaluateEnabledIndicatorsGate({
+        allIndicators: testEvaluatedAtEntry,
+        enabledMap: enabledIndicatorsMapRef.current,
+        direction: tech.direction,
+      });
+      if (!testToggleGate.allowed) {
+        continue;
+      }
+      const testSnap = buildCompactEntrySnapshot({
+        evaluatedItems: testEvaluatedAtEntry,
+        enabledMap: enabledIndicatorsMapRef.current,
+      });
 
       const newSig: CentralSignalRecord = normalizeSignalRecord({
         id: `sig_live_${pair.symbol}_${candTf}_${createdAt}`,
@@ -3230,6 +3421,8 @@ export default function App() {
         source: 'LIVE_SCANNER',
         sizing: vip.sizing,
         telemetry: vip.telemetry,
+        enabledIndicatorIdsAtEntry: testSnap.enabledIndicatorIdsAtEntry,
+        entryIndicatorSnapshot: testSnap.entryIndicatorSnapshot,
       });
 
       const cd = checkBroadcastCooldown(newSig);
@@ -3310,8 +3503,8 @@ export default function App() {
         };
       }
 
-      // Fetch live verified Futures ticker, telemetry, live Orderflow Footprint, and 1H + 4H HTF candles in parallel
-      const [verifiedTicker, liveTelemetry, ofSnap, htf1hRes, htf4hRes] = await Promise.all([
+      // Fetch live verified Futures ticker, telemetry, live Orderflow Footprint, 1H + 4H HTF candles & Free Pro Intel API in parallel
+      const [verifiedTicker, liveTelemetry, ofSnap, htf1hRes, htf4hRes, proIntel] = await Promise.all([
         fetchVerifiedLivePrice(params.symbol),
         fetchLiveBinanceTelemetry(params.symbol),
         fetchOrderflowSnapshot(params.symbol, params.timeframe, 1000),
@@ -3321,6 +3514,7 @@ export default function App() {
         params.timeframe === '4h'
           ? Promise.resolve(null)
           : fetchMultiExchangeKlines(params.symbol, '4h', 'AUTO', activePairMeta?.markPrice || 1, activePairMeta?.vol || 0.03, 220),
+        fetchFreeCryptoProIntel(params.symbol).catch(() => null),
       ]);
 
       const verifiedPrice =
@@ -3389,6 +3583,7 @@ export default function App() {
         perpMarkPrice: ofSnap?.perpMarkPrice ?? verifiedPrice,
         basisPct: ofSnap?.basisPct ?? null,
         altBreadthPct: top20AltBreadthPct,
+        mcapChange24hPct: newsSentinel?.globalMarket?.mcapChange24hPct ?? null,
         orderflowReport: activeOrderflow,
       });
 
@@ -3470,7 +3665,49 @@ export default function App() {
         };
       }
 
-      const combinedConfidence = Math.min(96, Math.round((params.confidence + proScore) / 2));
+      // Pro-Indicators + Free 6-Agent Quantitative Consensus Council Verification Gate
+      const proInds = computeProIndicators(
+        targetCandles,
+        btcCandles15m.length >= 25 ? btcCandles15m : btcCandles.length >= 25 ? btcCandles : undefined
+      );
+      let btcTrendBias: 'BULL' | 'BEAR' | 'NEUTRAL' = 'NEUTRAL';
+      const btcSrc = btcCandles.length >= 25 ? btcCandles : btcCandles15m;
+      if (btcSrc && btcSrc.length >= 22) {
+        const bClosed = btcSrc.slice(0, -1);
+        const bLast = bClosed[bClosed.length - 1];
+        const bPrev = bClosed[bClosed.length - 15] || bClosed[0];
+        if (bLast && bPrev && bPrev.close > 0) {
+          const chg = ((bLast.close - bPrev.close) / bPrev.close) * 100;
+          if (chg >= 0.4) btcTrendBias = 'BULL';
+          else if (chg <= -0.4) btcTrendBias = 'BEAR';
+        }
+      }
+      const agentVerdict = evaluateFreeCryptoAgentCouncil({
+        symbol: params.symbol,
+        direction: params.direction,
+        indicatorConfidence: Math.round((params.confidence + proScore) / 2),
+        bullVotes: params.bullVotes,
+        bearVotes: params.bearVotes,
+        blockedVotes: (proInds.isChoppyMarket ? 1 : 0) + (proInds.isOverextendedChase ? 1 : 0),
+        report: activeReport,
+        proIndicators: proInds,
+        orderflowReport: activeOrderflow,
+        proIntel,
+        newsSentinel,
+        btcTrendBias,
+      });
+
+      if (agentVerdict.vetoes > 0 || (params.autoTriggered && !agentVerdict.approved)) {
+        return {
+          generated: false,
+          message: `Filtered ${params.symbol} ${params.direction} — ${agentVerdict.summary}.`,
+        };
+      }
+
+      const combinedConfidence = Math.min(
+        96,
+        Math.round((params.confidence + proScore + agentVerdict.consensusScore) / 3)
+      );
 
       const vip = calculateVipSignalPackage({
         symbol: params.symbol,
@@ -3501,8 +3738,57 @@ export default function App() {
 
       const createdAt = Date.now();
       const dhaka = formatDhakaTimestamp(createdAt);
-      const tierBadgeText = activeReport.signalTierLabel || (detectedTier === 'SNIPER' ? '⚡ SNIPER (75%+ MTF)' : '🎯 HIGH-PROB (66%+ Vol)');
-      const smcReason = `${tierBadgeText} • All-Market Pro (${combinedConfidence}% · ${params.bullVotes}B/${params.bearVotes}S · ${activeReport.corePillarsPassed}/6 Pillars) • ${activeReport.trendStructureLine}`;
+      const finalTier: SignalTier = agentVerdict.tier === 'SNIPER' ? 'SNIPER' : detectedTier;
+      const tierBadgeText =
+        finalTier === 'SNIPER'
+          ? '⚡ SNIPER (6/6 Free Agents)'
+          : activeReport.signalTierLabel || '🎯 HIGH-PROB (74%+ Pro Agents)';
+      const intelNote =
+        proIntel?.takerBuySellRatio !== null && proIntel?.takerBuySellRatio !== undefined
+          ? ` · Taker ${proIntel.takerBuySellRatio.toFixed(2)}x`
+          : '';
+      const smcReason = `${tierBadgeText} • ${agentVerdict.summary}${intelNote} • All-Indicators (${combinedConfidence}% · ${params.bullVotes}B/${params.bearVotes}S · ${activeReport.corePillarsPassed}/6 Pillars)`;
+
+      // Capture exact Entry Indicator Snapshot across all currently active indicators for SL Post-Mortem Audits
+      // and verify the live Indicators tab ON/OFF switchboard still confirms this direction
+      const activeInstData = calculateInstitutionalIndicators(targetCandles);
+      const activeSmc = analyzeSMC(targetCandles);
+      const activeAiSuite = computeAiIndicatorSuite({
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        candles: targetCandles,
+        btcCandles: btcCandles.length >= 55 ? btcCandles : undefined,
+        liveObiPct: resolvedObiPct,
+        fundingRatePct: liveTelemetry.fundingRatePct,
+        oiChangePct: liveTelemetry.oiChangePct ?? proIntel?.oiChange15mPct ?? null,
+        basisPct: ofSnap?.basisPct ?? proIntel?.basisPct ?? null,
+        newsSentinel,
+        proIntel,
+        crossExchangePrices: activePairMeta?.prices,
+      });
+      const evaluatedAtEntry = buildEvaluatedIndicatorItems({
+        report: activeReport,
+        institutionalData: activeInstData,
+        aiSuite: activeAiSuite,
+        smcResult: activeSmc,
+        orderflowReport: activeOrderflow,
+        proIndicators: proInds,
+      });
+      const currentEnabledMap = enabledIndicatorsMapRef.current;
+      const analyticsToggleGate = evaluateEnabledIndicatorsGate({
+        allIndicators: evaluatedAtEntry,
+        enabledMap: currentEnabledMap,
+        direction: params.direction,
+      });
+      if (!analyticsToggleGate.allowed) {
+        return {
+          generated: false,
+          message: analyticsToggleGate.reason || `Blocked ${params.symbol} ${params.direction} by Indicators tab switchboard.`,
+        };
+      }
+      const enabledAtEntry = evaluatedAtEntry.filter((ind) =>
+        isIndicatorEnabled(currentEnabledMap, ind.id)
+      );
 
       const newSig: CentralSignalRecord = normalizeSignalRecord({
         id: `sig_analytics_${params.symbol}_${createdAt}`,
@@ -3516,7 +3802,7 @@ export default function App() {
         timeframe: params.timeframe,
         direction: params.direction,
         confidence: combinedConfidence,
-        signalTier: detectedTier,
+        signalTier: finalTier,
         signalTierLabel: tierBadgeText,
         livePriceAtSignal: vip.livePriceAtSignal,
         setupStatus: vip.setupStatus,
@@ -3547,6 +3833,15 @@ export default function App() {
         source: 'LIVE_SCANNER',
         sizing: vip.sizing,
         telemetry: vip.telemetry,
+        enabledIndicatorIdsAtEntry: enabledAtEntry.map((i) => i.id),
+        entryIndicatorSnapshot: enabledAtEntry.map((i) => ({
+          id: i.id,
+          name: i.name,
+          category: i.category,
+          signal: i.signal,
+          badge: i.badge,
+          reading: i.reading,
+        })),
       });
 
       await dispatchNewSignal(newSig, { forceManual: !params.autoTriggered, alreadyLocked: true });
@@ -3651,12 +3946,29 @@ export default function App() {
     };
   }, [candles]);
 
+  const activeSignalSymbols = useMemo(
+    () =>
+      signalCenterRecords
+        .filter((r) => r.signalStatus !== 'SL HIT')
+        .map((r) => r.symbol),
+    [signalCenterRecords]
+  );
+
+  const selectedSymbolLivePx =
+    liveMarketPriceForDerivatives ||
+    rtStats.livePrices[selectedSymbol] ||
+    candles[candles.length - 1]?.close ||
+    0;
+  const lastBacktestRunKeyRef = useRef<string>('');
+
   useEffect(() => {
-    const px = liveMarketPriceForDerivatives || rtStats.livePrices[selectedSymbol] || candles[candles.length - 1]?.close || 0;
-    if (px > 0) {
-      setBacktestResult(runStrategyBacktest(backtestConfig, px));
-    }
-  }, [backtestConfig, liveMarketPriceForDerivatives, rtStats.livePrices, selectedSymbol, candles]);
+    if (selectedSymbolLivePx <= 0) return;
+    const roundedPx = Number(selectedSymbolLivePx.toPrecision(6));
+    const runKey = `${backtestConfig.symbol}|${backtestConfig.timeframe}|${backtestConfig.strategy}|${backtestConfig.initialBalance}|${backtestConfig.leverage}|${backtestConfig.riskPerTrade}|${roundedPx}`;
+    if (runKey === lastBacktestRunKeyRef.current) return;
+    lastBacktestRunKeyRef.current = runKey;
+    setBacktestResult(runStrategyBacktest(backtestConfig, selectedSymbolLivePx));
+  }, [backtestConfig, selectedSymbolLivePx]);
 
   const chartData = useMemo(() => {
     if (!candles.length) return [];
@@ -3684,7 +3996,7 @@ export default function App() {
   const isCornixConnected = Boolean(cornixApiKey.trim() && cornixApiSecret.trim());
 
   return (
-    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#060A13] text-slate-100 font-sans flex flex-col selection:bg-sky-500/30 selection:text-sky-200 pb-20">
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#090D16] bg-[radial-gradient(ellipse_at_top,rgba(16,185,129,0.06),transparent_55%)] text-slate-100 font-sans flex flex-col selection:bg-emerald-500/30 selection:text-emerald-200 pb-20">
       {signalCenterAlert && activeTab !== 'signal-center' && (
         <div className="fixed bottom-20 right-4 left-4 sm:left-auto z-[100] sm:max-w-md shadow-2xl">
           <div className={`p-3.5 rounded-2xl border text-xs font-mono flex items-center justify-between gap-3 backdrop-blur-md ${
@@ -3709,7 +4021,7 @@ export default function App() {
       )}
 
       {/* Compact Institutional Top App Bar */}
-      <header className="sticky top-0 z-50 w-full max-w-full border-b border-slate-800/70 bg-[#060A13]/95 backdrop-blur-xl">
+      <header className="sticky top-0 z-50 w-full max-w-full border-b border-white/[0.07] bg-[#090D16]/90 backdrop-blur-xl">
         <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
           {/* Left: Brand Logo + Title + VIP Badge */}
           <button
@@ -4768,14 +5080,14 @@ export default function App() {
                   ) : (
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart data={chartData}>
-                        <XAxis dataKey="time" stroke="#475569" textAnchor="end" tick={{ fontSize: 10 }} />
-                        <YAxis domain={['auto', 'auto']} stroke="#475569" tick={{ fontSize: 10 }} orientation="right" />
+                        <XAxis dataKey="time" stroke="#475569" textAnchor="end" tick={RECHARTS_TICK_10} />
+                        <YAxis domain={RECHARTS_DOMAIN_AUTO} stroke="#475569" tick={RECHARTS_TICK_10} orientation="right" />
                         <Tooltip
-                          contentStyle={{ backgroundColor: '#12161F', borderColor: '#334155', borderRadius: '8px', fontSize: '12px' }}
-                          labelStyle={{ color: '#94A3B8' }}
+                          contentStyle={RECHARTS_TOOLTIP_STYLE}
+                          labelStyle={RECHARTS_TOOLTIP_LABEL_STYLE}
                         />
-                        <Area type="monotone" dataKey="price" stroke="#10B981" fillOpacity={0.15} fill="#10B981" strokeWidth={2} name="Price" />
-                        <Line type="monotone" dataKey="ema20" stroke="#06B6D4" strokeWidth={1.5} dot={false} name="EMA 20" />
+                        <Area type="monotone" dataKey="price" stroke="#10B981" fillOpacity={0.15} fill="#10B981" strokeWidth={2} name="Price" isAnimationActive={false} />
+                        <Line type="monotone" dataKey="ema20" stroke="#06B6D4" strokeWidth={1.5} dot={false} name="EMA 20" isAnimationActive={false} />
                         
                         {showOrderBlocks && unmitigatedZones.filter(z => z.type.includes('ob')).map(zone => (
                           <ReferenceArea
@@ -4973,13 +5285,18 @@ export default function App() {
               View Analysis →
             </button>
           </div>
-          {/* Clean Indicators Switchboard: Only Indicator Name + ON/OFF */}
+          {/* Indicators Switchboard with Live All-Time & Today Accuracy Metrics + Detail Chart View */}
           <IndicatorsTogglePanel
             report={liveTechnicalReport}
             aiSuite={liveAiSuite}
             enabledMap={enabledIndicatorsMap}
+            accuracyState={indicatorAccuracyState}
+            signals={signalCenterRecords}
+            discoveredPairs={discoveredPairs}
+            defaultSymbol={selectedSymbol}
             onToggleIndicator={handleToggleIndicator}
             onSetAllIndicators={handleSetAllIndicators}
+            onSelectSignal={(sig) => setSelectedSignalDetail(sig)}
           />
         </main>
       ) : activeTab === 'technical-analysis' || activeTab === 'technical-confluence' || activeTab === 'orderflow-matrix' ? (
@@ -5088,9 +5405,13 @@ export default function App() {
                 discoveredPairs={discoveredPairs}
                 btcCandles15m={btcCandles15m}
                 btcCandles1h={btcCandles}
-                activeSignalSymbols={signalCenterRecords
-                  .filter((r) => r.signalStatus !== 'SL HIT')
-                  .map((r) => r.symbol)}
+                candles={candles}
+                newsSentinel={newsSentinel}
+                activeSignalSymbols={activeSignalSymbols}
+                slHitSignals={slHitSignals}
+                selectedSlSignalId={slPostMortemSignalId}
+                onSelectSlSignalId={setSlPostMortemSignalId}
+                livePrices={rtStats.livePrices}
                 onSelectSymbol={(sym) => {
                   setSelectedSymbol(sym);
                   setUseFallback(false);
@@ -5098,6 +5419,7 @@ export default function App() {
                 onSelectTimeframe={(tf) => setSelectedTimeframe(tf as any)}
                 onOpenIndicatorsTab={() => setActiveTab('indicators')}
                 onOpenSignalsTab={() => setActiveTab('signal-center')}
+                onOpenPortfolioTab={() => setActiveTab('portfolio-overview')}
                 onGenerateAnalyticsSignal={handleGenerateAnalyticsSignal}
               />
             );
@@ -5263,6 +5585,12 @@ export default function App() {
             setPortfolioFilter(filter);
             setActiveTab('portfolio-overview');
           }}
+          onInspectSymbol={(sym) => {
+            setSelectedSymbol(sym);
+            setUseFallback(false);
+            setTechSubTab('indicators');
+            setActiveTab('technical-analysis');
+          }}
         />
       ) : activeTab === 'scanner' ? (
         <main className="flex-1 p-3 sm:p-4 lg:p-6 max-w-[1600px] mx-auto w-full space-y-5">
@@ -5283,9 +5611,7 @@ export default function App() {
             discoveredPairs={discoveredPairs}
             btcCandles15m={btcCandles15m}
             btcCandles1h={btcCandles}
-            activeSignalSymbols={signalCenterRecords
-              .filter((r) => r.signalStatus !== 'SL HIT')
-              .map((r) => r.symbol)}
+            activeSignalSymbols={activeSignalSymbols}
             onSelectTimeframe={(tf) => setSelectedTimeframe(tf as any)}
             onInspectInAnalytics={(sym) => {
               setSelectedSymbol(sym);
@@ -5952,6 +6278,7 @@ export default function App() {
               setTechSubTab('indicators');
               setActiveTab('technical-analysis');
             }}
+            onOpenSlFailureAnalysis={handleOpenSlFailureAnalysis}
             getRelativeTime={getRelativeTime}
           />
         </main>
@@ -7546,6 +7873,7 @@ export default function App() {
                   onResendTelegram={(target) => {
                     dispatchNewSignal(target, { forceManual: true });
                   }}
+                  onOpenSlFailureAnalysis={handleOpenSlFailureAnalysis}
                 />
               ))}
           </div>
@@ -8256,11 +8584,11 @@ export default function App() {
             </h3>
             <div className="w-full h-[320px]">
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={backtestResult?.equityCurve || []}>
-                  <XAxis dataKey="index" stroke="#475569" tick={{ fontSize: 10 }} />
-                  <YAxis domain={['auto', 'auto']} stroke="#475569" tick={{ fontSize: 10 }} orientation="right" />
-                  <Tooltip contentStyle={{ backgroundColor: '#12161F', borderColor: '#334155', borderRadius: '8px', fontSize: '12px' }} />
-                  <Area type="monotone" dataKey="equity" stroke="#10B981" fillOpacity={0.2} fill="#10B981" strokeWidth={2} name="Strategy Equity ($)" />
+                <ComposedChart data={backtestResult?.equityCurve || EMPTY_EQUITY_CURVE}>
+                  <XAxis dataKey="index" stroke="#475569" tick={RECHARTS_TICK_10} />
+                  <YAxis domain={RECHARTS_DOMAIN_AUTO} stroke="#475569" tick={RECHARTS_TICK_10} orientation="right" />
+                  <Tooltip contentStyle={RECHARTS_TOOLTIP_STYLE} />
+                  <Area type="monotone" dataKey="equity" stroke="#10B981" fillOpacity={0.2} fill="#10B981" strokeWidth={2} name="Strategy Equity ($)" isAnimationActive={false} />
                 </ComposedChart>
               </ResponsiveContainer>
             </div>
@@ -8354,10 +8682,10 @@ export default function App() {
             <div className="w-full h-[320px]">
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={backtestResults.curve}>
-                  <XAxis dataKey="index" stroke="#475569" tick={{ fontSize: 10 }} />
-                  <YAxis domain={['auto', 'auto']} stroke="#475569" tick={{ fontSize: 10 }} orientation="right" />
-                  <Tooltip contentStyle={{ backgroundColor: '#12161F', borderColor: '#334155', borderRadius: '8px', fontSize: '12px' }} />
-                  <Area type="monotone" dataKey="equity" stroke="#10B981" fillOpacity={0.2} fill="#10B981" strokeWidth={2} name="Equity ($)" />
+                  <XAxis dataKey="index" stroke="#475569" tick={RECHARTS_TICK_10} />
+                  <YAxis domain={RECHARTS_DOMAIN_AUTO} stroke="#475569" tick={RECHARTS_TICK_10} orientation="right" />
+                  <Tooltip contentStyle={RECHARTS_TOOLTIP_STYLE} />
+                  <Area type="monotone" dataKey="equity" stroke="#10B981" fillOpacity={0.2} fill="#10B981" strokeWidth={2} name="Equity ($)" isAnimationActive={false} />
                 </ComposedChart>
               </ResponsiveContainer>
             </div>
@@ -9090,7 +9418,7 @@ export default function App() {
                   </a>
                 )}
               </div>
-              <button
+                <button
                 onClick={async () => {
                   const res = await sendTelegramAlert(selectedSignalDetail, { forceManual: true });
                   if (res.success) {
@@ -9113,6 +9441,20 @@ export default function App() {
               >
                 <Send className="w-3.5 h-3.5" /> Broadcast Exact VIP Signal to Telegram
               </button>
+              {selectedSignalDetail.signalStatus === 'SL HIT' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = selectedSignalDetail;
+                    setSelectedSignalDetail(null);
+                    handleOpenSlFailureAnalysis(target);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-rose-500/15 to-amber-500/15 hover:from-rose-500/25 hover:to-amber-500/25 border border-rose-500/40 text-amber-200 hover:text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                  <span>SL Failure Analysis</span>
+                </button>
+              )}
             </div>
 
             {selectedSignalDetail.rejectionReason && (
@@ -9133,21 +9475,10 @@ export default function App() {
         </footer>
       )}
 
-      {/* Floating Quick-Tools Action Button (Bottom-Right) */}
-      <button
-        type="button"
-        onClick={() => setIsSidebarOpen(true)}
-        className="fixed bottom-20 right-4 z-40 w-13 h-13 rounded-2xl bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-xl shadow-blue-600/35 flex items-center justify-center hover:brightness-110 active:scale-95 transition-all cursor-pointer"
-        aria-label="Open All Institutional Tools & Settings"
-        title="All 20+ Tools & Settings"
-      >
-        <SlidersHorizontal className="w-5 h-5 stroke-[2.2]" />
-      </button>
-
-      {/* Fixed 5-Tab Bottom Navigation Bar */}
+      {/* Fixed Minimal 5-Tab Bottom Navigation Dock */}
       <nav
         aria-label="Primary Navigation"
-        className="fixed bottom-0 inset-x-0 z-50 bg-[#070C17]/95 backdrop-blur-xl border-t border-slate-800/80"
+        className="fixed bottom-0 inset-x-0 z-50 bg-[#090D16]/95 backdrop-blur-2xl border-t border-white/[0.08]"
       >
         <div className="max-w-3xl mx-auto grid grid-cols-5 h-16 px-2">
           <button
@@ -9156,17 +9487,17 @@ export default function App() {
             className="flex flex-col items-center justify-center gap-1 cursor-pointer group"
           >
             <div
-              className={`w-11 h-8 rounded-xl flex items-center justify-center transition-all ${
+              className={`w-10 h-7 rounded-xl flex items-center justify-center transition-all ${
                 activeTab === 'dashboard'
-                  ? 'bg-sky-500/20 border border-sky-400/35 text-sky-400'
+                  ? 'bg-emerald-500/15 text-emerald-400'
                   : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
-              <Home className="w-5 h-5" />
+              <Home className="w-[19px] h-[19px]" />
             </div>
             <span
               className={`text-[10.5px] font-semibold leading-none ${
-                activeTab === 'dashboard' ? 'text-sky-400' : 'text-slate-400 group-hover:text-slate-200'
+                activeTab === 'dashboard' ? 'text-emerald-400' : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
               Home
@@ -9179,22 +9510,22 @@ export default function App() {
             className="relative flex flex-col items-center justify-center gap-1 cursor-pointer group"
           >
             <div
-              className={`relative w-11 h-8 rounded-xl flex items-center justify-center transition-all ${
+              className={`relative w-10 h-7 rounded-xl flex items-center justify-center transition-all ${
                 activeTab === 'signal-center'
-                  ? 'bg-sky-500/20 border border-sky-400/35 text-sky-400'
+                  ? 'bg-emerald-500/15 text-emerald-400'
                   : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
-              <Zap className="w-5 h-5" />
+              <Zap className="w-[19px] h-[19px]" />
               {signalCenterRecords.length > 0 && (
-                <span className="absolute -top-0.5 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-emerald-500 text-slate-950 text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                <span className="absolute -top-1 right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-500 text-slate-950 text-[9px] font-extrabold flex items-center justify-center tabular-nums shadow-sm shadow-emerald-500/40">
                   {signalCenterRecords.length}
                 </span>
               )}
             </div>
             <span
               className={`text-[10.5px] font-semibold leading-none ${
-                activeTab === 'signal-center' ? 'text-sky-400' : 'text-slate-400 group-hover:text-slate-200'
+                activeTab === 'signal-center' ? 'text-emerald-400' : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
               Signals
@@ -9210,17 +9541,17 @@ export default function App() {
             className="flex flex-col items-center justify-center gap-1 cursor-pointer group"
           >
             <div
-              className={`w-11 h-8 rounded-xl flex items-center justify-center transition-all ${
+              className={`w-10 h-7 rounded-xl flex items-center justify-center transition-all ${
                 activeTab === 'portfolio-overview'
-                  ? 'bg-sky-500/20 border border-sky-400/35 text-sky-400'
+                  ? 'bg-emerald-500/15 text-emerald-400'
                   : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
-              <PieChart className="w-5 h-5" />
+              <PieChart className="w-[19px] h-[19px]" />
             </div>
             <span
               className={`text-[10.5px] font-semibold leading-none ${
-                activeTab === 'portfolio-overview' ? 'text-sky-400' : 'text-slate-400 group-hover:text-slate-200'
+                activeTab === 'portfolio-overview' ? 'text-emerald-400' : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
               Portfolio
@@ -9233,18 +9564,18 @@ export default function App() {
             className="flex flex-col items-center justify-center gap-1 cursor-pointer group"
           >
             <div
-              className={`w-11 h-8 rounded-xl flex items-center justify-center transition-all ${
+              className={`w-10 h-7 rounded-xl flex items-center justify-center transition-all ${
                 activeTab === 'technical-analysis' || activeTab === 'technical-confluence' || activeTab === 'orderflow-matrix'
-                  ? 'bg-sky-500/20 border border-sky-400/35 text-sky-400'
+                  ? 'bg-emerald-500/15 text-emerald-400'
                   : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
-              <BarChart2 className="w-5 h-5" />
+              <BarChart2 className="w-[19px] h-[19px]" />
             </div>
             <span
               className={`text-[10.5px] font-semibold leading-none ${
                 activeTab === 'technical-analysis' || activeTab === 'technical-confluence' || activeTab === 'orderflow-matrix'
-                  ? 'text-sky-400'
+                  ? 'text-emerald-400'
                   : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
@@ -9258,20 +9589,22 @@ export default function App() {
             className="flex flex-col items-center justify-center gap-1 cursor-pointer group"
           >
             <div
-              className={`w-11 h-8 rounded-xl flex items-center justify-center transition-all ${
-                isSidebarOpen
-                  ? 'bg-sky-500/20 border border-sky-400/35 text-sky-400'
+              className={`w-10 h-7 rounded-xl flex items-center justify-center transition-all ${
+                isSidebarOpen || activeTab === 'indicators' || activeTab === 'technical-matrix'
+                  ? 'bg-emerald-500/15 text-emerald-400'
                   : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
-              <User className="w-5 h-5" />
+              <User className="w-[19px] h-[19px]" />
             </div>
             <span
               className={`text-[10.5px] font-semibold leading-none ${
-                isSidebarOpen ? 'text-sky-400' : 'text-slate-400 group-hover:text-slate-200'
+                isSidebarOpen || activeTab === 'indicators' || activeTab === 'technical-matrix'
+                  ? 'text-emerald-400'
+                  : 'text-slate-400 group-hover:text-slate-200'
               }`}
             >
-              Profile
+              {activeTab === 'indicators' || activeTab === 'technical-matrix' ? 'Indicators' : 'Profile'}
             </span>
           </button>
         </div>

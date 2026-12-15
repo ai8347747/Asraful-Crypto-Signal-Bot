@@ -27,6 +27,7 @@ import {
   computeCanonicalPortfolioSummary,
   getCanonicalBstDayBounds,
 } from '../services/globalPortfolioSync';
+import { HomeTradingViewTerminal } from './HomeTradingViewTerminal';
 
 export interface InstitutionalHomeDashboardProps {
   rtStats: RealtimeEngineStats;
@@ -45,6 +46,7 @@ export interface InstitutionalHomeDashboardProps {
   livePrices?: Record<string, number>;
   globalPortfolioSummary?: GlobalPortfolioSummaryDoc | null;
   onOpenPortfolioFilter?: (filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss') => void;
+  onInspectSymbol?: (symbol: string) => void;
 }
 
 interface QuickFeatureTile {
@@ -55,6 +57,9 @@ interface QuickFeatureTile {
   badge?: string;
   onClick: () => void;
 }
+
+const EMPTY_SIGNALS: CentralSignalRecord[] = [];
+const EMPTY_LIVE_PRICES: Record<string, number> = {};
 
 export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProps> = ({
   rtStats,
@@ -69,10 +74,11 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
   onOpenSidebar,
   onOpenCornixSettings,
   onTriggerFullSweep,
-  signals = [],
-  livePrices = {},
+  signals = EMPTY_SIGNALS,
+  livePrices = EMPTY_LIVE_PRICES,
   globalPortfolioSummary = null,
   onOpenPortfolioFilter,
+  onInspectSymbol,
 }) => {
   // Compute real-time exchange count (Binance, Bybit, Bitget, OKX + KuCoin active futures)
   const liveExchangeCount = useMemo(() => {
@@ -296,7 +302,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
   };
 
   return (
-    <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 pb-28 space-y-6">
+    <main className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 pb-28 space-y-6">
       {/* TODAY'S PORTFOLIO SUMMARY (Synced 100% Real-Time with Portfolio Tab) */}
       <section className="rounded-[22px] bg-gradient-to-br from-[#121B31] via-[#0B1324] to-[#070D1A] border border-cyan-500/30 p-3 sm:p-6 shadow-2xl space-y-4 font-mono">
         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
@@ -360,6 +366,14 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
           </button>
         </div>
       </section>
+
+      {/* LIVE TRADINGVIEW CRYPTO MARKET TERMINAL (All-Market Glance: Chart, Heatmap, Screener & Watchlist) */}
+      <HomeTradingViewTerminal
+        discoveredPairs={discoveredPairs}
+        livePrices={livePrices}
+        signals={signals}
+        onInspectSymbol={onInspectSymbol}
+      />
 
       {/* CORE TRADING TOOLS & TABS GRID */}
       <section className="space-y-3.5">

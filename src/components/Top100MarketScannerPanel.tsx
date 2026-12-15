@@ -107,13 +107,15 @@ function getVerdict(agg: IndicatorAggregateResult): ScannerPercentageRow['verdic
   return 'NEUTRAL';
 }
 
+const EMPTY_STRING_LIST: string[] = [];
+
 export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> = ({
   timeframe,
   enabledMap,
   discoveredPairs,
   btcCandles15m,
   btcCandles1h,
-  activeSignalSymbols = [],
+  activeSignalSymbols = EMPTY_STRING_LIST,
   onSelectTimeframe,
   onInspectInAnalytics,
   onOpenIndicatorsTab,
@@ -195,12 +197,21 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
   const pairLookupRef = useRef<Map<string, DiscoveredPair>>(new Map());
   const btc15mRef = useRef<TechnicalCandle[] | undefined>(btcCandles15m);
   const btc1hRef = useRef<TechnicalCandle[] | undefined>(btcCandles1h);
+  const altBreadthRef = useRef<number | null>(null);
+
+  const top20AltBreadthPct = useMemo(() => {
+    const alts = sortedMarketUniverse.filter((p) => p.symbol !== 'BTCUSDT').slice(0, 20);
+    if (alts.length === 0) return null;
+    const positive = alts.filter((p) => p.change24hPct > 0).length;
+    return Number(((positive / alts.length) * 100).toFixed(1));
+  }, [sortedMarketUniverse]);
 
   useEffect(() => {
     const m = new Map<string, DiscoveredPair>();
     for (const p of sortedMarketUniverse) m.set(p.symbol, p);
     pairLookupRef.current = m;
-  }, [sortedMarketUniverse]);
+    altBreadthRef.current = top20AltBreadthPct;
+  }, [sortedMarketUniverse, top20AltBreadthPct]);
 
   useEffect(() => {
     btc15mRef.current = btcCandles15m;
@@ -266,6 +277,7 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                 sourceUsed: entry.sourceUsed,
                 btcCandles15m: btc15mRef.current,
                 btcCandles1h: btc1hRef.current,
+                altBreadthPct: altBreadthRef.current,
               });
               sharedMarketScanCache.set(`${sym}_${timeframe}`, bundle);
             } catch {

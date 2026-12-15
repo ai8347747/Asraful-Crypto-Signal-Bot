@@ -13,6 +13,14 @@ import {
   CrossExchangePrices,
   computeInstitutionalAiModules,
 } from './institutionalAiModules';
+import {
+  NewsSentinelSnapshot,
+  getCachedNewsSentinelSnapshot,
+} from '../services/freeNewsEngine';
+import {
+  FreeCryptoProIntel,
+  getCachedFreeProIntel,
+} from '../services/freeCryptoIntelApi';
 
 export type AiModuleCategory = InstitutionalCategory;
 export type {
@@ -338,10 +346,55 @@ function evaluateTimeframeSubModel(candles: AiEngineCandle[]): { vote: AiVote; s
   return { vote: 'NEUTRAL', score: 50 };
 }
 
+function deriveNewsSentimentScore(
+  symbol: string,
+  snapshot: NewsSentinelSnapshot | null | undefined
+): number | undefined {
+  if (!snapshot) return undefined;
+  const baseCoin = symbol.toUpperCase().replace(/(USDT|USDC|BUSD|FDUSD|USD)$/i, '');
+  let score = 50;
+  let hits = 0;
+
+  if (snapshot.securityBlockedCoins?.[baseCoin]) {
+    score -= 28;
+    hits += 1;
+  }
+  if (snapshot.bullishCatalystCoins?.[baseCoin]) {
+    score += 18;
+    hits += 1;
+  }
+
+  const headlines = snapshot.allHeadlines?.length ? snapshot.allHeadlines : snapshot.topHeadlines || [];
+  for (const item of headlines.slice(0, 30)) {
+    const coins = item.coins || [];
+    const relevant = coins.includes(baseCoin) || coins.includes('BTC') || coins.length === 0;
+    if (!relevant) continue;
+    const weight = coins.includes(baseCoin) ? 1.4 : 0.6;
+    if (item.isSecurityAlert || item.tag === 'ALERT') {
+      score -= 14 * weight;
+      hits += 1;
+    } else if (item.tag === 'BULLISH' || item.isBullishCatalyst) {
+      score += 9 * weight;
+      hits += 1;
+    } else if (item.tag === 'BEARISH') {
+      score -= 9 * weight;
+      hits += 1;
+    }
+  }
+
+  if (snapshot.globalMarket && typeof snapshot.globalMarket.mcapChange24hPct === 'number') {
+    score += clamp(snapshot.globalMarket.mcapChange24hPct * 2.2, -10, 10);
+    hits += 1;
+  }
+
+  return hits > 0 ? clamp(Math.round(score), 10, 90) : undefined;
+}
+
 /**
- * Computes all 10 AI & Quantitative Machine Learning indicator modules on live OHLCV candles.
- * Modules 1-9 run instantaneously in memory (<2ms per tick).
- * Module 10 merges any verified server-side Gemini Deep AI Cross-Check result.
+ * Computes all 25 AI & Quantitative Machine Learning indicator modules on live OHLCV candles,
+ * orderbook imbalance, funding rate, open interest, whale/taker ratios, and macro/news sentiment.
+ * Module 10 computes a live Macro, Derivatives & Crowd Cross-Check automatically and merges
+ * any verified server-side Gemini Deep AI Cross-Check result when triggered.
  */
 export function computeAiIndicatorSuite(params: {
   symbol: string;
@@ -350,8 +403,16 @@ export function computeAiIndicatorSuite(params: {
   geminiOverride?: GeminiCrossCheckResult | null;
   btcCandles?: AiEngineCandle[];
   depthSnapshot?: DepthOrderBookSnapshot | null;
+  liveObiPct?: number | null;
   fundingRatePct?: number;
+  oiChangePct?: number | null;
+  whaleLongShortRatio?: number | null;
+  takerBuySellRatio?: number | null;
+  basisPct?: number | null;
   fearAndGreed?: number;
+  newsSentimentScore?: number;
+  newsSentinel?: NewsSentinelSnapshot | null;
+  proIntel?: FreeCryptoProIntel | null;
   crossExchangePrices?: CrossExchangePrices;
 }): AiIndicatorSuiteResult {
   const {
@@ -361,10 +422,56 @@ export function computeAiIndicatorSuite(params: {
     geminiOverride,
     btcCandles,
     depthSnapshot,
+    liveObiPct,
     fundingRatePct,
+    oiChangePct,
+    whaleLongShortRatio,
+    takerBuySellRatio,
+    basisPct,
     fearAndGreed,
+    newsSentimentScore,
+    newsSentinel,
+    proIntel,
     crossExchangePrices,
   } = params;
+  const resolvedNewsSentinel = newsSentinel ?? getCachedNewsSentinelSnapshot();
+  const resolvedProIntel = proIntel ?? getCachedFreeProIntel(symbol);
+  const resolvedFng =
+    typeof fearAndGreed === 'number' && Number.isFinite(fearAndGreed)
+      ? fearAndGreed
+      : resolvedNewsSentinel?.fng?.score;
+  const hasLiveFearAndGreed = typeof resolvedFng === 'number' && Number.isFinite(resolvedFng);
+  const symUpper = symbol.toUpperCase();
+  const resolvedFundingPct =
+    typeof fundingRatePct === 'number' && Number.isFinite(fundingRatePct)
+      ? fundingRatePct
+      : resolvedProIntel?.fundingRatePct ??
+        resolvedNewsSentinel?.fundingBySymbol?.[symUpper]?.fundingRatePct ??
+        0;
+  const resolvedObiPct =
+    typeof liveObiPct === 'number' && Number.isFinite(liveObiPct)
+      ? liveObiPct
+      : resolvedProIntel?.obiPct ?? undefined;
+  const resolvedOiChangePct =
+    typeof oiChangePct === 'number' && Number.isFinite(oiChangePct)
+      ? oiChangePct
+      : resolvedProIntel?.oiChange15mPct ?? resolvedProIntel?.oiChange1hPct ?? undefined;
+  const resolvedWhaleRatio =
+    typeof whaleLongShortRatio === 'number' && Number.isFinite(whaleLongShortRatio)
+      ? whaleLongShortRatio
+      : resolvedProIntel?.whaleLongShortRatio ?? undefined;
+  const resolvedTakerRatio =
+    typeof takerBuySellRatio === 'number' && Number.isFinite(takerBuySellRatio)
+      ? takerBuySellRatio
+      : resolvedProIntel?.takerBuySellRatio ?? undefined;
+  const resolvedBasisPct =
+    typeof basisPct === 'number' && Number.isFinite(basisPct)
+      ? basisPct
+      : resolvedProIntel?.basisPct ?? undefined;
+  const resolvedNewsSentiment =
+    typeof newsSentimentScore === 'number' && Number.isFinite(newsSentimentScore)
+      ? newsSentimentScore
+      : deriveNewsSentimentScore(symbol, resolvedNewsSentinel);
   const n = candles.length;
   const closes = candles.map((c) => c.close);
   const highs = candles.map((c) => c.high);
@@ -810,15 +917,80 @@ export function computeAiIndicatorSuite(params: {
   const volLiqVote: AiVote = volState === 'EXPANSION' ? (biasLong ? 'BULL' : 'BEAR') : 'NEUTRAL';
 
   // =========================================================================
-  // MODULE 10: Gemini Deep AI Sentiment & Cross-Check (@google/genai)
+  // MODULE 10: Gemini Deep AI / Live Macro & Crowd Intelligence Cross-Check
   // =========================================================================
+  let liveMacroTilt = 0;
+  const crossFactors: string[] = [];
+  if (hasLiveFearAndGreed && typeof resolvedFng === 'number') {
+    if (resolvedFng <= 28) {
+      liveMacroTilt += 10;
+      crossFactors.push(`F&G ${resolvedFng} (Fear)`);
+    } else if (resolvedFng >= 78) {
+      liveMacroTilt -= 10;
+      crossFactors.push(`F&G ${resolvedFng} (Greed)`);
+    } else {
+      liveMacroTilt += clamp((resolvedFng - 50) * 0.28, -6, 6);
+      crossFactors.push(`F&G ${resolvedFng}`);
+    }
+  }
+  if (typeof resolvedNewsSentiment === 'number') {
+    liveMacroTilt += clamp((resolvedNewsSentiment - 50) * 0.45, -15, 15);
+    crossFactors.push(`News ${resolvedNewsSentiment}/100`);
+  }
+  if (typeof resolvedTakerRatio === 'number' && resolvedTakerRatio > 0) {
+    liveMacroTilt += clamp((resolvedTakerRatio - 1) * 32, -14, 14);
+    crossFactors.push(`Taker ${resolvedTakerRatio.toFixed(2)}x`);
+  }
+  if (typeof resolvedWhaleRatio === 'number' && resolvedWhaleRatio > 0) {
+    liveMacroTilt += clamp((resolvedWhaleRatio - 1) * 18, -10, 10);
+    crossFactors.push(`Whale L/S ${resolvedWhaleRatio.toFixed(2)}`);
+  }
+  if (Math.abs(resolvedFundingPct) >= 0.03) {
+    const crowdPenalty = clamp(-resolvedFundingPct * 160, -12, 12);
+    liveMacroTilt += crowdPenalty;
+    crossFactors.push(`Funding ${fmtSigned(resolvedFundingPct, 3)}%`);
+  }
+  const ensembleSign = mtfVote === 'BULL' ? 1 : mtfVote === 'BEAR' ? -1 : kalmanDir === 'BULL' ? 0.5 : -0.5;
+  const rawAutoCrossScore = clamp(
+    Math.round(50 + liveMacroTilt + ensembleSign * 8 - noisePenalty * 0.5),
+    15,
+    89
+  );
+  const autoCrossVote: AiVote =
+    rawAutoCrossScore >= 57 && !resolvedNewsSentinel?.macroLockActive
+      ? 'BULL'
+      : rawAutoCrossScore <= 43 && !resolvedNewsSentinel?.macroLockActive
+      ? 'BEAR'
+      : 'NEUTRAL';
+  const autoCrossConviction = clamp(Math.max(rawAutoCrossScore, 100 - rawAutoCrossScore), 50, 89);
+  const autoVerdict: GeminiCrossCheckResult['verdict'] =
+    resolvedNewsSentinel?.macroLockActive
+      ? 'NEUTRAL'
+      : rawAutoCrossScore >= 72
+      ? 'STRONG BULLISH'
+      : rawAutoCrossScore >= 57
+      ? 'BULLISH'
+      : rawAutoCrossScore <= 28
+      ? 'STRONG BEARISH'
+      : rawAutoCrossScore <= 43
+      ? 'BEARISH'
+      : 'NEUTRAL';
+
   const geminiCrossCheck: GeminiCrossCheckResult = geminiOverride || {
-    verdict: mtfVote === 'BULL' ? 'BULLISH' : mtfVote === 'BEAR' ? 'BEARISH' : 'NEUTRAL',
-    vote: mtfVote,
-    confidenceBoost: 0,
-    summaryLine: 'Ready for live Gemini Deep Cross-Check (click Run Gemini Cross-Check)',
-    riskFlag: noisePenalty > 0 ? 'Elevated Shannon Entropy / noise detected' : 'Structure aligned with quant ensemble',
-    model: 'gemini-4-hydrogen',
+    verdict: autoVerdict,
+    vote: autoCrossVote,
+    confidenceBoost: Math.round((autoCrossConviction - 55) / 8),
+    summaryLine: resolvedNewsSentinel?.macroLockActive
+      ? `USD Macro Lock active (${resolvedNewsSentinel.macroStatusShort})`
+      : crossFactors.length > 0
+      ? `Live Crowd Cross-Check: ${crossFactors.slice(0, 3).join(' · ')}`
+      : `Quant Multi-Horizon Cross-Check (${mtfConsensusScore}% MTF)`,
+    riskFlag: resolvedNewsSentinel?.macroLockActive
+      ? 'High-impact macro release window'
+      : noisePenalty > 0
+      ? 'Elevated Shannon Entropy / noise detected'
+      : 'Crowd, funding & volatility aligned',
+    model: 'crowd-macro-cross-check',
     updatedAt: Date.now(),
     status: 'IDLE',
   };
@@ -831,8 +1003,14 @@ export function computeAiIndicatorSuite(params: {
     candles,
     btcCandles,
     depthSnapshot,
-    fundingRatePct,
-    fearAndGreed,
+    liveObiPct: resolvedObiPct,
+    fundingRatePct: resolvedFundingPct,
+    oiChangePct: resolvedOiChangePct,
+    whaleLongShortRatio: resolvedWhaleRatio,
+    takerBuySellRatio: resolvedTakerRatio,
+    fearAndGreed: resolvedFng,
+    hasLiveFearAndGreed,
+    newsSentimentScore: resolvedNewsSentiment,
     gkVolPct,
     kalmanDir,
   });
@@ -842,9 +1020,14 @@ export function computeAiIndicatorSuite(params: {
   // =========================================================================
   const institutional = computeInstitutionalAiModules({
     symbol,
+    timeframe,
     candles,
-    fundingRatePct,
+    fundingRatePct: resolvedFundingPct,
+    oiChangePct: resolvedOiChangePct,
     pocPrice: poc,
+    vah,
+    val,
+    basisPctOverride: resolvedBasisPct,
     crossExchangePrices,
     kalmanDir,
   });
@@ -987,22 +1170,25 @@ export function computeAiIndicatorSuite(params: {
       id: 10,
       key: 'gemini',
       category: 'DEEP_VISION',
-      name: 'Gemini Deep AI Sentiment & Cross-Check',
-      shortName: 'Gemini Deep AI',
+      name: 'Gemini Deep AI & Crowd Cross-Check',
+      shortName: 'Gemini / Crowd AI',
       reading:
         geminiCrossCheck.status === 'VERIFIED'
-          ? `${geminiCrossCheck.verdict} (Live)`
+          ? `${geminiCrossCheck.verdict} (Gemini)`
           : geminiCrossCheck.status === 'LOADING'
           ? 'Cross-Checking...'
           : geminiCrossCheck.status === 'ERROR'
           ? 'API Error'
-          : `${geminiCrossCheck.verdict} (Standby)`,
+          : `${geminiCrossCheck.verdict} (${crossFactors.length > 0 ? 'Crowd Live' : 'Auto'})`,
       detail:
         geminiCrossCheck.status === 'ERROR'
           ? geminiCrossCheck.errorMessage || 'Gemini request failed'
           : geminiCrossCheck.summaryLine,
       vote: geminiCrossCheck.vote,
-      score: geminiCrossCheck.status === 'VERIFIED' ? clamp(82 + geminiCrossCheck.confidenceBoost, 50, 98) : 72,
+      score:
+        geminiCrossCheck.status === 'VERIFIED'
+          ? clamp(82 + geminiCrossCheck.confidenceBoost, 50, 98)
+          : autoCrossConviction,
       weightPct: 5,
       active: true,
     },

@@ -116,7 +116,7 @@ export const AiNeuralMatrixPanel: React.FC<AiNeuralMatrixPanelProps> = ({
                 Hurst H: <strong>{adv.hurst.h.toFixed(2)}</strong> ({adv.hurst.mode})
               </span>
               <span className="text-purple-300">
-                DQN Rec: <strong>{adv.dqnRisk.recommendedLeverage}x</strong>
+                Sharpe Rec: <strong>{adv.dqnRisk.recommendedLeverage}x</strong>
               </span>
               {(suite.hmmRegime.blocksLong ||
                 suite.hmmRegime.blocksShort ||
@@ -190,13 +190,13 @@ export const AiNeuralMatrixPanel: React.FC<AiNeuralMatrixPanelProps> = ({
             GA: <strong className="text-emerald-300">{inst.geneticOpt.paramLabel}</strong>
           </span>
           <span className="px-2 py-1 rounded bg-[#12161F] border border-slate-800">
-            TFT: <strong className="text-cyan-300">{inst.tftSession.sessionName}</strong>
+            Session: <strong className="text-cyan-300">{inst.tftSession.sessionName}</strong>
           </span>
           <span className="px-2 py-1 rounded bg-[#12161F] border border-slate-800">
             Basis: <strong className="text-amber-300">{inst.spotPerpBasis.backingLabel}</strong>
           </span>
           <span className="px-2 py-1 rounded bg-[#12161F] border border-slate-800">
-            DeepLOB: <strong className="text-cyan-300">{adv.deepLob.wallLabel}</strong>
+            LOB: <strong className="text-cyan-300">{adv.deepLob.wallLabel}</strong>
           </span>
           <span className="px-2 py-1 rounded bg-[#12161F] border border-slate-800">
             Hawkes: <strong className="text-purple-300">{inst.hawkesCluster.burstState}</strong>

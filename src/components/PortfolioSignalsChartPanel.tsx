@@ -1,15 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ResponsiveContainer,
-  ComposedChart,
-  Area,
-  Line,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ReferenceLine,
-} from 'recharts';
-import {
   PieChart,
   Radio,
   RefreshCw,
@@ -18,12 +8,16 @@ import {
   Target,
   BarChart2,
   X,
+  CheckCircle2,
+  Crosshair,
+  ShieldAlert,
+  TrendingUp,
 } from 'lucide-react';
-import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
+import { CentralSignalRecord, formatDhakaTimestamp, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import { getCanonicalBstDayBounds } from '../services/globalPortfolioSync';
 
-export type PortfolioFilterMode = 'all' | 'today_all' | 'today_gainers_10' | 'today_loss';
+export type PortfolioFilterMode = 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'entry_hit';
 
 export interface PortfolioSignalsChartPanelProps {
   signals: CentralSignalRecord[];
@@ -34,6 +28,7 @@ export interface PortfolioSignalsChartPanelProps {
   onSelectSignalDetail: (sig: CentralSignalRecord) => void;
   onOpenSignalsTab: () => void;
   onOpenAnalyticsTab: () => void;
+  onOpenSlFailureAnalysis?: (sig: CentralSignalRecord) => void;
   getRelativeTime: (ts: number) => string;
 }
 
@@ -54,21 +49,223 @@ function formatDuration(ms: number): string {
   return `${secs}s`;
 }
 
+interface EntryHitRecord {
+  hitAt: number;
+  hitPrice: number;
+}
+
+const ENTRY_HIT_STORAGE_KEY = 'asraful_portfolio_entry_hits_v1';
+
+function readStoredEntryHits(): Record<string, EntryHitRecord> {
+  try {
+    const raw = localStorage.getItem(ENTRY_HIT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStoredEntryHits(map: Record<string, EntryHitRecord>): void {
+  try {
+    const keys = Object.keys(map);
+    const trimmed: Record<string, EntryHitRecord> = {};
+    for (const k of keys.slice(-250)) {
+      trimmed[k] = map[k];
+    }
+    localStorage.setItem(ENTRY_HIT_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function formatEntryHitTimeBst(ts: number): { timeOnly: string; dateOnly: string } {
+  const d = formatDhakaTimestamp(ts);
+  return { timeOnly: d.shortTimeStr, dateOnly: d.dateStr };
+}
+
+const EMPTY_LIVE_PRICES: Record<string, number> = {};
+
+const PortfolioLevelsChart: React.FC<{
+  chartId: string;
+  series: MiniCandlePoint[];
+  entry: number;
+  stopLoss: number;
+  tpLevels: { level: number; price: number }[];
+}> = React.memo(({ chartId, series, entry, stopLoss, tpLevels }) => {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  if (series.length === 0) {
+    return (
+      <div className="w-full h-full flex items-center justify-center text-xs font-mono text-slate-500">
+        Waiting for live candle data...
+      </div>
+    );
+  }
+
+  const width = 560;
+  const height = 220;
+  const padLeft = 10;
+  const padRight = 68;
+  const padTop = 14;
+  const padBottom = 24;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+
+  const prices = series.map((p) => p.price).filter((v) => Number.isFinite(v) && v > 0);
+  const refValues = [entry, stopLoss, ...tpLevels.map((t) => t.price)].filter(
+    (v) => Number.isFinite(v) && v > 0
+  );
+  const allVals = [...prices, ...refValues];
+  let minP = Math.min(...allVals);
+  let maxP = Math.max(...allVals);
+  if (!Number.isFinite(minP) || !Number.isFinite(maxP) || minP === maxP) {
+    minP = entry * 0.99 || 1;
+    maxP = entry * 1.01 || 2;
+  }
+  const span = maxP - minP;
+  minP -= span * 0.08;
+  maxP += span * 0.08;
+
+  const toX = (i: number) =>
+    series.length <= 1 ? padLeft + plotW / 2 : padLeft + (i / (series.length - 1)) * plotW;
+  const toY = (price: number) => padTop + ((maxP - price) / (maxP - minP)) * plotH;
+
+  const linePoints = series.map((pt, i) => `${toX(i).toFixed(1)},${toY(pt.price).toFixed(1)}`).join(' ');
+  const firstX = toX(0).toFixed(1);
+  const lastX = toX(series.length - 1).toFixed(1);
+  const baseY = (padTop + plotH).toFixed(1);
+  const areaPath = `M ${firstX},${baseY} L ${linePoints.replace(/ /g, ' L ')} L ${lastX},${baseY} Z`;
+
+  const gridPrices = [0, 0.33, 0.66, 1].map((t) => maxP - t * (maxP - minP));
+  const xTickIndices =
+    series.length <= 4
+      ? series.map((_, i) => i)
+      : [0, Math.floor(series.length * 0.33), Math.floor(series.length * 0.66), series.length - 1];
+
+  const activePoint = hoverIdx !== null && series[hoverIdx] ? series[hoverIdx] : null;
+  const safeGradId = `pf_grad_${chartId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+  const renderLevel = (yVal: number, label: string, color: string, dashed: boolean) => {
+    if (!Number.isFinite(yVal) || yVal <= 0) return null;
+    const y = toY(yVal);
+    if (y < padTop - 4 || y > padTop + plotH + 4) return null;
+    return (
+      <g key={label}>
+        <line
+          x1={padLeft}
+          y1={y}
+          x2={padLeft + plotW}
+          y2={y}
+          stroke={color}
+          strokeWidth={dashed ? 1.1 : 1.6}
+          strokeDasharray={dashed ? '4 3' : undefined}
+        />
+        <text x={padLeft + 4} y={Math.max(padTop + 9, y - 3)} fill={color} fontSize="9" fontWeight="700">
+          {label}
+        </text>
+      </g>
+    );
+  };
+
+  return (
+    <div className="relative w-full h-full select-none">
+      {activePoint && (
+        <div className="absolute top-1 right-16 z-10 px-2 py-0.5 rounded-md bg-[#0B111E]/95 border border-slate-700 text-[10px] font-mono text-slate-200 pointer-events-none tabular-nums">
+          {activePoint.timeLabel} · <span className="text-emerald-400 font-bold">${formatSignalPrice(activePoint.price)}</span>
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        className="w-full h-full block"
+        onMouseMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const relX = ((e.clientX - rect.left) / rect.width) * width - padLeft;
+          const idx = Math.round((relX / plotW) * (series.length - 1));
+          if (idx >= 0 && idx < series.length) setHoverIdx(idx);
+          else setHoverIdx(null);
+        }}
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        <defs>
+          <linearGradient id={safeGradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="5%" stopColor="#10b981" stopOpacity={0.28} />
+            <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
+          </linearGradient>
+        </defs>
+
+        {gridPrices.map((gp, i) => {
+          const y = toY(gp);
+          return (
+            <g key={`grid_${i}`}>
+              <line x1={padLeft} y1={y} x2={padLeft + plotW} y2={y} stroke="rgba(148,163,184,0.12)" strokeWidth="1" />
+              <text x={padLeft + plotW + 5} y={y + 3} fill="#64748b" fontSize="9" fontFamily="monospace">
+                {formatSignalPrice(gp)}
+              </text>
+            </g>
+          );
+        })}
+
+        {renderLevel(stopLoss, 'SL', '#fb7185', true)}
+        {renderLevel(entry, 'EP', '#38bdf8', false)}
+        {tpLevels.map((tp) => renderLevel(tp.price, `TP${tp.level}`, '#34d399', true))}
+
+        <path d={areaPath} fill={`url(#${safeGradId})`} />
+        <polyline fill="none" stroke="#10b981" strokeWidth="2" points={linePoints} />
+
+        {hoverIdx !== null && series[hoverIdx] && (
+          <g>
+            <line
+              x1={toX(hoverIdx)}
+              y1={padTop}
+              x2={toX(hoverIdx)}
+              y2={padTop + plotH}
+              stroke="rgba(148,163,184,0.35)"
+              strokeDasharray="3 3"
+            />
+            <circle cx={toX(hoverIdx)} cy={toY(series[hoverIdx].price)} r="3.5" fill="#10b981" stroke="#0B111E" strokeWidth="1.5" />
+          </g>
+        )}
+
+        {xTickIndices.map((idx) => (
+          <text
+            key={`xt_${idx}`}
+            x={toX(idx)}
+            y={height - 6}
+            textAnchor={idx === 0 ? 'start' : idx === series.length - 1 ? 'end' : 'middle'}
+            fill="#64748b"
+            fontSize="9"
+            fontFamily="monospace"
+          >
+            {series[idx]?.timeLabel || ''}
+          </text>
+        ))}
+      </svg>
+    </div>
+  );
+});
+PortfolioLevelsChart.displayName = 'PortfolioLevelsChart';
+
 export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProps> = ({
   signals,
   discoveredPairs,
-  livePrices = {},
+  livePrices = EMPTY_LIVE_PRICES,
   activeFilter,
   onFilterChange,
   onSelectSignalDetail,
   onOpenSignalsTab,
   onOpenAnalyticsTab,
+  onOpenSlFailureAnalysis,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [wsPrices, setWsPrices] = useState<Record<string, number>>({});
   const [extremesMap, setExtremesMap] = useState<Record<string, { high: number; low: number }>>({});
+  const [entryHitMap, setEntryHitMap] = useState<Record<string, EntryHitRecord>>(() => readStoredEntryHits());
   const [chartSignalId, setChartSignalId] = useState<string | null>(null);
   const [chartSeries, setChartSeries] = useState<MiniCandlePoint[]>([]);
   const [chartLoading, setChartLoading] = useState<boolean>(false);
@@ -76,8 +273,11 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   const currentFilter = activeFilter ?? localFilter;
   const setFilter = onFilterChange ?? setLocalFilter;
   const wsRef = useRef<WebSocket | null>(null);
+  const wsPricesBufRef = useRef<Record<string, number>>({});
+  const extremesBufRef = useRef<Record<string, { high: number; low: number }>>({});
+  const wsDirtyRef = useRef<boolean>(false);
 
-  // Live 1-second timer for Period: Xh Ym Zs counters
+  // Live 1-second timer for Period & Entry Hit elapsed counters
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
@@ -105,7 +305,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     return map;
   }, [discoveredPairs]);
 
-  // Real-time Binance Futures WebSocket live price feed for tracked signals
+  const signalSymbolsKey = useMemo(() => signalSymbols.join(','), [signalSymbols]);
+
+  // Real-time Binance Futures WebSocket live price feed for tracked signals (batched 500ms flushes)
   useEffect(() => {
     if (wsRef.current) {
       try {
@@ -116,12 +318,13 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
       wsRef.current = null;
     }
 
-    if (signalSymbols.length === 0) {
+    if (!signalSymbolsKey) {
       setWsConnected(false);
       return;
     }
 
-    const streams = signalSymbols
+    const symbolsList = signalSymbolsKey.split(',').filter(Boolean);
+    const streams = symbolsList
       .slice(0, 40)
       .map((sym) => `${sym.toLowerCase()}@miniTicker`)
       .join('/');
@@ -143,15 +346,22 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
           const sym = typeof d?.s === 'string' ? d.s.toUpperCase() : null;
           const closePrice = Number(d?.c);
           if (sym && Number.isFinite(closePrice) && closePrice > 0) {
-            setWsPrices((prev) => (prev[sym] === closePrice ? prev : { ...prev, [sym]: closePrice }));
-            setExtremesMap((prev) => {
-              const cur = prev[sym];
-              if (!cur) return { ...prev, [sym]: { high: closePrice, low: closePrice } };
+            if (wsPricesBufRef.current[sym] !== closePrice) {
+              wsPricesBufRef.current[sym] = closePrice;
+              wsDirtyRef.current = true;
+            }
+            const cur = extremesBufRef.current[sym];
+            if (!cur) {
+              extremesBufRef.current[sym] = { high: closePrice, low: closePrice };
+              wsDirtyRef.current = true;
+            } else {
               const nextHigh = Math.max(cur.high, closePrice);
               const nextLow = Math.min(cur.low, closePrice);
-              if (nextHigh === cur.high && nextLow === cur.low) return prev;
-              return { ...prev, [sym]: { high: nextHigh, low: nextLow } };
-            });
+              if (nextHigh !== cur.high || nextLow !== cur.low) {
+                extremesBufRef.current[sym] = { high: nextHigh, low: nextLow };
+                wsDirtyRef.current = true;
+              }
+            }
           }
         } catch {
           // ignore malformed tick
@@ -169,8 +379,16 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
       setWsConnected(false);
     }
 
+    const flushTimer = window.setInterval(() => {
+      if (!active || !wsDirtyRef.current) return;
+      wsDirtyRef.current = false;
+      setWsPrices({ ...wsPricesBufRef.current });
+      setExtremesMap({ ...extremesBufRef.current });
+    }, 500);
+
     return () => {
       active = false;
+      window.clearInterval(flushTimer);
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -180,7 +398,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
         wsRef.current = null;
       }
     };
-  }, [signalSymbols.join(',')]);
+  }, [signalSymbolsKey]);
 
   // Manual Reset / Sync handler — fetches exact live ticker prices via /api/market/ticker for all signals
   const handleSyncPrices = useCallback(async () => {
@@ -222,16 +440,70 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     }
   }, [signalSymbols]);
 
+  // Record exact real-time timestamp the first moment live price touches or crosses a signal's Entry Point
+  useEffect(() => {
+    if (signals.length === 0) return;
+    setEntryHitMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+
+      for (const sig of signals) {
+        if (next[sig.id]) continue;
+        const sym = sig.symbol.toUpperCase();
+        const entry = sig.entryPrice || sig.entry || 0;
+        if (entry <= 0) continue;
+
+        const livePrice = wsPrices[sym] || livePrices[sym] || discoveredPriceMap[sym] || 0;
+        const tracked = extremesMap[sym];
+        const entryLow = Math.min(entry, sig.entryStart ?? entry * 0.9985);
+        const entryHigh = Math.max(entry, sig.entryEnd ?? entry * 1.0015);
+        const alreadyResolved =
+          sig.signalStatus === 'TP HIT' ||
+          sig.signalStatus === 'SL HIT' ||
+          (sig.tpTargets || []).some((t) => Boolean(t.hit));
+
+        const liveTouched =
+          livePrice > 0 &&
+          ((livePrice >= entryLow && livePrice <= entryHigh) ||
+            (tracked !== undefined && tracked.low <= entryHigh && tracked.high >= entryLow));
+
+        const initialMarketFill =
+          typeof sig.livePriceAtSignal === 'number' &&
+          sig.livePriceAtSignal > 0 &&
+          Math.abs(sig.livePriceAtSignal - entry) / entry <= 0.0025;
+
+        if (alreadyResolved || initialMarketFill) {
+          next[sig.id] = {
+            hitAt: sig.createdAt || Date.now(),
+            hitPrice: sig.livePriceAtSignal || entry,
+          };
+          changed = true;
+        } else if (liveTouched) {
+          next[sig.id] = {
+            hitAt: Date.now(),
+            hitPrice: livePrice,
+          };
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        saveStoredEntryHits(next);
+        return next;
+      }
+      return prev;
+    });
+  }, [signals, wsPrices, livePrices, discoveredPriceMap, extremesMap]);
+
   // Classify today's signals using canonical BST (UTC+6) day boundary so Web Preview & Android APK match 100%
   const filterStats = useMemo(() => {
     const { dayStartMs: todayStart } = getCanonicalBstDayBounds();
     const todaySignals: CentralSignalRecord[] = [];
     const todayGainers10: CentralSignalRecord[] = [];
     const todayLoss: CentralSignalRecord[] = [];
+    const entryHitSignals: CentralSignalRecord[] = [];
 
     for (const sig of signals) {
-      if ((sig.createdAt || 0) < todayStart) continue;
-      todaySignals.push(sig);
       const sym = sig.symbol.toUpperCase();
       const entry = sig.entryPrice || sig.entry || 1;
       const livePrice =
@@ -252,6 +524,13 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
         sig.signalStatus === 'SL HIT' ||
         (!anyTpHit && !sig.slTrailedToBreakeven && (isLong ? lowSinceSignal <= sig.stopLoss : highSinceSignal >= sig.stopLoss));
 
+      if (entryHitMap[sig.id] || anyTpHit || slHit) {
+        entryHitSignals.push(sig);
+      }
+
+      if ((sig.createdAt || 0) < todayStart) continue;
+      todaySignals.push(sig);
+
       if (roiPct >= 10 || anyTpHit) {
         todayGainers10.push(sig);
       } else if (!anyTpHit && !sig.slTrailedToBreakeven && (roiPct < 0 || slHit)) {
@@ -259,13 +538,14 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
       }
     }
 
-    return { todaySignals, todayGainers10, todayLoss };
-  }, [signals, wsPrices, livePrices, discoveredPriceMap, extremesMap]);
+    return { todaySignals, todayGainers10, todayLoss, entryHitSignals };
+  }, [signals, wsPrices, livePrices, discoveredPriceMap, extremesMap, entryHitMap]);
 
   const filteredSignals = useMemo(() => {
     if (currentFilter === 'today_all') return filterStats.todaySignals;
     if (currentFilter === 'today_gainers_10') return filterStats.todayGainers10;
     if (currentFilter === 'today_loss') return filterStats.todayLoss;
+    if (currentFilter === 'entry_hit') return filterStats.entryHitSignals;
     return signals;
   }, [currentFilter, signals, filterStats]);
 
@@ -321,7 +601,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   }, [chartSignal?.id, chartSignal?.symbol, chartSignal?.timeframe]);
 
   return (
-    <section className="space-y-5 pb-10">
+    <section className="space-y-5 pb-28 sm:pb-24">
       {/* 1. Top Header — Real-Time Portfolio + LIVE WS Pill */}
       <div className="flex items-start justify-between gap-3 pt-1">
         <div className="space-y-1 min-w-0">
@@ -400,6 +680,18 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
         </button>
         <button
           type="button"
+          onClick={() => setFilter('entry_hit')}
+          className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer border inline-flex items-center gap-1.5 ${
+            currentFilter === 'entry_hit'
+              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+              : 'bg-[#0B111E] text-emerald-400/85 hover:text-emerald-300 border-slate-800'
+          }`}
+        >
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          <span>Entry Hit ({filterStats.entryHitSignals.length})</span>
+        </button>
+        <button
+          type="button"
           onClick={() => setFilter('today_gainers_10')}
           className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer border ${
             currentFilter === 'today_gainers_10'
@@ -451,7 +743,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
         <div className="rounded-[24px] bg-[#0B111E] border border-slate-800/90 p-8 text-center space-y-3">
           <Target className="w-8 h-8 text-cyan-400 mx-auto" />
           <h3 className="text-base font-extrabold text-white">
-            {currentFilter === 'today_gainers_10'
+            {currentFilter === 'entry_hit'
+              ? 'No Signals Have Hit Entry Point Yet'
+              : currentFilter === 'today_gainers_10'
               ? 'No Coins Reached 10%+ ROI Today'
               : currentFilter === 'today_loss'
               ? 'No Loss Coins Today'
@@ -537,29 +831,38 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 highestTpHit === 0 &&
                 (isLong ? lowSinceSignal <= stopLoss : highSinceSignal >= stopLoss));
 
-            const entryZoneStart = sig.entryStart || entry * 0.997;
-            const entryZoneEnd = sig.entryEnd || entry * 1.003;
-            const entryHit =
-              sig.signalStatus === 'ACTIVE' &&
-              (isLong
-                ? lowSinceSignal <= Math.max(entry, entryZoneEnd) && highSinceSignal >= Math.min(entry, entryZoneStart)
-                : highSinceSignal >= Math.min(entry, entryZoneStart) && lowSinceSignal <= Math.max(entry, entryZoneEnd));
+            const entryZoneStart = Math.min(entry, sig.entryStart ?? entry * 0.9985);
+            const entryZoneEnd = Math.max(entry, sig.entryEnd ?? entry * 1.0015);
+            const storedEntryHit = entryHitMap[sig.id];
+            const liveTouchedEntry =
+              (livePrice >= entryZoneStart && livePrice <= entryZoneEnd) ||
+              (trackedExtreme !== undefined &&
+                trackedExtreme.low <= entryZoneEnd &&
+                trackedExtreme.high >= entryZoneStart);
+
+            const entryHit = Boolean(storedEntryHit) || highestTpHit > 0 || slHit || liveTouchedEntry;
+            const entryHitAt = storedEntryHit?.hitAt ?? (entryHit ? sig.createdAt || nowMs : null);
+            const entryHitPrice = storedEntryHit?.hitPrice ?? (entryHit ? sig.livePriceAtSignal || entry : null);
+            const entryHitTimeFmt = entryHitAt ? formatEntryHitTimeBst(entryHitAt) : null;
+            const entryHitElapsedStr = entryHitAt ? formatDuration(nowMs - entryHitAt) : null;
+            const distanceToEntryPct =
+              entry > 0 ? Math.abs(((livePrice - entry) / entry) * 100) : 0;
 
             const statusLabel = slHit
               ? 'SL HIT'
               : highestTpHit > 0
               ? `TP${highestTpHit} HIT`
               : entryHit
-              ? '✅ ENTRY HIT'
-              : 'MONITORING';
+              ? 'ENTRY HIT'
+              : 'WAITING ENTRY';
 
             const statusBadgeClass = slHit
               ? 'bg-rose-950/70 border-rose-500/50 text-rose-400'
               : highestTpHit > 0
               ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-400'
               : entryHit
-              ? 'bg-emerald-950/60 border-emerald-400/60 text-emerald-300 font-extrabold animate-pulse'
-              : 'bg-blue-950/60 border-blue-500/50 text-sky-400';
+              ? 'bg-emerald-950/65 border-emerald-400/55 text-emerald-300'
+              : 'bg-amber-950/50 border-amber-500/45 text-amber-300';
 
             const periodStr = formatDuration(nowMs - (sig.createdAt || nowMs));
             const isChartOpen = chartSignalId === sig.id;
@@ -596,19 +899,26 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                             : 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300'
                         }`}
                       >
-                        {sig.signalTier === 'SNIPER' ? '⚡ SNIPER' : '🎯 HIGH-PROB'}
+                        {sig.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH-PROB'}
                       </span>
                     )}
                   </div>
 
                   <span
-                    className={`px-3.5 py-1 rounded-full border text-[11px] font-mono font-extrabold tracking-wider uppercase shrink-0 ${statusBadgeClass}`}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-mono font-extrabold tracking-wider uppercase shrink-0 whitespace-nowrap ${statusBadgeClass}`}
                   >
-                    {statusLabel}
+                    {slHit ? (
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                    ) : entryHit || highestTpHit > 0 ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{statusLabel}</span>
                   </span>
                 </div>
 
-                {/* Feed Source + Live Ticking Period Pill */}
+                {/* Feed Source + Live Ticking Period */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 text-xs font-mono text-emerald-400">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
@@ -620,6 +930,97 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     <span>Period: {periodStr}</span>
                   </div>
                 </div>
+
+                {/* Entry Point Execution Status Banner (Icon + Exact Hit Time + 3-Stage Lifecycle Rail) */}
+                {entryHit && entryHitTimeFmt ? (
+                  <div className="rounded-2xl bg-gradient-to-r from-emerald-500/12 via-teal-500/8 to-[#091221] border border-emerald-500/35 px-3.5 py-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center text-emerald-300 shrink-0">
+                          <CheckCircle2 className="w-5 h-5 stroke-[2.2]" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs sm:text-sm font-bold text-emerald-300 leading-tight truncate">
+                            Entry Point Hit
+                          </div>
+                          <div className="text-[11px] font-mono tabular-nums text-slate-300 truncate">
+                            Filled @ <span className="text-white font-semibold">${formatSignalPrice(entryHitPrice ?? entry)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <div className="inline-flex items-center justify-end gap-1.5 text-xs font-bold text-white">
+                          <Clock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span>{entryHitTimeFmt.timeOnly}</span>
+                        </div>
+                        <div className="text-[10px] text-emerald-300/80">
+                          {entryHitTimeFmt.dateOnly} · {entryHitElapsedStr} ago
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 3-Step Execution Lifecycle Bar */}
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-emerald-500/15 text-[10px] font-mono tabular-nums">
+                      <div className="flex items-center gap-1.5 text-emerald-300 min-w-0">
+                        <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        <span className="truncate font-semibold">1. Entry Filled</span>
+                      </div>
+                      <div className="flex items-center justify-center gap-1.5 text-sky-300 min-w-0">
+                        <TrendingUp className="w-3 h-3 shrink-0" />
+                        <span className="truncate font-semibold">
+                          {highestTpHit > 0
+                            ? `2. TP${highestTpHit} Reached`
+                            : slHit
+                            ? '2. Closed at SL'
+                            : '2. Position Live'}
+                        </span>
+                      </div>
+                      <div
+                        className={`flex items-center justify-end gap-1.5 min-w-0 ${
+                          highestTpHit > 0
+                            ? 'text-emerald-400'
+                            : slHit
+                            ? 'text-rose-400'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        <Target className="w-3 h-3 shrink-0" />
+                        <span className="truncate font-semibold">
+                          {highestTpHit > 0
+                            ? '3. +10% Locked'
+                            : slHit
+                            ? '3. SL Hit'
+                            : '3. Target TP1'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-[#09101E] border border-slate-800/90 px-3.5 py-2.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-300 shrink-0">
+                        <Crosshair className="w-4 h-4 stroke-[2.2]" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs sm:text-sm font-bold text-amber-200 leading-tight truncate">
+                          Waiting for Entry Point
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
+                          {distanceToEntryPct.toFixed(2)}% away from{' '}
+                          <span className="text-slate-200 font-semibold">${formatSignalPrice(entry)}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div className="text-[10px] text-slate-400">Entry Zone</div>
+                      <div className="text-[11px] font-semibold text-sky-300">
+                        ${formatSignalPrice(entryZoneStart)} – ${formatSignalPrice(entryZoneEnd)}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Inner Live Price & Exact ROI / PnL Panel */}
                 <div className="rounded-2xl bg-[#070B14] border border-slate-800/90 p-4 space-y-3">
@@ -783,86 +1184,65 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                           Loading chart...
                         </div>
                       ) : (
-                        <ResponsiveContainer width="100%" height="100%">
-                          <ComposedChart data={chartSeries} margin={{ top: 10, right: 56, left: 2, bottom: 4 }}>
-                            <defs>
-                              <linearGradient id={`grad_${sig.id}`} x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#10b981" stopOpacity={0.28} />
-                                <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
-                              </linearGradient>
-                            </defs>
-                            <XAxis dataKey="timeLabel" stroke="#64748b" fontSize={9} tickLine={false} axisLine={false} />
-                            <YAxis
-                              domain={['auto', 'auto']}
-                              orientation="right"
-                              stroke="#64748b"
-                              fontSize={9}
-                              tickLine={false}
-                              axisLine={false}
-                              tickFormatter={(v) => formatSignalPrice(Number(v))}
-                              width={54}
-                            />
-                            <Tooltip
-                              contentStyle={{
-                                backgroundColor: '#0B111E',
-                                border: '1px solid #334155',
-                                borderRadius: '10px',
-                                fontSize: '11px',
-                                fontFamily: 'JetBrains Mono, monospace',
-                              }}
-                              formatter={(val: any) => [`$${formatSignalPrice(Number(val))}`, 'Price']}
-                            />
-                            <ReferenceLine y={stopLoss} stroke="#f43f5e" strokeDasharray="4 4" label={{ value: 'SL', fill: '#fb7185', fontSize: 9, position: 'insideTopLeft' }} />
-                            <ReferenceLine y={entry} stroke="#38bdf8" strokeWidth={1.8} label={{ value: 'EP', fill: '#38bdf8', fontSize: 9, position: 'insideTopLeft' }} />
-                            {tpList.slice(0, 3).map((tp) => (
-                              <ReferenceLine
-                                key={`line_${tp.level}`}
-                                y={tp.price}
-                                stroke="#10b981"
-                                strokeDasharray="3 3"
-                                label={{ value: `TP${tp.level}`, fill: '#34d399', fontSize: 9, position: 'insideTopLeft' }}
-                              />
-                            ))}
-                            <Area type="monotone" dataKey="price" stroke="#10b981" strokeWidth={2} fill={`url(#grad_${sig.id})`} isAnimationActive={false} />
-                            <Line type="monotone" dataKey="price" stroke="#e2e8f0" strokeWidth={1.2} dot={false} isAnimationActive={false} />
-                          </ComposedChart>
-                        </ResponsiveContainer>
+                        <PortfolioLevelsChart
+                          chartId={sig.id}
+                          series={chartSeries}
+                          entry={entry}
+                          stopLoss={stopLoss}
+                          tpLevels={tpList.slice(0, 3)}
+                        />
                       )}
                     </div>
                   </div>
                 )}
 
-                {/* Card Footer: Margin • Size + Chart Toggle + View Signal Card ↗ */}
-                <div className="pt-1 flex items-center justify-between gap-3">
-                  <div className="text-xs font-mono text-slate-400 tabular-nums leading-snug">
-                    Margin: ${marginUsd.toFixed(2)} • Size:{' '}
-                    <span className="text-slate-300">
-                      ${positionSizeUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                    </span>
+                {/* Card Footer: Margin • Size + Chart & View Signal + Conditional SL Failure Analysis */}
+                <div className="pt-2 border-t border-slate-800/70 space-y-2.5 pr-12 sm:pr-14 xl:pr-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="text-xs font-mono text-slate-400 tabular-nums leading-snug">
+                      Margin: ${marginUsd.toFixed(2)} • Size:{' '}
+                      <span className="text-slate-300">
+                        ${positionSizeUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0 ml-auto">
+                      <button
+                        type="button"
+                        onClick={() => setChartSignalId(isChartOpen ? null : sig.id)}
+                        className={`inline-flex items-center gap-1.5 text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          isChartOpen ? 'text-emerald-400' : 'text-slate-300 hover:text-white'
+                        }`}
+                        title="Toggle EP / TP / SL Price Chart"
+                      >
+                        <BarChart2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Chart</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onSelectSignalDetail(sig)}
+                        className="inline-flex items-center gap-1 text-xs sm:text-sm font-bold text-sky-400 hover:text-sky-300 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <span>View Signal</span>
+                        <ArrowUpRight className="w-4 h-4 shrink-0" />
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setChartSignalId(isChartOpen ? null : sig.id)}
-                      className={`inline-flex items-center gap-1 text-xs font-bold transition-colors cursor-pointer ${
-                        isChartOpen ? 'text-emerald-400' : 'text-slate-400 hover:text-white'
-                      }`}
-                      title="Toggle EP / TP / SL Price Chart"
-                    >
-                      <BarChart2 className="w-3.5 h-3.5" />
-                      <span>Chart</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onSelectSignalDetail(sig)}
-                      className="inline-flex items-center gap-1 text-xs sm:text-sm font-bold text-sky-400 hover:text-sky-300 transition-colors cursor-pointer"
-                    >
-                      <span>View Signal Card</span>
-                      <ArrowUpRight className="w-4 h-4" />
-                    </button>
-                  </div>
+                  {(slHit || sig.signalStatus === 'SL HIT') && onOpenSlFailureAnalysis && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => onOpenSlFailureAnalysis(sig)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-rose-500/12 to-amber-500/12 hover:from-rose-500/22 hover:to-amber-500/22 border border-rose-500/35 hover:border-amber-400/50 text-amber-200 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span>SL Failure Analysis</span>
+                        <ArrowUpRight className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </article>
             );

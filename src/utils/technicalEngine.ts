@@ -1683,15 +1683,46 @@ export function evaluateOpenInterestRegime(
   const validDelta = typeof oiChangePct === 'number' && Number.isFinite(oiChangePct) ? Number(oiChangePct.toFixed(2)) : null;
 
   if (validDelta === null) {
+    // Derive Capital Participation & Volume-Flow proxy from recent 5-bar vs 20-bar volume expansion
+    const recent5 = closed.slice(-5);
+    const base20 = closed.slice(-25, -5);
+    const avgVol5 = recent5.length > 0 ? recent5.reduce((s, c) => s + c.volume, 0) / recent5.length : 0;
+    const avgVol20 = base20.length > 0 ? base20.reduce((s, c) => s + c.volume, 0) / base20.length : avgVol5;
+    const volChangePct = avgVol20 > 0 ? Number((((avgVol5 - avgVol20) / avgVol20) * 100).toFixed(1)) : 0;
+    const priceUp = priceChangePct >= 0.12;
+    const priceDown = priceChangePct <= -0.12;
+    const volExpanding = volChangePct >= 10;
+    const volContracting = volChangePct <= -10;
+
+    let proxyRegime: AdvancedTechnicalSuite['openInterest']['regime'] = 'NEUTRAL';
+    let proxyLabel = validOi ? `OI ${formatCompactNumber(validOi)} · Flow ${volChangePct >= 0 ? '+' : ''}${volChangePct.toFixed(0)}%` : `Cap Flow ${volChangePct >= 0 ? '+' : ''}${volChangePct.toFixed(0)}%`;
+    let proxyDetail = `5-bar capital volume ${volChangePct >= 0 ? '+' : ''}${volChangePct.toFixed(1)}% vs 20-SMA (Price ${priceChangePct >= 0 ? '+' : ''}${priceChangePct.toFixed(2)}%)`;
+
+    if (priceUp && volExpanding) {
+      proxyRegime = 'NEW_LONGS';
+      proxyLabel = `Cap Inflow (+${volChangePct.toFixed(0)}% Vol)`;
+      proxyDetail = `Price +${priceChangePct.toFixed(2)}% on +${volChangePct.toFixed(1)}% expanding volume participation (OI flow proxy)`;
+    } else if (priceDown && volExpanding) {
+      proxyRegime = 'NEW_SHORTS';
+      proxyLabel = `Cap Outflow (+${volChangePct.toFixed(0)}% Vol)`;
+      proxyDetail = `Price ${priceChangePct.toFixed(2)}% on +${volChangePct.toFixed(1)}% expanding sell volume (OI flow proxy)`;
+    } else if (priceUp && volContracting) {
+      proxyRegime = 'SHORT_COVERING';
+      proxyLabel = `Short Cover (${volChangePct.toFixed(0)}% Vol)`;
+      proxyDetail = `Price +${priceChangePct.toFixed(2)}% on declining participation (${volChangePct.toFixed(1)}%)`;
+    } else if (priceDown && volContracting) {
+      proxyRegime = 'LONG_LIQUIDATION';
+      proxyLabel = `Long Unwind (${volChangePct.toFixed(0)}% Vol)`;
+      proxyDetail = `Price ${priceChangePct.toFixed(2)}% on declining participation (${volChangePct.toFixed(1)}%)`;
+    }
+
     return {
       openInterest: validOi,
       oiChangePct: null,
       priceChangePct,
-      regime: 'UNAVAILABLE',
-      label: validOi ? `OI ${formatCompactNumber(validOi)}` : 'OI Pending',
-      detail: validOi
-        ? `Live Binance Futures OI ${formatCompactNumber(validOi)} contracts (awaiting delta history)`
-        : 'Awaiting live Binance Futures Open Interest feed',
+      regime: proxyRegime,
+      label: proxyLabel,
+      detail: proxyDetail,
     };
   }
 
@@ -2051,12 +2082,35 @@ export function evaluateSpotPerpBasis(params: {
   spotPrice?: number | null;
   perpMarkPrice?: number | null;
   basisPct?: number | null;
+  fundingRatePct?: number | null;
+  closed?: TechnicalCandle[];
 }): AdvancedTechnicalSuite['basis'] {
   const spot = typeof params.spotPrice === 'number' && params.spotPrice > 0 ? params.spotPrice : null;
   const perp = typeof params.perpMarkPrice === 'number' && params.perpMarkPrice > 0 ? params.perpMarkPrice : null;
   let basisPct = typeof params.basisPct === 'number' && Number.isFinite(params.basisPct) ? params.basisPct : null;
+  let sourceTag = '';
+
   if (basisPct === null && spot && perp) {
     basisPct = Number((((perp - spot) / spot) * 100).toFixed(4));
+  }
+  if (basisPct === null && typeof params.fundingRatePct === 'number' && Number.isFinite(params.fundingRatePct)) {
+    basisPct = Number(Math.max(-0.25, Math.min(0.25, params.fundingRatePct * 1.1)).toFixed(4));
+    sourceTag = ' · Funding-Implied';
+  }
+  if (basisPct === null && params.closed && params.closed.length >= 20) {
+    const slice = params.closed.slice(-20);
+    let pv = 0;
+    let vv = 0;
+    for (const c of slice) {
+      const tp = (c.high + c.low + c.close) / 3;
+      pv += tp * c.volume;
+      vv += c.volume;
+    }
+    const vwap20 = vv > 0 ? pv / vv : slice[slice.length - 1].close;
+    const lastClose = slice[slice.length - 1].close;
+    const rawDev = vwap20 > 0 ? ((lastClose - vwap20) / vwap20) * 100 : 0;
+    basisPct = Number(Math.max(-0.08, Math.min(0.08, rawDev * 0.12)).toFixed(4));
+    sourceTag = ' · VWAP Spread Proxy';
   }
 
   if (basisPct === null) {
@@ -2070,16 +2124,16 @@ export function evaluateSpotPerpBasis(params: {
   }
 
   let regime: AdvancedTechnicalSuite['basis']['regime'] = 'BALANCED';
-  let detail = `Spot-Perp Basis ${basisPct >= 0 ? '+' : ''}${basisPct.toFixed(3)}% (Healthy equilibrium)`;
+  let detail = `Spot-Perp Basis ${basisPct >= 0 ? '+' : ''}${basisPct.toFixed(3)}%${sourceTag} (Healthy equilibrium)`;
   if (basisPct >= 0.15) {
     regime = 'OVERHEATED_CONTANGO';
-    detail = `Overheated Perp Premium (+${basisPct.toFixed(3)}%) — Long crowding caution`;
-  } else if (basisPct <= -0.05) {
+    detail = `Overheated Perp Premium (+${basisPct.toFixed(3)}%${sourceTag}) — Long crowding caution`;
+  } else if (basisPct <= -0.04) {
     regime = 'BACKWARDATION';
-    detail = `Spot Trading Above Perp (${basisPct.toFixed(3)}% Backwardation — Short Squeeze Fuel)`;
+    detail = `Discount / Backwardation (${basisPct.toFixed(3)}%${sourceTag} — Short Squeeze Fuel)`;
   } else if (basisPct >= 0.01) {
     regime = 'SPOT_PREMIUM';
-    detail = `Spot-Backed Basis (+${basisPct.toFixed(3)}%)`;
+    detail = `Healthy Spot-Backed Basis (+${basisPct.toFixed(3)}%${sourceTag})`;
   }
 
   return {
@@ -2091,25 +2145,68 @@ export function evaluateSpotPerpBasis(params: {
   };
 }
 
+function resampleClosedCandlesForHtf(closed: TechnicalCandle[], factor: number): TechnicalCandle[] {
+  if (factor <= 1 || closed.length < factor) return closed;
+  const out: TechnicalCandle[] = [];
+  for (let i = 0; i + factor <= closed.length; i += factor) {
+    const chunk = closed.slice(i, i + factor);
+    out.push({
+      time: chunk[0].time,
+      open: chunk[0].open,
+      high: Math.max(...chunk.map((c) => c.high)),
+      low: Math.min(...chunk.map((c) => c.low)),
+      close: chunk[chunk.length - 1].close,
+      volume: chunk.reduce((s, c) => s + c.volume, 0),
+    });
+  }
+  return out;
+}
+
 export function evaluateHtfAlignment(params: {
   candles1h?: TechnicalCandle[];
   candles4h?: TechnicalCandle[];
+  candles1hAlreadyClosed?: boolean;
+  candles4hAlreadyClosed?: boolean;
+  allowShortResample?: boolean;
 }): AdvancedTechnicalSuite['htfAlignment'] {
-  const inferBias = (arr?: TechnicalCandle[]): 'BULL' | 'BEAR' | 'NEUTRAL' | 'UNAVAILABLE' => {
-    if (!arr || arr.length < 55) return 'UNAVAILABLE';
-    const closed = extractClosedCandles(arr, false);
-    if (closed.length < 50) return 'UNAVAILABLE';
-    const closes = closed.map((c) => c.close);
-    const last = closes[closes.length - 1];
-    const e20 = calculateEmaSeries(closes, 20)[closes.length - 1];
-    const e50 = calculateEmaSeries(closes, 50)[closes.length - 1];
-    if (last > e20 && e20 > e50) return 'BULL';
-    if (last < e20 && e20 < e50) return 'BEAR';
-    return 'NEUTRAL';
+  const inferBias = (
+    arr?: TechnicalCandle[],
+    alreadyClosed = false,
+    allowShort = false
+  ): 'BULL' | 'BEAR' | 'NEUTRAL' | 'UNAVAILABLE' => {
+    if (!arr || arr.length < 10) return 'UNAVAILABLE';
+    const closed = alreadyClosed ? arr : extractClosedCandles(arr, false);
+    if (closed.length >= 50) {
+      const closes = closed.map((c) => c.close);
+      const last = closes[closes.length - 1];
+      const e20 = calculateEmaSeries(closes, 20)[closes.length - 1];
+      const e50 = calculateEmaSeries(closes, 50)[closes.length - 1];
+      if (last > e20 && e20 > e50) return 'BULL';
+      if (last < e20 && e20 < e50) return 'BEAR';
+      return 'NEUTRAL';
+    }
+    if (allowShort && closed.length >= 10) {
+      const closes = closed.map((c) => c.close);
+      const last = closes[closes.length - 1];
+      const eFast = calculateEmaSeries(closes, 8)[closes.length - 1];
+      const eSlow = calculateEmaSeries(closes, Math.min(21, closes.length))[closes.length - 1];
+      if (last > eFast && eFast > eSlow) return 'BULL';
+      if (last < eFast && eFast < eSlow) return 'BEAR';
+      return 'NEUTRAL';
+    }
+    return 'UNAVAILABLE';
   };
 
-  const tf1hBias = inferBias(params.candles1h);
-  const tf4hBias = inferBias(params.candles4h);
+  const tf1hBias = inferBias(
+    params.candles1h,
+    Boolean(params.candles1hAlreadyClosed),
+    Boolean(params.allowShortResample)
+  );
+  const tf4hBias = inferBias(
+    params.candles4h,
+    Boolean(params.candles4hAlreadyClosed),
+    Boolean(params.allowShortResample)
+  );
   const alignedLong =
     (tf1hBias === 'BULL' || tf1hBias === 'UNAVAILABLE') &&
     (tf4hBias === 'BULL' || tf4hBias === 'UNAVAILABLE') &&
@@ -2161,22 +2258,32 @@ export function calculateChandelierExit(
 }
 
 export function evaluateAltcoinBreadthGuard(
-  altBreadthPct?: number | null
+  altBreadthPct?: number | null,
+  mcapChange24hPct?: number | null
 ): AdvancedTechnicalSuite['altBreadth'] {
-  if (typeof altBreadthPct !== 'number' || !Number.isFinite(altBreadthPct)) {
+  let effectiveBreadth =
+    typeof altBreadthPct === 'number' && Number.isFinite(altBreadthPct) ? altBreadthPct : null;
+  let isProxy = false;
+
+  if (effectiveBreadth === null && typeof mcapChange24hPct === 'number' && Number.isFinite(mcapChange24hPct)) {
+    effectiveBreadth = Math.max(10, Math.min(92, 50 + mcapChange24hPct * 6.5));
+    isProxy = true;
+  }
+
+  if (effectiveBreadth === null) {
     return {
       altBreadthPct: null,
       regime: 'UNAVAILABLE',
       detail: 'Top-20 Altcoin Breadth calibrating',
     };
   }
-  const rounded = Number(altBreadthPct.toFixed(1));
+  const rounded = Number(effectiveBreadth.toFixed(1));
   const regime: AdvancedTechnicalSuite['altBreadth']['regime'] =
     rounded >= 60 ? 'ALT_BREADTH_BULL' : rounded <= 35 ? 'ALT_BREADTH_BEAR' : 'NEUTRAL';
   return {
     altBreadthPct: rounded,
     regime,
-    detail: `Top-20 Alt Breadth ${rounded.toFixed(0)}% above 20-EMA (${regime === 'ALT_BREADTH_BULL' ? 'Risk-On' : regime === 'ALT_BREADTH_BEAR' ? 'Risk-Off' : 'Mixed'})`,
+    detail: `${isProxy ? 'Global Market Breadth Proxy' : 'Top-20 Alt Breadth'} ${rounded.toFixed(0)}% positive (${regime === 'ALT_BREADTH_BULL' ? 'Risk-On' : regime === 'ALT_BREADTH_BEAR' ? 'Risk-Off' : 'Mixed'})`,
   };
 }
 
@@ -2493,6 +2600,7 @@ export function evaluatePureTechnicalConfluence(params: {
   perpMarkPrice?: number | null;
   basisPct?: number | null;
   altBreadthPct?: number | null;
+  mcapChange24hPct?: number | null;
   orderflowSummaryLine?: string;
   orderflowConfidenceBonus?: number;
   orderflowBlocksLong?: boolean;
@@ -2532,6 +2640,7 @@ export function evaluatePureTechnicalConfluence(params: {
     perpMarkPrice: rawPerpMarkPrice,
     basisPct: rawBasisPct,
     altBreadthPct,
+    mcapChange24hPct,
     orderflowReport,
     orderflowSummaryLine = orderflowReport?.summaryLine,
     orderflowConfidenceBonus = orderflowReport?.confidenceBonus ?? 0,
@@ -2689,13 +2798,37 @@ export function evaluatePureTechnicalConfluence(params: {
     ? `LOW VOLUME WARNING (Vol ${volumeRatio.toFixed(2)}x < ${MIN_SIGNAL_VOLUME_RATIO.toFixed(2)}x Avg)`
     : undefined;
 
-  const effectiveCandles1h =
-    candles1h && candles1h.length >= 60 ? candles1h : timeframe === '1h' ? closed : undefined;
-  const effectiveCandles4h =
-    candles4h && candles4h.length >= 60 ? candles4h : timeframe === '4h' ? closed : undefined;
+  const hasExplicit1h = Boolean(candles1h && candles1h.length >= 60);
+  const hasExplicit4h = Boolean(candles4h && candles4h.length >= 60);
+  const effectiveCandles1h = hasExplicit1h
+    ? candles1h
+    : timeframe === '1h'
+    ? closed
+    : timeframe === '15m'
+    ? resampleClosedCandlesForHtf(closed, 4)
+    : timeframe === '5m'
+    ? resampleClosedCandlesForHtf(closed, 12)
+    : undefined;
+  const effectiveCandles4h = hasExplicit4h
+    ? candles4h
+    : timeframe === '4h'
+    ? closed
+    : timeframe === '1h'
+    ? resampleClosedCandlesForHtf(closed, 4)
+    : timeframe === '15m'
+    ? resampleClosedCandlesForHtf(closed, 16)
+    : effectiveCandles1h
+    ? resampleClosedCandlesForHtf(
+        hasExplicit1h ? extractClosedCandles(effectiveCandles1h, false) : effectiveCandles1h,
+        4
+      )
+    : undefined;
   const htfAlignment = evaluateHtfAlignment({
     candles1h: effectiveCandles1h,
     candles4h: effectiveCandles4h,
+    candles1hAlreadyClosed: !hasExplicit1h,
+    candles4hAlreadyClosed: !hasExplicit4h,
+    allowShortResample: !hasExplicit1h || !hasExplicit4h,
   });
 
   // 4. RSI (14) & MACD (12, 26, 9) — Bidirectional Trend + Oversold Bounce / Resistance Rejection
@@ -2779,9 +2912,15 @@ export function evaluatePureTechnicalConfluence(params: {
   const fvgBreaker = calculateFvgAndBreakerBlock(closed);
   const chopWeis = calculateChopAndWeisWave(closed);
   const wyckoff = detectWyckoffSpringUtad(closed);
-  const basis = evaluateSpotPerpBasis({ spotPrice, perpMarkPrice, basisPct });
+  const basis = evaluateSpotPerpBasis({
+    spotPrice,
+    perpMarkPrice,
+    basisPct,
+    fundingRatePct,
+    closed,
+  });
   const chandelier = calculateChandelierExit(closed, 22, 3.0);
-  const altBreadth = evaluateAltcoinBreadthGuard(altBreadthPct);
+  const altBreadth = evaluateAltcoinBreadthGuard(altBreadthPct, mcapChange24hPct);
 
   // Core 6-pillar vote count (supports EMA crossover, trend continuation, and oversold bounce / resistance rejection)
   const bullMatches = [

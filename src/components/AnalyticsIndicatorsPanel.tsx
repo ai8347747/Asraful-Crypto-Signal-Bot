@@ -21,6 +21,10 @@ import {
   Eye,
   Sparkles,
   ArrowUpDown,
+  ShieldCheck,
+  Users,
+  Globe,
+  Briefcase,
 } from 'lucide-react';
 import {
   HIGH_PROB_VOLUME_SPIKE_RATIO,
@@ -31,7 +35,8 @@ import { InstitutionalIndicatorData } from '../utils/institutionalIndicators';
 import { AiIndicatorSuiteResult } from '../utils/aiIndicatorsEngine';
 import { SMCAnalysisResult } from '../utils/smcEngine';
 import { OrderflowFootprintReport } from '../utils/orderflowFootprintEngine';
-import { formatSignalPrice } from '../utils/signalCenterStore';
+import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
+import { SlPostMortemCard } from './SlPostMortemCard';
 import {
   DiscoveredPair,
   discoverAllActiveUsdtPairs,
@@ -48,6 +53,14 @@ import {
   buildEvaluatedIndicatorItems,
   sharedMarketScanCache,
 } from '../utils/indicatorEvaluator';
+import { computeProIndicators } from '../utils/proIndicators';
+import { evaluateFreeCryptoAgentCouncil, FreeAgentCouncilVerdict } from '../utils/freeCryptoAgentCouncil';
+import {
+  fetchFreeCryptoProIntel,
+  getCachedFreeProIntel,
+  FreeCryptoProIntel,
+} from '../services/freeCryptoIntelApi';
+import { NewsSentinelSnapshot } from '../services/freeNewsEngine';
 
 export type { EvaluatedIndicatorItem };
 
@@ -77,11 +90,18 @@ export interface AnalyticsIndicatorsPanelProps {
   discoveredPairs: DiscoveredPair[];
   btcCandles15m?: TechnicalCandle[];
   btcCandles1h?: TechnicalCandle[];
+  candles?: TechnicalCandle[];
+  newsSentinel?: NewsSentinelSnapshot | null;
   activeSignalSymbols?: string[];
+  slHitSignals?: CentralSignalRecord[];
+  selectedSlSignalId?: string | null;
+  onSelectSlSignalId?: (id: string | null) => void;
+  livePrices?: Record<string, number>;
   onSelectSymbol: (symbol: string) => void;
   onSelectTimeframe: (tf: string) => void;
   onOpenIndicatorsTab: () => void;
   onOpenSignalsTab: () => void;
+  onOpenPortfolioTab?: () => void;
   onGenerateAnalyticsSignal: (
     params: GenerateAnalyticsSignalParams
   ) => Promise<{ generated: boolean; message: string }>;
@@ -114,6 +134,8 @@ interface RankedMarketCoin {
   aggregate: IndicatorAggregateResult;
 }
 
+const EMPTY_STRING_LIST: string[] = [];
+
 export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> = ({
   symbol,
   timeframe,
@@ -126,17 +148,25 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   discoveredPairs,
   btcCandles15m,
   btcCandles1h,
-  activeSignalSymbols = [],
+  candles,
+  newsSentinel,
+  activeSignalSymbols = EMPTY_STRING_LIST,
+  slHitSignals = [],
+  selectedSlSignalId = null,
+  onSelectSlSignalId,
+  livePrices,
   onSelectSymbol,
   onSelectTimeframe,
   onOpenIndicatorsTab,
   onOpenSignalsTab,
+  onOpenPortfolioTab,
   onGenerateAnalyticsSignal,
 }) => {
   // Deep-dive inspected coin (defaults to active chart symbol, switches instantly on click)
   const [inspectedSymbol, setInspectedSymbol] = useState<string>(symbol);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [signalBiasFilter, setSignalBiasFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'NEUTRAL'>('ALL');
+  const slPostMortemRef = useRef<HTMLDivElement | null>(null);
 
   // All-market scan state
   const [scanScope, setScanScope] = useState<'TOP50' | 'TOP150' | 'ALL'>('ALL');
@@ -167,11 +197,45 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   const [dispatchedSymbols, setDispatchedSymbols] = useState<Record<string, boolean>>({});
   const autoTriggerCooldownRef = useRef<Map<string, number>>(new Map());
   const inspectorRef = useRef<HTMLDivElement | null>(null);
+  const [inspectedProIntel, setInspectedProIntel] = useState<FreeCryptoProIntel | null>(() =>
+    getCachedFreeProIntel(symbol)
+  );
+  const [loadingProIntel, setLoadingProIntel] = useState<boolean>(false);
 
   // Keep inspected symbol synced if user picks a new coin globally
   useEffect(() => {
     setInspectedSymbol(symbol);
   }, [symbol]);
+
+  // Smoothly scroll SL Post-Mortem card into view when opened from Portfolio/Signals
+  useEffect(() => {
+    if (!selectedSlSignalId) return;
+    const timer = window.setTimeout(() => {
+      slPostMortemRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [selectedSlSignalId]);
+
+  // Fetch live Free Crypto Pro Intelligence APIs (Binance Whale/Taker/OI/OBI + Bybit/OKX Funding) for inspected coin
+  useEffect(() => {
+    let cancelled = false;
+    const cached = getCachedFreeProIntel(inspectedSymbol);
+    if (cached) setInspectedProIntel(cached);
+    setLoadingProIntel(true);
+    fetchFreeCryptoProIntel(inspectedSymbol)
+      .then((intel) => {
+        if (!cancelled && intel) {
+          setInspectedProIntel(intel);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingProIntel(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedSymbol]);
 
   const activeSignalSet = useMemo(
     () => new Set(activeSignalSymbols.map((s) => s.toUpperCase())),
@@ -218,12 +282,21 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   const pairLookupRef = useRef<Map<string, DiscoveredPair>>(new Map());
   const btc15mRef = useRef<TechnicalCandle[] | undefined>(btcCandles15m);
   const btc1hRef = useRef<TechnicalCandle[] | undefined>(btcCandles1h);
+  const altBreadthRef = useRef<number | null>(null);
+
+  const top20AltBreadthPct = useMemo(() => {
+    const alts = sortedMarketUniverse.filter((p) => p.symbol !== 'BTCUSDT').slice(0, 20);
+    if (alts.length === 0) return null;
+    const positive = alts.filter((p) => p.change24hPct > 0).length;
+    return Number(((positive / alts.length) * 100).toFixed(1));
+  }, [sortedMarketUniverse]);
 
   useEffect(() => {
     const m = new Map<string, DiscoveredPair>();
     for (const p of sortedMarketUniverse) m.set(p.symbol, p);
     pairLookupRef.current = m;
-  }, [sortedMarketUniverse]);
+    altBreadthRef.current = top20AltBreadthPct;
+  }, [sortedMarketUniverse, top20AltBreadthPct]);
 
   useEffect(() => {
     btc15mRef.current = btcCandles15m;
@@ -235,7 +308,13 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     [targetScanList]
   );
 
-  // Build live evaluated indicators for the active App-selected coin immediately
+  const activeProIndicators = useMemo(() => {
+    if (!candles || candles.length < 30) return undefined;
+    const btcRef = btcCandles15m && btcCandles15m.length >= 25 ? btcCandles15m : btcCandles1h;
+    return computeProIndicators(candles, btcRef);
+  }, [candles, btcCandles15m, btcCandles1h]);
+
+  // Build live evaluated indicators for the active App-selected coin immediately (including all 9 Pro Indicators)
   const activeSelectedEvaluated = useMemo(
     () =>
       buildEvaluatedIndicatorItems({
@@ -244,8 +323,9 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
         aiSuite,
         smcResult,
         orderflowReport,
+        proIndicators: activeProIndicators,
       }),
-    [report, institutionalData, aiSuite, smcResult, orderflowReport]
+    [report, institutionalData, aiSuite, smcResult, orderflowReport, activeProIndicators]
   );
 
   // Continuously scan ALL target crypto coins in fast 20-coin server batches (never aborted by live price ticks)
@@ -304,6 +384,8 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                 sourceUsed: klineEntry.sourceUsed,
                 btcCandles15m: btc15mRef.current,
                 btcCandles1h: btc1hRef.current,
+                altBreadthPct: altBreadthRef.current,
+                newsSentinel,
               });
               globalMarketScanCache.set(`${sym}_${timeframe}`, bundle);
             } catch {
@@ -359,6 +441,8 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
             sourceUsed: res.sourceUsed,
             btcCandles15m,
             btcCandles1h,
+            altBreadthPct: top20AltBreadthPct,
+            newsSentinel,
           });
           globalMarketScanCache.set(`${pair.symbol}_${timeframe}`, bundle);
           setCacheRevision((v) => v + 1);
@@ -369,7 +453,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
         setAnalyzingSingleSymbol(null);
       }
     },
-    [timeframe, btcCandles15m, btcCandles1h, onSelectSymbol]
+    [timeframe, btcCandles15m, btcCandles1h, top20AltBreadthPct, newsSentinel, onSelectSymbol]
   );
 
   // Build ranked list of ALL scanned coins (re-evaluates instantaneously when enabledMap changes!)
@@ -468,7 +552,8 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     };
   }, [rankedCoins]);
 
-  // Auto-generate VIP signal when qualifying coins pass either SNIPER (≥75% + 5/6 MTF) or HIGH-PROBABILITY (≥66% + 4/6 + >1.4x Vol)
+  // Auto-generate VIP signal ONLY when ALL Pro Indicators (>=74%) + Free 6-Agent Consensus Council (>=5/6, 0 Vetoes)
+  // + Live Free Crypto Intelligence APIs (Whale/Taker/Funding/OBI) confirm the setup, then push straight to Signals -> Portfolio.
   useEffect(() => {
     if (!autoSignalEnabled) return;
     const topQualifying = rankedCoins
@@ -480,16 +565,20 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
         if (!rep || !rep.hasMinimumCandles || !rep.qualified || rep.direction !== c.aggregate.direction) {
           return false;
         }
+        const council = c.bundle?.agentVerdict;
+        if (council && (!council.approved || council.vetoes > 0)) {
+          return false;
+        }
         const coreCnt = rep.corePillarsPassed ?? rep.passedCount;
         const repScore = rep.weightedProScore ?? rep.confidence;
         const vol = rep.volumeRatio ?? 0;
-        const isSniper = rep.signalTier === 'SNIPER' || (repScore >= 75 && coreCnt >= 5);
-        const isHighProb = repScore >= 66 && coreCnt >= 4 && vol > HIGH_PROB_VOLUME_SPIKE_RATIO;
+        const isSniper = rep.signalTier === 'SNIPER' || (repScore >= 80 && coreCnt >= 5);
+        const isHighProb = repScore >= SIGNAL_CONFIDENCE_THRESHOLD && coreCnt >= 4 && vol > HIGH_PROB_VOLUME_SPIKE_RATIO;
         if (!isSniper && !isHighProb) return false;
         if (rep.setupStatus === 'WAIT FOR RETEST / CLOSE') return false;
         return Boolean(c.bundle?.candles && c.bundle.candles.length >= 201);
       })
-      .sort((a, b) => b.aggregate.confidence - a.aggregate.confidence)
+      .sort((a, b) => (b.bundle?.agentVerdict?.consensusScore || b.aggregate.confidence) - (a.bundle?.agentVerdict?.consensusScore || a.aggregate.confidence))
       .slice(0, 3);
 
     if (topQualifying.length === 0) return;
@@ -502,6 +591,27 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
         const lastTriggered = autoTriggerCooldownRef.current.get(dedupeKey) || 0;
         const now = Date.now();
         if (now - lastTriggered < 5 * 60 * 1000) continue;
+
+        // Live Free Crypto API + 6-Agent Re-verification before dispatching to Signals Tab
+        const liveIntel = await fetchFreeCryptoProIntel(coin.symbol).catch(() => null);
+        if (cancelled) break;
+        if (coin.bundle?.proIndicators && coin.bundle?.report) {
+          const liveVerdict = evaluateFreeCryptoAgentCouncil({
+            symbol: coin.symbol,
+            direction: coin.aggregate.direction,
+            indicatorConfidence: coin.aggregate.confidence,
+            bullVotes: coin.aggregate.bullVotes,
+            bearVotes: coin.aggregate.bearVotes,
+            blockedVotes: coin.aggregate.blockedVotes,
+            report: coin.bundle.report,
+            proIndicators: coin.bundle.proIndicators,
+            orderflowReport: coin.bundle.orderflowReport,
+            proIntel: liveIntel,
+            newsSentinel,
+            btcTrendBias: coin.bundle.btcTrendBias,
+          });
+          if (!liveVerdict.approved) continue;
+        }
 
         autoTriggerCooldownRef.current.set(dedupeKey, now);
         try {
@@ -531,7 +641,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     return () => {
       cancelled = true;
     };
-  }, [autoSignalEnabled, rankedCoins, timeframe, onGenerateAnalyticsSignal]);
+  }, [autoSignalEnabled, rankedCoins, timeframe, newsSentinel, onGenerateAnalyticsSignal]);
 
   const handleGenerateForCoin = useCallback(
     async (coin: RankedMarketCoin) => {
@@ -611,6 +721,31 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     );
   }, [rankedCoins, inspectedSymbol, symbol]);
 
+  // Live Free 6-Agent Consensus Council Verdict for the Deep-Dive Inspected Coin
+  const inspectedAgentVerdict: FreeAgentCouncilVerdict | null = useMemo(() => {
+    if (!inspectedCoin) return null;
+    const coinReport = inspectedCoin.bundle?.report || (inspectedCoin.symbol === symbol ? report : undefined);
+    const coinProInds =
+      inspectedCoin.bundle?.proIndicators ||
+      (inspectedCoin.symbol === symbol ? activeProIndicators : undefined);
+    if (!coinReport || !coinProInds) return inspectedCoin.bundle?.agentVerdict ?? null;
+
+    return evaluateFreeCryptoAgentCouncil({
+      symbol: inspectedCoin.symbol,
+      direction: inspectedCoin.aggregate.direction,
+      indicatorConfidence: inspectedCoin.aggregate.confidence,
+      bullVotes: inspectedCoin.aggregate.bullVotes,
+      bearVotes: inspectedCoin.aggregate.bearVotes,
+      blockedVotes: inspectedCoin.aggregate.blockedVotes,
+      report: coinReport,
+      proIndicators: coinProInds,
+      orderflowReport: inspectedCoin.bundle?.orderflowReport || orderflowReport,
+      proIntel: inspectedProIntel,
+      newsSentinel,
+      btcTrendBias: inspectedCoin.bundle?.btcTrendBias || 'NEUTRAL',
+    });
+  }, [inspectedCoin, symbol, report, activeProIndicators, orderflowReport, inspectedProIntel, newsSentinel]);
+
   const handleInspectCoin = useCallback(
     (coinSymbol: string) => {
       setInspectedSymbol(coinSymbol);
@@ -660,7 +795,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
       : 0;
 
   return (
-    <section className="space-y-5 pb-10">
+    <section className="space-y-5 pb-28 sm:pb-24">
       {/* ===================================================================== */}
       {/* 1. ALL-MARKET INDICATORS COMMAND HEADER                               */}
       {/* ===================================================================== */}
@@ -689,6 +824,16 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {slHitSignals.length > 0 && onSelectSlSignalId && !selectedSlSignalId && (
+              <button
+                type="button"
+                onClick={() => onSelectSlSignalId(slHitSignals[0].id)}
+                className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-xs font-bold text-amber-200 flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+              >
+                <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
+                <span>SL Post-Mortem ({slHitSignals.length})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenIndicatorsTab}
@@ -702,10 +847,44 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
               onClick={onOpenSignalsTab}
               className="px-3.5 py-2 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-xs font-bold text-sky-300 flex items-center gap-1.5 transition-all cursor-pointer"
             >
-              <span>Signals Tab</span>
+              <span>2. Signals Tab</span>
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
+            {onOpenPortfolioTab && (
+              <button
+                type="button"
+                onClick={onOpenPortfolioTab}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-bold text-emerald-300 flex items-center gap-1.5 transition-all cursor-pointer"
+              >
+                <Briefcase className="w-3.5 h-3.5" />
+                <span>3. Live Portfolio</span>
+              </button>
+            )}
           </div>
+        </div>
+
+        {/* Live 3-Stage Autonomous Pipeline Strip */}
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono bg-[#070C18]/90 border border-slate-800/80 rounded-xl px-3 py-2">
+          <span className="text-emerald-300 font-bold flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>1. Analytics ({enabledIndicatorCount} Pro Indicators + 6 Free Agents)</span>
+          </span>
+          <ChevronRight className="w-3.5 h-3.5 text-slate-600" />
+          <button
+            type="button"
+            onClick={onOpenSignalsTab}
+            className="text-sky-300 hover:text-sky-200 font-bold cursor-pointer"
+          >
+            2. Auto-Dispatch to Signals Tab
+          </button>
+          <ChevronRight className="w-3.5 h-3.5 text-slate-600" />
+          <button
+            type="button"
+            onClick={() => onOpenPortfolioTab?.()}
+            className="text-amber-300 hover:text-amber-200 font-bold cursor-pointer"
+          >
+            3. Live Real-Time Portfolio Tracking
+          </button>
         </div>
 
         {/* Live Scan Controls: Timeframe, Market Scope, Pause/Resume, Rescan, Auto-Signal */}
@@ -819,6 +998,23 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
           </div>
         </div>
       </div>
+
+      {/* ===================================================================== */}
+      {/* 1B. DEDICATED SL POST-MORTEM ANALYSIS CARD (WHEN OPENED)             */}
+      {/* ===================================================================== */}
+      {selectedSlSignalId && slHitSignals.length > 0 && (
+        <div ref={slPostMortemRef} className="scroll-mt-4">
+          <SlPostMortemCard
+            slHitSignals={slHitSignals}
+            selectedSignalId={selectedSlSignalId}
+            enabledMap={enabledMap}
+            livePrices={livePrices}
+            onSelectSignalId={(id) => onSelectSlSignalId?.(id)}
+            onClose={() => onSelectSlSignalId?.(null)}
+            onOpenIndicatorsTab={onOpenIndicatorsTab}
+          />
+        </div>
+      )}
 
       {/* ===================================================================== */}
       {/* 2. SMART MARKET PULSE OVERVIEW (4 LIVE KPI CARDS)                     */}
@@ -1123,6 +1319,23 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                                 ≥{SIGNAL_CONFIDENCE_THRESHOLD}% SIGNAL
                               </span>
                             )}
+                            {coin.bundle?.agentVerdict && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded-md text-[9px] font-mono font-extrabold border ${
+                                  coin.bundle.agentVerdict.approved
+                                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                                    : coin.bundle.agentVerdict.vetoes > 0
+                                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                                    : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                                }`}
+                              >
+                                {coin.bundle.agentVerdict.approved
+                                  ? `${coin.bundle.agentVerdict.approvals}/6 AGENTS ✓`
+                                  : coin.bundle.agentVerdict.vetoes > 0
+                                  ? `${coin.bundle.agentVerdict.vetoes} VETO`
+                                  : `${coin.bundle.agentVerdict.approvals}/6 AGENTS`}
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
                             <span className="text-slate-200 font-bold">
@@ -1416,6 +1629,163 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                 </button>
               ))}
             </div>
+
+            {/* Free 6-Agent Quantitative Consensus Council & Live Free Crypto Intelligence APIs */}
+            {inspectedAgentVerdict && inspectedAgentVerdict.agents.length > 0 && (
+              <div className="pt-4 border-t border-slate-800/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-400" />
+                    <span className="text-xs font-extrabold text-white tracking-tight">
+                      Free 6-Agent Quantitative Council
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-extrabold border ${
+                        inspectedAgentVerdict.approved
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : inspectedAgentVerdict.vetoes > 0
+                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                          : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      }`}
+                    >
+                      {inspectedAgentVerdict.summary}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
+                    <Globe className="w-3.5 h-3.5 text-sky-400" />
+                    <span>
+                      {loadingProIntel
+                        ? 'Syncing Binance/Bybit/OKX Free APIs...'
+                        : inspectedProIntel
+                        ? `Live Free APIs: ${inspectedProIntel.sourcesOnline.join(' · ') || 'Binance Futures'}`
+                        : '100% Free Public Crypto APIs'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Live Free Crypto Derivatives & Whale API Strip */}
+                {inspectedProIntel && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono text-[10px]">
+                    <div className="rounded-xl bg-[#070C18] border border-slate-800 px-2.5 py-2">
+                      <div className="text-slate-500 uppercase">Whale L/S</div>
+                      <div
+                        className={`font-extrabold mt-0.5 ${
+                          (inspectedProIntel.whaleLongShortRatio ?? 1) >= 1.05
+                            ? 'text-emerald-400'
+                            : (inspectedProIntel.whaleLongShortRatio ?? 1) <= 0.95
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                        }`}
+                      >
+                        {inspectedProIntel.whaleLongShortRatio !== null
+                          ? `${inspectedProIntel.whaleLongShortRatio.toFixed(2)} (${inspectedProIntel.whaleTrend})`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#070C18] border border-slate-800 px-2.5 py-2">
+                      <div className="text-slate-500 uppercase">Taker B/S</div>
+                      <div
+                        className={`font-extrabold mt-0.5 ${
+                          (inspectedProIntel.takerBuySellRatio ?? 1) >= 1.03
+                            ? 'text-emerald-400'
+                            : (inspectedProIntel.takerBuySellRatio ?? 1) <= 0.97
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                        }`}
+                      >
+                        {inspectedProIntel.takerBuySellRatio !== null
+                          ? `${inspectedProIntel.takerBuySellRatio.toFixed(2)}x`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#070C18] border border-slate-800 px-2.5 py-2">
+                      <div className="text-slate-500 uppercase">OI 15m / 1H</div>
+                      <div className="font-extrabold text-sky-300 mt-0.5">
+                        {inspectedProIntel.oiChange15mPct !== null
+                          ? `${inspectedProIntel.oiChange15mPct >= 0 ? '+' : ''}${inspectedProIntel.oiChange15mPct.toFixed(2)}%`
+                          : '—'}{' '}
+                        /{' '}
+                        {inspectedProIntel.oiChange1hPct !== null
+                          ? `${inspectedProIntel.oiChange1hPct >= 0 ? '+' : ''}${inspectedProIntel.oiChange1hPct.toFixed(2)}%`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#070C18] border border-slate-800 px-2.5 py-2">
+                      <div className="text-slate-500 uppercase">Avg Funding</div>
+                      <div
+                        className={`font-extrabold mt-0.5 ${
+                          (inspectedProIntel.fundingRatePct ?? 0) >= 0.05
+                            ? 'text-amber-300'
+                            : (inspectedProIntel.fundingRatePct ?? 0) <= -0.05
+                            ? 'text-sky-300'
+                            : 'text-slate-200'
+                        }`}
+                      >
+                        {inspectedProIntel.fundingRatePct !== null
+                          ? `${inspectedProIntel.fundingRatePct >= 0 ? '+' : ''}${inspectedProIntel.fundingRatePct.toFixed(4)}%`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#070C18] border border-slate-800 px-2.5 py-2">
+                      <div className="text-slate-500 uppercase">Orderbook OBI</div>
+                      <div
+                        className={`font-extrabold mt-0.5 ${
+                          (inspectedProIntel.obiPct ?? 0) >= 5
+                            ? 'text-emerald-400'
+                            : (inspectedProIntel.obiPct ?? 0) <= -5
+                            ? 'text-rose-400'
+                            : 'text-slate-200'
+                        }`}
+                      >
+                        {inspectedProIntel.obiPct !== null
+                          ? `${inspectedProIntel.obiPct >= 0 ? '+' : ''}${inspectedProIntel.obiPct.toFixed(1)}%`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#070C18] border border-slate-800 px-2.5 py-2">
+                      <div className="text-slate-500 uppercase">Mark Basis</div>
+                      <div className="font-extrabold text-slate-200 mt-0.5">
+                        {inspectedProIntel.basisPct !== null
+                          ? `${inspectedProIntel.basisPct >= 0 ? '+' : ''}${inspectedProIntel.basisPct.toFixed(3)}%`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 6 Free Quantitative Agents Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {inspectedAgentVerdict.agents.map((ag) => (
+                    <div
+                      key={ag.id}
+                      className={`rounded-xl p-3 border text-xs space-y-1 ${
+                        ag.verdict === 'APPROVE'
+                          ? 'bg-emerald-950/25 border-emerald-500/30'
+                          : ag.verdict === 'VETO'
+                          ? 'bg-rose-950/30 border-rose-500/40'
+                          : 'bg-[#070C18] border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white truncate">{ag.name}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold shrink-0 ${
+                            ag.verdict === 'APPROVE'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : ag.verdict === 'VETO'
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          {ag.verdict} · {ag.score}%
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 leading-snug">{ag.reason}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Category & Signal Bias Filter Row */}

@@ -40,6 +40,7 @@ export interface MultiTierTakeProfit {
   profitPct: number;
   leveragedRoiPct: number;
   hit: boolean;
+  hitTimestamp?: number;
   confluenceTag?: string;
 }
 
@@ -865,13 +866,13 @@ export function calculateVipSignalPackage(params: {
   telemetry.setupStatus = setupStatus;
   telemetry.setupStatusReason = setupStatusReason;
 
-  // 5. Structural Stop-Loss First (Recent Swing High/Low + 0.3x ATR Buffer):
-  //    Determined purely from market structure rather than an arbitrary percentage.
-  const atrBuffer = effectiveAtr * 0.3;
-  const minStructuralSlDist = Math.max(effectiveAtr * 0.45, entryPrice * 0.0024);
-  const maxStructuralSlDist = entryPrice * 0.032; // caps extreme flash-wick outliers (~2x min leverage)
+  // 5. Protected Structural Stop-Loss (Recent Swing High/Low + 0.45x ATR Sweep Buffer):
+  //    Placed safely behind real swing liquidity so normal 15m/1H wick noise doesn't trigger premature SL hits.
+  const atrBuffer = effectiveAtr * 0.45;
+  const minStructuralSlDist = Math.max(effectiveAtr * 1.4, entryPrice * 0.009);
+  const maxStructuralSlDist = entryPrice * 0.026; // caps extreme volatility outliers while protecting structure
   let rawSl: number;
-  let slBasisLabel = isLong ? 'Swing Low + 0.3x ATR' : 'Swing High + 0.3x ATR';
+  let slBasisLabel = isLong ? 'Swing Low + 0.45x ATR' : 'Swing High + 0.45x ATR';
 
   if (closedCandles.length >= 16) {
     const recent16 = closedCandles.slice(-16);
@@ -885,12 +886,12 @@ export function calculateVipSignalPackage(params: {
         if (swingHigh8 > entryPrice && swingHigh8 - entryPrice <= maxStructuralSlDist) {
           anchorHigh = swingHigh8;
         } else {
-          anchorHigh = entryPrice + effectiveAtr * 0.9;
+          anchorHigh = entryPrice + effectiveAtr * 1.45;
         }
       }
       const structDist = Math.min(maxStructuralSlDist, Math.max(minStructuralSlDist, (anchorHigh - entryPrice) + atrBuffer));
       rawSl = entryPrice + structDist;
-      slBasisLabel = 'Swing High + 0.3x ATR';
+      slBasisLabel = 'Swing High + 0.45x ATR';
     } else {
       const swingLow16 = Math.min(...recent16.map((c) => c.low));
       const swingLow8 = Math.min(...recent8.map((c) => c.low));
@@ -899,29 +900,30 @@ export function calculateVipSignalPackage(params: {
         if (swingLow8 < entryPrice && entryPrice - swingLow8 <= maxStructuralSlDist) {
           anchorLow = swingLow8;
         } else {
-          anchorLow = Math.max(0.00001, entryPrice - effectiveAtr * 0.9);
+          anchorLow = Math.max(0.00001, entryPrice - effectiveAtr * 1.45);
         }
       }
       const structDist = Math.min(maxStructuralSlDist, Math.max(minStructuralSlDist, (entryPrice - anchorLow) + atrBuffer));
       rawSl = Math.max(0.00001, entryPrice - structDist);
-      slBasisLabel = 'Swing Low + 0.3x ATR';
+      slBasisLabel = 'Swing Low + 0.45x ATR';
     }
   } else {
-    const fallbackStructDist = Math.min(maxStructuralSlDist, Math.max(minStructuralSlDist, effectiveAtr * 1.2 + atrBuffer));
+    const fallbackStructDist = Math.min(maxStructuralSlDist, Math.max(minStructuralSlDist, effectiveAtr * 1.45 + atrBuffer));
     rawSl = isLong ? Math.max(0.00001, entryPrice - fallbackStructDist) : entryPrice + fallbackStructDist;
-    slBasisLabel = isLong ? 'Swing Low + 0.3x ATR' : 'Swing High + 0.3x ATR';
+    slBasisLabel = isLong ? 'Swing Low + 0.45x ATR' : 'Swing High + 0.45x ATR';
   }
 
   telemetry.slBasisLabel = slBasisLabel;
   const stopLoss = roundCalcPrice(Math.max(0.00001, rawSl));
-  const actualSlMovePct = Math.max(0.05, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
+  const actualSlMovePct = Math.max(0.15, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
 
-  // Analysis-Based Leverage Calculation:
-  // Recommended_Leverage = Math.round(6 / SL_Distance_%), safely clamped between 2x and 25x
-  const computedAutoLeverage = Math.min(25, Math.max(2, Math.round(6 / actualSlMovePct)));
+  // High-Win-Rate Leverage Calibration:
+  // Targets ~11% margin risk at the protected structural SL so TP1 (+10% ROI) sits inside the first impulse leg
+  // (~0.85x–1.1x ATR) and immediately trails SL to Breakeven for risk-free TP2–TP8 runners.
+  const computedAutoLeverage = Math.min(20, Math.max(4, Math.round(11 / actualSlMovePct)));
   const resolvedLeverage =
     preserveExistingLeverage && typeof leverage === 'number' && Number.isFinite(leverage) && leverage > 0
-      ? Math.min(25, Math.max(2, Math.round(leverage)))
+      ? Math.min(20, Math.max(4, Math.round(leverage)))
       : computedAutoLeverage;
 
   const slPercentSigned = isLong ? -actualSlMovePct : actualSlMovePct;

@@ -84,7 +84,7 @@ const MIN_SNIPER_VOL_RATIO = 1.25;
 const HIGH_PROB_VOL_SPIKE = 1.6;
 const MIN_PAIR_VOLUME_24H_USD = 25_000_000;
 const MAX_SL_DISTANCE_PCT = 2.6;
-const MIN_TP1_RR_RATIO = 1.25;
+const MIN_TP1_RR_RATIO = 0.85;
 
 const BLOCKED_BASES = new Set([
   'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'AEUR', 'EUR', 'GBP',
@@ -333,8 +333,49 @@ function analyzeCandles(candles: RawCandle[]) {
       : last.close < e200 && e50 <= e200 ? 6 : 0;
   const confidence = Math.min(96, Math.round(baseScore + adxBonus + volBonus + trendAlignBonus));
 
-  // Hard Anti-Chase & Institutional Entry Quality Flags
-  const notOverextended = distFromEma20Atr <= 1.6;
+  // Pro Anti-Chop & Anti-Chase Metrics: CHOP(14), Z-Score(20), and HMA(21) slope
+  let choppiness14 = 48;
+  if (n >= 16) {
+    let trSum = 0;
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let i = n - 14; i < n; i++) {
+      const c = closed[i];
+      const p = closed[i - 1];
+      trSum += Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+      if (c.high > hh) hh = c.high;
+      if (c.low < ll) ll = c.low;
+    }
+    choppiness14 = Math.min(88, Math.max(12, (100 * Math.log10(Math.max(1.01, trSum / Math.max(1e-9, hh - ll)))) / Math.log10(14)));
+  }
+
+  let zScore20 = 0;
+  if (n >= 20) {
+    const slice20 = closes.slice(-20);
+    const mean20 = slice20.reduce((a, b) => a + b, 0) / 20;
+    const var20 = slice20.reduce((a, v) => a + (v - mean20) ** 2, 0) / 20;
+    zScore20 = (last.close - mean20) / Math.sqrt(Math.max(1e-12, var20));
+  }
+
+  const calcWmaVal = (arr: number[], period: number, endIdx: number): number => {
+    const start = Math.max(0, endIdx - period + 1);
+    const len = endIdx - start + 1;
+    let sum = 0;
+    let denom = 0;
+    for (let k = 0; k < len; k++) {
+      sum += arr[start + k] * (k + 1);
+      denom += k + 1;
+    }
+    return denom > 0 ? sum / denom : arr[endIdx];
+  };
+  const hma21Cur = 2 * calcWmaVal(closes, 10, n - 1) - calcWmaVal(closes, 21, n - 1);
+  const hma21Prev = 2 * calcWmaVal(closes, 10, n - 2) - calcWmaVal(closes, 21, n - 2);
+  const hmaSlopeAligned = direction === 'LONG' ? hma21Cur > hma21Prev && last.close > hma21Cur : hma21Cur < hma21Prev && last.close < hma21Cur;
+
+  // Hard Anti-Chop, Anti-Chase & Institutional Entry Quality Flags
+  const notChoppy = choppiness14 < 57.5;
+  const notZChase = Math.abs(zScore20) < 2.1;
+  const notOverextended = distFromEma20Atr <= 1.6 && notZChase;
   const candleQualityOk = direction === 'LONG' ? bullCandleConfirmed : bearCandleConfirmed;
   const rsiHealthy =
     direction === 'LONG'
@@ -354,11 +395,21 @@ function analyzeCandles(candles: RawCandle[]) {
     adx14,
     rsi14,
     volumeRatio,
+    choppiness14,
+    zScore20,
     htfTrendAligned:
       direction === 'LONG'
         ? last.close > e20 && e20 > e50 && last.close > e200
         : last.close < e20 && e20 < e50 && last.close < e200,
-    entryQualityPassed: notOverextended && candleQualityOk && rsiHealthy && macroTrendOk && adx14 >= 22 && adx14 <= 52,
+    entryQualityPassed:
+      notChoppy &&
+      notOverextended &&
+      hmaSlopeAligned &&
+      candleQualityOk &&
+      rsiHealthy &&
+      macroTrendOk &&
+      adx14 >= 22 &&
+      adx14 <= 52,
   };
 }
 
@@ -476,6 +527,27 @@ async function fetchCandles(symbol: string, interval: '15m' | '1h'): Promise<Raw
   }
 
   return [];
+}
+
+async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
+  fundingRatePct: number | null;
+  takerBuySellRatio: number | null;
+}> {
+  const sym = encodeURIComponent(symbol);
+  const [prem, taker] = await Promise.all([
+    fetchJsonTimeout(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${sym}`, 3500),
+    fetchJsonTimeout(`https://fapi.binance.com/futures/data/takerlongshortRatio?symbol=${sym}&period=15m&limit=2`, 3500),
+  ]);
+  const fundingRatePct =
+    prem && Number.isFinite(Number(prem.lastFundingRate))
+      ? Number(prem.lastFundingRate) * 100
+      : null;
+  const takerLatest = Array.isArray(taker) && taker.length > 0 ? taker[taker.length - 1] : null;
+  const takerBuySellRatio =
+    takerLatest && Number.isFinite(Number(takerLatest.buySellRatio))
+      ? Number(takerLatest.buySellRatio)
+      : null;
+  return { fundingRatePct, takerBuySellRatio };
 }
 
 async function broadcastTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<'SENT' | 'PENDING' | 'FAILED'> {
@@ -734,14 +806,32 @@ export class Server247ScannerWorker {
               }
 
               const isLong = p.direction === 'LONG';
-              const rawSl = isLong ? entryPrice - 1.4 * p.atr14 : entryPrice + 1.4 * p.atr14;
+              const minSlDist = Math.max(1.45 * p.atr14, entryPrice * 0.009);
+              const cappedSlDist = Math.min(entryPrice * (MAX_SL_DISTANCE_PCT / 100), minSlDist);
+              const rawSl = isLong ? entryPrice - cappedSlDist : entryPrice + cappedSlDist;
               const stopLoss = roundPrice(Math.max(0.00001, rawSl));
-              const slDistancePct = Math.max(0.25, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
+              const slDistancePct = Math.max(0.5, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
 
-              // Reject wide/wild SL distances (>2.6%) that produce negative Risk-to-Reward ratios
+              // Reject wide/wild SL distances (>2.6%)
               if (slDistancePct > MAX_SL_DISTANCE_PCT) continue;
 
-              const leverage = Math.min(20, Math.max(3, Math.round(6 / slDistancePct)));
+              // Free Binance Futures Derivatives Flow Guard (blocks crowded funding or heavy opposing taker volume)
+              const flowGuard = await fetchFreeBinanceFlowGuard(pair.symbol);
+              if (
+                flowGuard.fundingRatePct !== null &&
+                ((isLong && flowGuard.fundingRatePct >= 0.06) || (!isLong && flowGuard.fundingRatePct <= -0.06))
+              ) {
+                continue;
+              }
+              if (
+                flowGuard.takerBuySellRatio !== null &&
+                ((isLong && flowGuard.takerBuySellRatio < 0.8) || (!isLong && flowGuard.takerBuySellRatio > 1.25))
+              ) {
+                continue;
+              }
+
+              // High-WR leverage calibration (~11% risk at protected structural SL -> fast TP1 +10% ROI & Breakeven lock)
+              const leverage = Math.min(20, Math.max(4, Math.round(11 / slDistancePct)));
               const tp1DistPct = 10 / leverage;
               const tp1 = roundPrice(
                 isLong
@@ -750,19 +840,19 @@ export class Server247ScannerWorker {
               );
               const tp2 = roundPrice(
                 isLong
-                  ? entryPrice * (1 + (tp1DistPct * 1.6) / 100)
-                  : Math.max(0.00001, entryPrice * (1 - (tp1DistPct * 1.6) / 100))
+                  ? entryPrice * (1 + (tp1DistPct * 1.75) / 100)
+                  : Math.max(0.00001, entryPrice * (1 - (tp1DistPct * 1.75) / 100))
               );
               const tp3 = roundPrice(
                 isLong
-                  ? entryPrice * (1 + (tp1DistPct * 2.4) / 100)
-                  : Math.max(0.00001, entryPrice * (1 - (tp1DistPct * 2.4) / 100))
+                  ? entryPrice * (1 + (tp1DistPct * 2.65) / 100)
+                  : Math.max(0.00001, entryPrice * (1 - (tp1DistPct * 2.65) / 100))
               );
               const tp1RoiPct = Math.max(10, ((Math.abs(tp1 - entryPrice) / entryPrice) * 100) * leverage);
               const slRoiPct = slDistancePct * leverage;
               const numericRr = tp1RoiPct / Math.max(1, slRoiPct);
 
-              // Strictly require positive Risk-to-Reward (>= 1:1.25 at TP1)
+              // Require healthy TP1 expectancy (>= 0.85R at TP1 for Breakeven lock; TP2 >= 1.5R, TP3 >= 2.2R)
               if (numericRr < MIN_TP1_RR_RATIO) continue;
 
               const rrRatio = `1:${numericRr.toFixed(2)}`;
