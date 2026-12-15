@@ -353,7 +353,14 @@ export default function App() {
   const [speedMode, setSpeedMode] = useState<ScannerSpeedMode>('STANDARD_5S');
   const [priceSource, setPriceSource] = useState<ExchangePriceSource>('AUTO');
   const [scanCoverage, setScanCoverage] = useState<ScanCoverageMode>('TOP_100');
-  const [autoScanEnabled, setAutoScanEnabled] = useState<boolean>(true);
+  const [autoScanEnabled, setAutoScanEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('asraful_auto_scan_24_7_v1');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [showAllMarketGrid, setShowAllMarketGrid] = useState<boolean>(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState<boolean>(false);
   const [historyImportMessage, setHistoryImportMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -701,8 +708,12 @@ export default function App() {
   // Execution Engine & Exchange State
   const [selectedExchange, setSelectedExchange] = useState<'binance' | 'bybit'>('binance');
   const [exchangeEnv, setExchangeEnv] = useState<'PAPER' | 'TESTNET' | 'LIVE'>('TESTNET');
-  const [exchangeApiKey, setExchangeApiKey] = useState<string>(() => localStorage.getItem('asraful_ex_key') || '');
-  const [exchangeApiSecret, setExchangeApiSecret] = useState<string>(() => localStorage.getItem('asraful_ex_sec') || '');
+  const [exchangeApiKey, setExchangeApiKey] = useState<string>(() => {
+    try { return localStorage.getItem('asraful_ex_key') || ''; } catch { return ''; }
+  });
+  const [exchangeApiSecret, setExchangeApiSecret] = useState<string>(() => {
+    try { return localStorage.getItem('asraful_ex_sec') || ''; } catch { return ''; }
+  });
   const [exchangeStatus, setExchangeStatus] = useState<ExchangeAccountStatus | null>(null);
   const [executionLogs, setExecutionLogs] = useState<{ id: string; message: string; timestamp: string; success: boolean }[]>([]);
 
@@ -739,7 +750,14 @@ export default function App() {
   const [telegramToken, setTelegramToken] = useState<string>(() => getTelegramConfigFromStorage().telegramBotToken);
   const [telegramChatId, setTelegramChatId] = useState<string>(() => getTelegramConfigFromStorage().telegramChatId);
   const [showTokenMask, setShowTokenMask] = useState<boolean>(false);
-  const [minConfidence, setMinConfidence] = useState<number>(() => Number(localStorage.getItem('asraful_tg_min_conf') || MIN_PRO_SCORE_HIGH_PROB));
+  const [minConfidence, setMinConfidence] = useState<number>(() => {
+    try {
+      const parsed = Number(localStorage.getItem('asraful_tg_min_conf'));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : MIN_PRO_SCORE_HIGH_PROB;
+    } catch {
+      return MIN_PRO_SCORE_HIGH_PROB;
+    }
+  });
   const [autoForward, setAutoForward] = useState<boolean>(() => getTelegramConfigFromStorage().autoBroadcastEnabled);
   const [tgTestStatus, setTgTestStatus] = useState<string | null>(null);
 
@@ -766,14 +784,45 @@ export default function App() {
 
   // Cornix Auto-Trade Config State
   const [showCornixSettings, setShowCornixSettings] = useState<boolean>(false);
-  const [cornixExchange, setCornixExchange] = useState<'binance' | 'bybit'>(() => (localStorage.getItem('cornix_exchange') as any) || 'binance');
-  const [cornixEnv, setCornixEnv] = useState<'testnet' | 'live'>(() => (localStorage.getItem('cornix_env') as any) || 'testnet');
-  const [cornixApiKey, setCornixApiKey] = useState<string>(() => localStorage.getItem('cornix_api_key') || '');
-  const [cornixApiSecret, setCornixApiSecret] = useState<string>(() => localStorage.getItem('cornix_api_secret') || '');
-  const [fixedInvestment, setFixedInvestment] = useState<number>(() => Number(localStorage.getItem('cornix_inv') || 100));
-  const [cornixLeverage, setCornixLeverage] = useState<number>(() => Number(localStorage.getItem('cornix_lev') || 10));
-  const [autoCloseRoe, setAutoCloseRoe] = useState<number>(() => Number(localStorage.getItem('cornix_roe') || 50));
-  const [autoExecuteOnConfidence, setAutoExecuteOnConfidence] = useState<boolean>(() => localStorage.getItem('cornix_auto_exec') === 'true');
+  const [cornixExchange, setCornixExchange] = useState<'binance' | 'bybit'>(() => {
+    try { return (localStorage.getItem('cornix_exchange') as any) || 'binance'; } catch { return 'binance'; }
+  });
+  const [cornixEnv, setCornixEnv] = useState<'testnet' | 'live'>(() => {
+    try { return (localStorage.getItem('cornix_env') as any) || 'testnet'; } catch { return 'testnet'; }
+  });
+  const [cornixApiKey, setCornixApiKey] = useState<string>(() => {
+    try { return localStorage.getItem('cornix_api_key') || ''; } catch { return ''; }
+  });
+  const [cornixApiSecret, setCornixApiSecret] = useState<string>(() => {
+    try { return localStorage.getItem('cornix_api_secret') || ''; } catch { return ''; }
+  });
+  const [fixedInvestment, setFixedInvestment] = useState<number>(() => {
+    try {
+      const parsed = Number(localStorage.getItem('cornix_inv'));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 100;
+    } catch {
+      return 100;
+    }
+  });
+  const [cornixLeverage, setCornixLeverage] = useState<number>(() => {
+    try {
+      const parsed = Number(localStorage.getItem('cornix_lev'));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
+    } catch {
+      return 10;
+    }
+  });
+  const [autoCloseRoe, setAutoCloseRoe] = useState<number>(() => {
+    try {
+      const parsed = Number(localStorage.getItem('cornix_roe'));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 50;
+    } catch {
+      return 50;
+    }
+  });
+  const [autoExecuteOnConfidence, setAutoExecuteOnConfidence] = useState<boolean>(() => {
+    try { return localStorage.getItem('cornix_auto_exec') === 'true'; } catch { return false; }
+  });
 
   // Active Exchange Positions State
   const [activePositions, setActivePositions] = useState<ActivePosition[]>(() => {
@@ -1806,7 +1855,13 @@ export default function App() {
                 !isBlockedNonCryptoSymbol(p.symbol) &&
                 isVerifiedCryptoPair(p.symbol)
             );
-            return [...extraCustom, ...pairs];
+            const uniqueMap = new Map<string, DiscoveredPair>();
+            for (const item of [...extraCustom, ...pairs]) {
+              if (item?.symbol && !uniqueMap.has(item.symbol)) {
+                uniqueMap.set(item.symbol, item);
+              }
+            }
+            return Array.from(uniqueMap.values());
           });
           // Immediately purge any non-crypto/unverified ticker (e.g. CLUSDT) from React state & localStorage
           setSignalCenterRecords((prev) => {
@@ -1886,10 +1941,184 @@ export default function App() {
     rtEngineRef.current?.setCoverageMode(scanCoverage);
   }, [scanCoverage]);
 
-  // Dynamically Pause/Resume 24/7 background auto-scanner
+  // Dynamically Pause/Resume 24/7 background auto-scanner and persist preference
   useEffect(() => {
     rtEngineRef.current?.setAutoScanEnabled(autoScanEnabled);
+    try {
+      localStorage.setItem('asraful_auto_scan_24_7_v1', String(autoScanEnabled));
+    } catch {
+      // Ignore storage quota / private mode restrictions
+    }
   }, [autoScanEnabled]);
+
+  // Keep mobile PWA / APK / desktop screen awake while 24/7 Auto-Scan Bot is active (Screen Wake Lock API)
+  useEffect(() => {
+    if (!autoScanEnabled || typeof navigator === 'undefined') return;
+    const wakeLockApi = (navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    }).wakeLock;
+    if (!wakeLockApi) return;
+
+    let active = true;
+    let sentinel: { release: () => Promise<void> } | null = null;
+
+    const acquireWakeLock = async () => {
+      if (!active || document.visibilityState !== 'visible') return;
+      try {
+        sentinel = await wakeLockApi.request('screen');
+      } catch {
+        // Wake lock may be declined by battery saver or iframe policy; silent fallback
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock();
+      }
+    };
+
+    void acquireWakeLock();
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+        sentinel = null;
+      }
+    };
+  }, [autoScanEnabled]);
+
+  // Hydrate 24/7 Server-Side Autonomous Scanner signals into UI + Firestore & keep web bot warm
+  useEffect(() => {
+    let active = true;
+
+    const syncServerSignals = async () => {
+      try {
+        const res = await fetch('/api/scanner/signals', { cache: 'no-store' });
+        if (!res.ok || !active) return;
+        const payload = await res.json();
+        const serverSignals: any[] = Array.isArray(payload?.signals) ? payload.signals : [];
+        if (serverSignals.length === 0 || !active) return;
+
+        const pendingDeletedIds = getPendingDeletedIds();
+        const toPushCloud: CentralSignalRecord[] = [];
+
+        setSignalCenterRecords((prev) => {
+          const prevMap = new Map(prev.map((s) => [s.id, s]));
+          let changed = false;
+          const nextMap = new Map(prevMap);
+
+          for (const raw of serverSignals) {
+            const id = String(raw?.id || '').trim();
+            if (!id || pendingDeletedIds.has(id)) continue;
+
+            const existing = prevMap.get(id);
+            const entryVal = Number(raw.entryPrice) || 0;
+            const normalized = normalizeSignalRecord({
+              id,
+              symbol: String(raw.symbol || '').toUpperCase(),
+              exchange: String(raw.exchange || 'Binance Futures'),
+              direction: raw.direction === 'SHORT' ? 'SHORT' : 'LONG',
+              confidence: Number(raw.confidence) || 70,
+              entry: entryVal,
+              entryPrice: entryVal,
+              entryZone: entryVal > 0 ? `$${entryVal}` : '',
+              recommendedLeverage: Number(raw.recommendedLeverage) || 10,
+              marginMode: 'CROSS',
+              stopLoss: Number(raw.stopLoss) || 0,
+              originalStopLoss: Number(raw.originalStopLoss) || Number(raw.stopLoss) || 0,
+              slTrailedToBreakeven: Boolean(raw.slTrailedToBreakeven),
+              tp1: Number(raw.tp1) || 0,
+              tp2: Number(raw.tp2) || 0,
+              tp3: Number(raw.tp3) || 0,
+              tpTargets: [],
+              estimatedFeesUsdt: 0,
+              riskRewardRatio: String(raw.riskRewardRatio || '1:2.0'),
+              signalTier: raw.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+              signalStatus:
+                raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+                  ? raw.signalStatus
+                  : 'ACTIVE',
+              telegramStatus:
+                raw.telegramStatus === 'SENT' || raw.telegramStatus === 'FAILED'
+                  ? raw.telegramStatus
+                  : 'PENDING',
+              source: 'AUTO_SCANNER',
+              timeframe: String(raw.timeframe || '15m'),
+              smcReason: String(raw.smcReason || '24/7 Server Bot Multi-Pillar Signal'),
+              formattedDhakaTime: String(raw.formattedDhakaTime || ''),
+              createdAt: Number(raw.createdAt) || Date.now(),
+            });
+
+            if (!existing) {
+              nextMap.set(id, normalized);
+              toPushCloud.push(normalized);
+              changed = true;
+            } else if (
+              existing.signalStatus === 'ACTIVE' &&
+              (normalized.signalStatus === 'TP HIT' || normalized.signalStatus === 'SL HIT')
+            ) {
+              const merged = normalizeSignalRecord({
+                ...existing,
+                signalStatus: normalized.signalStatus,
+                stopLoss: normalized.stopLoss,
+                slTrailedToBreakeven: normalized.slTrailedToBreakeven,
+                tpTargets: existing.tpTargets?.map((t, idx) =>
+                  idx === 0 && normalized.signalStatus === 'TP HIT'
+                    ? { ...t, hit: true }
+                    : t
+                ),
+              });
+              nextMap.set(id, merged);
+              toPushCloud.push(merged);
+              changed = true;
+            }
+          }
+
+          if (!changed) return prev;
+          const sorted = Array.from(nextMap.values())
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .slice(0, 500);
+          savePersistedSignals(sorted);
+          return sorted;
+        });
+
+        if (toPushCloud.length > 0) {
+          queueMicrotask(() => {
+            toPushCloud.forEach((sig) => pushSignalToCloud(sig));
+          });
+        }
+      } catch {
+        // Server signals endpoint unreachable (e.g., offline APK); silent fallback
+      }
+    };
+
+    const pingHealthKeepAlive = () => {
+      void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+    };
+
+    void syncServerSignals();
+    const signalSyncTimer = window.setInterval(() => {
+      void syncServerSignals();
+    }, 60_000);
+    const keepAliveTimer = window.setInterval(pingHealthKeepAlive, 4 * 60_000);
+
+    const handleVisibleSync = () => {
+      if (document.visibilityState === 'visible') {
+        void syncServerSignals();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibleSync);
+
+    return () => {
+      active = false;
+      clearInterval(signalSyncTimer);
+      clearInterval(keepAliveTimer);
+      document.removeEventListener('visibilitychange', handleVisibleSync);
+    };
+  }, [pushSignalToCloud]);
 
   // Re-evaluate all in-memory buffers immediately when timeframe or Sniper mode toggles
   useEffect(() => {
@@ -7337,7 +7566,7 @@ export default function App() {
               <div className="max-h-[460px] overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {rtStats.marketTelemetry.closestSetups.map((setup, index) => (
                   <button
-                    key={setup.symbol}
+                    key={`${setup.symbol}_${setup.timeframe || 'TF'}_${index}`}
                     type="button"
                     onClick={() => {
                       setSelectedSymbol(setup.symbol);
@@ -7613,8 +7842,8 @@ export default function App() {
               <Activity className="w-5 h-5 text-emerald-400" /> Live Multi-Signal Feed ({fullMarketSummary.results.length} Active Qualified Setups)
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 font-mono">
-              {fullMarketSummary.results.map((sig) => (
-                <div key={sig.symbol + sig.timeframe} className="bg-[#12161F] border border-slate-800 rounded-xl p-5 space-y-3">
+              {fullMarketSummary.results.map((sig, idx) => (
+                <div key={`${sig.symbol}_${sig.timeframe}_${idx}`} className="bg-[#12161F] border border-slate-800 rounded-xl p-5 space-y-3">
                   <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-white text-sm">{sig.symbol}</span>

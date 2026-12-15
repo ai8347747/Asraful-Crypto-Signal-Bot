@@ -245,11 +245,46 @@ export class RealtimeTickEngine {
     this.cachedTopMovers = extractTopMovers(verifiedOnly, this.livePrices, this.priceSource, 6);
   }
 
+  private recoverAlwaysOnConnection = (): void => {
+    if (this.destroyed) return;
+    if (!this.ws || (this.ws.readyState !== WebSocket.OPEN && this.ws.readyState !== WebSocket.CONNECTING)) {
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.connectWebSocket();
+    }
+    this.refreshCrossExchangePrices();
+    const now = Date.now();
+    if (this.autoScanEnabled && now - this.lastBatchRunAt > 15_000) {
+      this.nextAutoBatchAt = now + this.autoScanCycleIntervalMs;
+      this.runTieredFullMarketCycle();
+    }
+    this.emitStats();
+  };
+
+  private handleOnline = (): void => {
+    this.recoverAlwaysOnConnection();
+  };
+
+  private handleVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.recoverAlwaysOnConnection();
+    }
+  };
+
   public start(): void {
     this.destroyed = false;
     this.nextAutoBatchAt = Date.now() + this.autoScanCycleIntervalMs;
     this.nextPriceRefreshAt = Date.now() + 15_000;
     this.nextCatalogRefreshAt = Date.now() + FULL_DISCOVERY_REFRESH_MS;
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleOnline);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
 
     this.discoverAndBootstrap();
     this.connectWebSocket();
@@ -327,6 +362,12 @@ export class RealtimeTickEngine {
 
   public stop(): void {
     this.destroyed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleOnline);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
     if (this.ws) {
       try {
         this.ws.onclose = null;

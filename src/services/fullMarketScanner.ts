@@ -508,7 +508,16 @@ export function rankClosestMarketSetups(
     return b.quoteVolume24h - a.quoteVolume24h;
   });
 
-  return candidates.slice(0, limit);
+  const uniqueBySymbol: ClosestMarketSetup[] = [];
+  const seenSymbols = new Set<string>();
+  for (const item of candidates) {
+    if (seenSymbols.has(item.symbol)) continue;
+    seenSymbols.add(item.symbol);
+    uniqueBySymbol.push(item);
+    if (uniqueBySymbol.length >= limit) break;
+  }
+
+  return uniqueBySymbol;
 }
 
 /**

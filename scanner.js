@@ -157,12 +157,44 @@ async function fetchJsonWithTimeout(url, timeoutMs = 9000) {
   }
 }
 
+async function fetchBinanceCryptoPerpWhitelist() {
+  try {
+    const info = await fetchJsonWithTimeout('https://fapi.binance.com/fapi/v1/exchangeInfo', 8000);
+    if (!Array.isArray(info?.symbols)) return null;
+    const allowed = new Set();
+    for (const s of info.symbols) {
+      const subTypes = Array.isArray(s?.underlyingSubType) ? s.underlyingSubType : [];
+      const isTradFi = subTypes.some((t) => /tradfi|equity|stock|commodity|forex|etf/i.test(String(t)));
+      if (
+        s?.status === 'TRADING' &&
+        s?.quoteAsset === 'USDT' &&
+        s?.contractType === 'PERPETUAL' &&
+        s?.underlyingType === 'COIN' &&
+        !isTradFi &&
+        isValidFuturesUsdtPair(s.symbol)
+      ) {
+        allowed.add(s.symbol);
+      }
+    }
+    return allowed.size >= 20 ? allowed : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchTopLiquidUsdtPairs() {
   try {
-    const data = await fetchJsonWithTimeout('https://fapi.binance.com/fapi/v1/ticker/24hr');
+    const [data, cryptoWhitelist] = await Promise.all([
+      fetchJsonWithTimeout('https://fapi.binance.com/fapi/v1/ticker/24hr'),
+      fetchBinanceCryptoPerpWhitelist(),
+    ]);
     if (Array.isArray(data) && data.length > 0) {
       const pairs = data
-        .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.quoteVolume) > 5_000_000)
+        .filter((t) => {
+          if (!isValidFuturesUsdtPair(t.symbol) || Number(t.quoteVolume) <= 5_000_000) return false;
+          if (cryptoWhitelist && !cryptoWhitelist.has(t.symbol)) return false;
+          return true;
+        })
         .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
         .slice(0, TOP_PAIRS_LIMIT)
         .map((t) => ({
@@ -711,8 +743,8 @@ async function sendMobilePushNotifications(db, messaging, sig, tokenEntries) {
         notification: {
           title,
           body,
-          icon: '/favicon.ico',
-          badge: '/favicon.ico',
+          icon: '/icon-192.png',
+          badge: '/icon-192.png',
           vibrate: [250, 100, 250, 100, 250],
           requireInteraction: true,
           renotify: true,
@@ -766,6 +798,145 @@ async function sendMobilePushNotifications(db, messaging, sig, tokenEntries) {
   return { sentCount, failureCount };
 }
 
+async function fetchLiveSymbolPrice(symbol) {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const res = await fetch(
+      `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(symbol)}`,
+      { signal: ctrl.signal }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const data = await res.json();
+      const price = Number(data?.price);
+      if (Number.isFinite(price) && price > 0) return price;
+    }
+  } catch {
+    // Fallback to Bybit V5 below
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const res = await fetch(
+      `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`,
+      { signal: ctrl.signal }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const data = await res.json();
+      const price = Number(data?.result?.list?.[0]?.lastPrice);
+      if (Number.isFinite(price) && price > 0) return price;
+    }
+  } catch {
+    // Unreachable
+  }
+  return null;
+}
+
+async function updateOpenFirestoreSignals(db, pairs) {
+  if (!db) return { checked: 0, tpHits: 0, slHits: 0 };
+  const priceBySymbol = new Map();
+  for (const p of pairs) {
+    if (p?.symbol && Number.isFinite(p.lastPrice) && p.lastPrice > 0) {
+      priceBySymbol.set(String(p.symbol).toUpperCase(), Number(p.lastPrice));
+    }
+  }
+
+  let snap;
+  try {
+    snap = await db.collection('signals').where('signalStatus', '==', 'ACTIVE').get();
+  } catch (err) {
+    console.warn(`Failed querying open ACTIVE Firestore signals: ${err.message}`);
+    return { checked: 0, tpHits: 0, slHits: 0 };
+  }
+
+  if (!snap || snap.empty) return { checked: 0, tpHits: 0, slHits: 0 };
+
+  let tpHits = 0;
+  let slHits = 0;
+  const now = Date.now();
+
+  await Promise.all(
+    snap.docs.map(async (docSnap) => {
+      const data = docSnap.data() || {};
+      const symbol = String(data.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const direction = data.direction === 'SHORT' ? 'SHORT' : 'LONG';
+      const entryPrice = Number(data.entryPrice);
+      const tp1 = Number(data.tp1);
+      const stopLoss = Number(data.stopLoss);
+
+      if (!symbol || !Number.isFinite(entryPrice) || entryPrice <= 0) return;
+
+      let livePrice = priceBySymbol.get(symbol);
+      if (!livePrice) {
+        livePrice = await fetchLiveSymbolPrice(symbol);
+        if (livePrice) priceBySymbol.set(symbol, livePrice);
+      }
+      if (!Number.isFinite(livePrice) || livePrice <= 0) return;
+
+      const hitTp1 =
+        Number.isFinite(tp1) && tp1 > 0 && (direction === 'LONG' ? livePrice >= tp1 : livePrice <= tp1);
+      const hitSl =
+        Number.isFinite(stopLoss) && stopLoss > 0 && (direction === 'LONG' ? livePrice <= stopLoss : livePrice >= stopLoss);
+
+      if (hitTp1) {
+        tpHits += 1;
+        const tpTargets = Array.isArray(data.tpTargets)
+          ? data.tpTargets.map((t, idx) =>
+              idx === 0 ? { ...t, hit: true, hitAt: t.hitAt || now } : t
+            )
+          : undefined;
+        const patch = {
+          signalStatus: 'TP HIT',
+          originalStopLoss: Number(data.originalStopLoss) || stopLoss,
+          stopLoss: entryPrice,
+          slTrailedToBreakeven: true,
+          updatedAt: now,
+          ...(tpTargets ? { tpTargets } : {}),
+        };
+        await docSnap.ref.set(patch, { merge: true }).catch((e) => {
+          console.warn(`Failed updating TP HIT for ${docSnap.id}: ${e.message}`);
+        });
+      } else if (hitSl) {
+        slHits += 1;
+        await docSnap.ref
+          .set(
+            {
+              signalStatus: 'SL HIT',
+              updatedAt: now,
+            },
+            { merge: true }
+          )
+          .catch((e) => {
+            console.warn(`Failed updating SL HIT for ${docSnap.id}: ${e.message}`);
+          });
+      }
+    })
+  );
+
+  return { checked: snap.size, tpHits, slHits };
+}
+
+async function pingWebAppKeepAlive() {
+  const rawUrl = (
+    process.env.APP_URL ||
+    'https://ais-pre-mrstditbqaa54p4fnxsum4-348626124040.asia-east1.run.app'
+  ).trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
+
+  const healthUrl = `${rawUrl.replace(/\/+$/, '')}/api/health`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const res = await fetch(healthUrl, { method: 'GET', signal: ctrl.signal });
+    console.log(`Web bot keep-alive ping (${healthUrl}): HTTP ${res.status}`);
+  } catch (err) {
+    console.warn(`Web bot keep-alive ping skipped/timed out: ${err.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function runCloudScan() {
   console.log(`[${formatBangladeshTime()}] Starting 24/7 Dual-Channel Cloud Scan...`);
   const { db, messaging } = initFirebaseAdmin();
@@ -776,11 +947,20 @@ async function runCloudScan() {
       console.warn(`Failed to load device_tokens from Firestore: ${err.message}`);
       return [];
     }),
+    pingWebAppKeepAlive(),
   ]);
 
   console.log(
     `Discovered ${pairs.length} top liquid USDT futures pairs. Active mobile push devices: ${deviceTokens.length}.`
   );
+
+  // Track live TP1 (+10% ROI) / Structural SL hits on open ACTIVE Firestore signals 24/7
+  const outcomeSummary = await updateOpenFirestoreSignals(db, pairs);
+  if (outcomeSummary.checked > 0) {
+    console.log(
+      `Evaluated ${outcomeSummary.checked} open Firestore signal(s): ${outcomeSummary.tpHits} TP1 hit(s), ${outcomeSummary.slHits} SL hit(s).`
+    );
+  }
 
   const qualified = [];
 

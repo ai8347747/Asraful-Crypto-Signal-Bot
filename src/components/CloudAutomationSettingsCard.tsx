@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Send,
   Cloud,
@@ -16,8 +16,11 @@ import {
   KeyRound,
   LogIn,
   LogOut,
+  Activity,
+  RefreshCw,
 } from 'lucide-react';
 import { TelegramTestResult } from '../utils/telegramLiveTest';
+import { DEFAULT_FIREBASE_VAPID_KEY } from '../services/pushNotificationService';
 
 export interface CloudAutomationSettingsCardProps {
   botToken: string;
@@ -65,6 +68,69 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
   const [showToken, setShowToken] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+  const [serverBotStats, setServerBotStats] = useState<{
+    scannerStatus: string;
+    exchangeConnectivity: string;
+    scansCompleted: number;
+    pairsAnalyzed: number;
+    activeSignalsCount: number;
+    tpHits: number;
+    slHits: number;
+    lastSuccessfulScan: number;
+    isScanning: boolean;
+  } | null>(null);
+  const [isTriggeringServerScan, setIsTriggeringServerScan] = useState(false);
+  const [serverScanNotice, setServerScanNotice] = useState<string | null>(null);
+
+  const loadServerBotStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/scanner/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && typeof data.scansCompleted === 'number') {
+        setServerBotStats({
+          scannerStatus: String(data.scannerStatus || 'ACTIVE (24/7 SERVER BOT)'),
+          exchangeConnectivity: String(data.exchangeConnectivity || 'BINANCE FUTURES & BYBIT V5'),
+          scansCompleted: Number(data.scansCompleted) || 0,
+          pairsAnalyzed: Number(data.pairsAnalyzed) || 0,
+          activeSignalsCount: Number(data.activeSignalsCount) || 0,
+          tpHits: Number(data.tpHits) || 0,
+          slHits: Number(data.slHits) || 0,
+          lastSuccessfulScan: Number(data.lastSuccessfulScan) || Date.now(),
+          isScanning: Boolean(data.isScanning),
+        });
+      }
+    } catch {
+      // Offline APK or unreachable backend
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadServerBotStatus();
+    const timer = window.setInterval(() => {
+      void loadServerBotStatus();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [loadServerBotStatus]);
+
+  const handleTriggerServerScan = async () => {
+    setIsTriggeringServerScan(true);
+    setServerScanNotice(null);
+    try {
+      const res = await fetch('/api/scanner/trigger-scan', { method: 'POST' });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        setServerScanNotice(data.message || '24/7 server market scan completed.');
+        await loadServerBotStatus();
+      } else {
+        setServerScanNotice(data?.error || 'Server scan could not complete.');
+      }
+    } catch {
+      setServerScanNotice('Server scan unavailable while offline.');
+    } finally {
+      setIsTriggeringServerScan(false);
+    }
+  };
 
   const handleTestClick = async () => {
     setIsTesting(true);
@@ -102,8 +168,67 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
         </div>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold self-start sm:self-auto">
           <Clock className="w-3 h-3" />
-          Every 15m (Cron)
+          60s Server + 15m Cron
         </span>
+      </div>
+
+      {/* Live 24/7 Server-Side Autonomous Scanner Bot */}
+      <div className="bg-[#111621] border border-cyan-500/30 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Activity className="w-4 h-4 text-cyan-400" />
+              <span className="text-xs font-bold text-white uppercase tracking-wider">
+                24/7 Server-Side Autonomous Crypto Bot
+              </span>
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold border bg-emerald-500/15 text-emerald-300 border-emerald-500/35">
+                {serverBotStats ? 'RUNNING 24/7' : 'CONNECTING'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 font-sans">
+              Continuously analyzes verified crypto USDT perpetuals every 60 seconds on the server and automatically syncs discovered setups and TP1/SL outcomes.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleTriggerServerScan}
+            disabled={isTriggeringServerScan}
+            className="px-3.5 py-2 rounded-xl bg-cyan-600/25 hover:bg-cyan-600/35 border border-cyan-400/50 text-cyan-200 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 self-start sm:self-auto shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isTriggeringServerScan ? 'animate-spin' : ''}`} />
+            <span>{isTriggeringServerScan ? 'Scanning Market...' : 'Run 24/7 Scan Now'}</span>
+          </button>
+        </div>
+
+        {serverBotStats && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10.5px]">
+            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+              <div className="text-slate-400">Scans Completed</div>
+              <div className="text-white font-bold text-xs">{serverBotStats.scansCompleted}</div>
+            </div>
+            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+              <div className="text-slate-400">Pairs Analyzed</div>
+              <div className="text-cyan-300 font-bold text-xs">{serverBotStats.pairsAnalyzed} Crypto USDT</div>
+            </div>
+            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+              <div className="text-slate-400">Active Server Signals</div>
+              <div className="text-emerald-300 font-bold text-xs">{serverBotStats.activeSignalsCount}</div>
+            </div>
+            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+              <div className="text-slate-400">TP1 / SL Tracked</div>
+              <div className="text-white font-bold text-xs">
+                <span className="text-emerald-400">{serverBotStats.tpHits} TP</span> /{' '}
+                <span className="text-rose-400">{serverBotStats.slHits} SL</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {serverScanNotice && (
+          <div className="p-2.5 rounded-xl border bg-cyan-500/10 border-cyan-500/35 text-cyan-200 text-[11px] font-sans">
+            {serverScanNotice}
+          </div>
+        )}
       </div>
 
       {/* Mobile Push Notifications (FCM + Service Worker + Firestore) */}
@@ -183,15 +308,26 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
           </div>
         </div>
 
-        {(pushNeedsVapidKey || vapidKey) && onChangeVapidKey && (
+        {onChangeVapidKey && (
           <div>
-            <label className="text-[11px] text-slate-300 block mb-1 font-semibold flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-              <span>Firebase Web Push VAPID Public Key (Optional if default fails)</span>
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="text-[11px] text-slate-300 font-semibold flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Firebase Web Push VAPID Public Key (Default Pre-Configured)</span>
+              </label>
+              {vapidKey.trim() !== DEFAULT_FIREBASE_VAPID_KEY && (
+                <button
+                  type="button"
+                  onClick={() => onChangeVapidKey(DEFAULT_FIREBASE_VAPID_KEY)}
+                  className="text-[10px] text-cyan-400 hover:text-cyan-300 font-bold cursor-pointer"
+                >
+                  Reset Default
+                </button>
+              )}
+            </div>
             <input
               type="text"
-              placeholder="Paste Key pair from Firebase Console → Project Settings → Cloud Messaging → Web Push certificates"
+              placeholder={DEFAULT_FIREBASE_VAPID_KEY}
               value={vapidKey}
               onChange={(e) => onChangeVapidKey(e.target.value)}
               className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-emerald-500 text-[11px]"
