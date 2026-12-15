@@ -225,6 +225,96 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "GlobalPortfolioSummary": {
+      "title": "GlobalPortfolioSummary",
+      "description": "Shared global real-time portfolio summary document synchronized across web preview, published web app, and Android APK via Firestore onSnapshot.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Deterministic summary document ID (e.g. summary).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateKey": {
+          "type": "string",
+          "description": "Canonical BST (Asia/Dhaka) YYYY-MM-DD trading day key.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "totalCoins": {
+          "type": "number",
+          "description": "Total coins signaled today (BST day)."
+        },
+        "gainers10Count": {
+          "type": "number",
+          "description": "Count of today's coins achieving 10%+ ROI or TP1 hit."
+        },
+        "lossCount": {
+          "type": "number",
+          "description": "Count of today's coins currently in loss or SL hit."
+        },
+        "totalSignalsAllTime": {
+          "type": "number",
+          "description": "Total shared signals tracked in global Firestore feed."
+        },
+        "activeSignalsCount": {
+          "type": "number",
+          "description": "Count of currently active shared signals."
+        },
+        "tpHitCount": {
+          "type": "number",
+          "description": "Total TP1+ winning signals."
+        },
+        "slHitCount": {
+          "type": "number",
+          "description": "Total SL hit losing signals."
+        },
+        "winRatePct": {
+          "type": "number",
+          "description": "Overall resolved win rate percentage (0-100)."
+        },
+        "sharedFeed": {
+          "type": "boolean",
+          "description": "Marks document as part of the shared global portfolio feed."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the creator/updater or cloud-scanner system ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when summary document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when summary document was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "dateKey",
+        "totalCoins",
+        "gainers10Count",
+        "lossCount",
+        "totalSignalsAllTime",
+        "activeSignalsCount",
+        "tpHitCount",
+        "slHitCount",
+        "winRatePct",
+        "sharedFeed",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -239,6 +329,12 @@
         "$ref": "#/entities/Signal"
       },
       "description": "24/7 cloud scanner and live terminal signals synchronized with the Signals and Portfolio tabs."
+    },
+    "/global_portfolio/{summaryId}": {
+      "schema": {
+        "$ref": "#/entities/GlobalPortfolioSummary"
+      },
+      "description": "Shared global real-time portfolio summary (Total Coins, 10%+ ROI, Loss Coins) subscribed via onSnapshot across web and Android APK."
     }
   }
 }

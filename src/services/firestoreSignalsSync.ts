@@ -5,7 +5,6 @@ import {
   getDoc,
   limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -189,25 +188,17 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
 }
 
 export function subscribeFirestoreSignals(
-  isAdminUser: boolean,
-  userEmail: string | null | undefined,
+  _isAdminUser: boolean,
+  _userEmail: string | null | undefined,
   onSignalsReceived: (snapshot: FirestoreSignalsSnapshot) => void
 ): () => void {
-  const isAdmin = isAdminUser || userEmail === ADMIN_EMAIL;
-
-  // Single-field queries avoid composite Firestore index errors while satisfying rules.
-  // Signed-out browsers (preview, published web app, installed APK) query sharedFeed == true immediately on load.
-  const signalsQuery = isAdmin
-    ? query(
-        collection(db, SIGNALS_COLLECTION),
-        orderBy('createdAtMs', 'desc'),
-        limit(200)
-      )
-    : query(
-        collection(db, SIGNALS_COLLECTION),
-        where('sharedFeed', '==', true),
-        limit(200)
-      );
+  // Single identical shared global query across Web Preview, Published Web App, and Android APK.
+  // Avoids separate per-user/anonymous or admin-only queries so every device renders the exact same dataset.
+  const signalsQuery = query(
+    collection(db, SIGNALS_COLLECTION),
+    where('sharedFeed', '==', true),
+    limit(250)
+  );
 
   const unsubscribe = onSnapshot(
     signalsQuery,

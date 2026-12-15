@@ -22,6 +22,11 @@ import { RealtimeEngineStats } from '../utils/realtimeTickEngine';
 import { NewsSentinelSnapshot } from '../services/freeNewsEngine';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import { CentralSignalRecord } from '../utils/signalCenterStore';
+import {
+  GlobalPortfolioSummaryDoc,
+  computeCanonicalPortfolioSummary,
+  getCanonicalBstDayBounds,
+} from '../services/globalPortfolioSync';
 
 export interface InstitutionalHomeDashboardProps {
   rtStats: RealtimeEngineStats;
@@ -38,6 +43,7 @@ export interface InstitutionalHomeDashboardProps {
   onTriggerFullSweep: () => void;
   signals?: CentralSignalRecord[];
   livePrices?: Record<string, number>;
+  globalPortfolioSummary?: GlobalPortfolioSummaryDoc | null;
   onOpenPortfolioFilter?: (filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss') => void;
 }
 
@@ -65,6 +71,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
   onTriggerFullSweep,
   signals = [],
   livePrices = {},
+  globalPortfolioSummary = null,
   onOpenPortfolioFilter,
 }) => {
   // Compute real-time exchange count (Binance, Bybit, Bitget, OKX + KuCoin active futures)
@@ -239,42 +246,46 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
     return map;
   }, [discoveredPairs]);
 
-  // Compute today's portfolio summary using exact Portfolio ROI formula & date filtering
+  // Fetch Today's Portfolio Summary directly from shared global Firestore (`global_portfolio/summary` + `signals` onSnapshot)
+  // using canonical BST (UTC+6) day boundaries so Web Preview and Android APK always match 100%.
   const todayPortfolioSummary = useMemo(() => {
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const todaySignals = (signals || []).filter((s) => s.createdAt >= todayStart);
+    const { dateKey: todayDateKey } = getCanonicalBstDayBounds();
+    const liveFromGlobalSignals = computeCanonicalPortfolioSummary(
+      signals,
+      livePrices,
+      discoveredPriceMap
+    );
 
-    let gainers10Count = 0;
-    let lossCount = 0;
-
-    for (const sig of todaySignals) {
-      const sym = sig.symbol.toUpperCase();
-      const entry = sig.entryPrice || sig.entry || 1;
-      const livePrice = livePrices[sym] || discoveredPriceMap[sym] || sig.livePriceAtSignal || entry;
-      const isLong = sig.direction === 'LONG';
-      const leverage = sig.recommendedLeverage || 10;
-
-      const spotDeltaRatio = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-      const roiPct = spotDeltaRatio * leverage * 100;
-      const anyTpHit = sig.signalStatus === 'TP HIT' || (sig.tpTargets || []).some((t) => Boolean(t.hit));
-      const slHit =
-        sig.signalStatus === 'SL HIT' ||
-        (!anyTpHit && !sig.slTrailedToBreakeven && (isLong ? livePrice <= sig.stopLoss : livePrice >= sig.stopLoss));
-
-      if (roiPct >= 10 || anyTpHit) {
-        gainers10Count += 1;
-      } else if (!anyTpHit && !sig.slTrailedToBreakeven && (roiPct < 0 || slHit)) {
-        lossCount += 1;
-      }
+    if (globalPortfolioSummary && globalPortfolioSummary.dateKey === todayDateKey) {
+      // Use shared global Firestore `/global_portfolio/summary` directly as primary source;
+      // if live global Firestore `signals` snapshot has newer coins or hits not yet written back, stay seamlessly in lockstep.
+      const signalsLoaded = signals.length > 0;
+      const sameTotal = globalPortfolioSummary.totalCoins === liveFromGlobalSignals.totalCoins;
+      return {
+        totalCoinsToday: signalsLoaded
+          ? liveFromGlobalSignals.totalCoins
+          : globalPortfolioSummary.totalCoins,
+        gainers10Count:
+          signalsLoaded && sameTotal
+            ? Math.max(globalPortfolioSummary.gainers10Count, liveFromGlobalSignals.gainers10Count)
+            : signalsLoaded
+            ? liveFromGlobalSignals.gainers10Count
+            : globalPortfolioSummary.gainers10Count,
+        lossCount:
+          signalsLoaded && !sameTotal
+            ? liveFromGlobalSignals.lossCount
+            : signalsLoaded
+            ? liveFromGlobalSignals.lossCount
+            : globalPortfolioSummary.lossCount,
+      };
     }
 
     return {
-      totalCoinsToday: todaySignals.length,
-      gainers10Count,
-      lossCount,
+      totalCoinsToday: liveFromGlobalSignals.totalCoins,
+      gainers10Count: liveFromGlobalSignals.gainers10Count,
+      lossCount: liveFromGlobalSignals.lossCount,
     };
-  }, [signals, livePrices, discoveredPriceMap]);
+  }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap]);
 
   const handleSummaryCardClick = (filter: 'today_all' | 'today_gainers_10' | 'today_loss') => {
     if (onOpenPortfolioFilter) {

@@ -91,6 +91,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidGlobalPortfolioSummary(data) {
+      return data.keys().hasAll([
+          'id', 'dateKey', 'totalCoins', 'gainers10Count', 'lossCount',
+          'totalSignalsAllTime', 'activeSignalsCount', 'tpHitCount',
+          'slHitCount', 'winRatePct', 'sharedFeed', 'ownerId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'dateKey', 'totalCoins', 'gainers10Count', 'lossCount',
+          'totalSignalsAllTime', 'activeSignalsCount', 'tpHitCount',
+          'slHitCount', 'winRatePct', 'sharedFeed', 'ownerId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.totalCoins is number && data.totalCoins >= 0 && data.totalCoins <= 10000
+        && data.gainers10Count is number && data.gainers10Count >= 0 && data.gainers10Count <= 10000
+        && data.lossCount is number && data.lossCount >= 0 && data.lossCount <= 10000
+        && data.totalSignalsAllTime is number && data.totalSignalsAllTime >= 0 && data.totalSignalsAllTime <= 100000
+        && data.activeSignalsCount is number && data.activeSignalsCount >= 0 && data.activeSignalsCount <= 10000
+        && data.tpHitCount is number && data.tpHitCount >= 0 && data.tpHitCount <= 100000
+        && data.slHitCount is number && data.slHitCount >= 0 && data.slHitCount <= 100000
+        && data.winRatePct is number && data.winRatePct >= 0 && data.winRatePct <= 100
+        && data.sharedFeed is bool && data.sharedFeed == true
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // FCM Device Tokens Collection
     match /device_tokens/{tokenId} {
       allow get: if isValidId(tokenId) && isVerifiedUser() && (existing().ownerId == request.auth.uid || isAdmin());
@@ -135,6 +164,36 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['signalStatus', 'telegramStatus', 'stopLoss', 'slTrailedToBreakeven', 'updatedAt']));
       allow delete: if isValidId(signalId) && isVerifiedUser() && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Shared Global Portfolio Summary Collection (Real-Time Sync Across Web & Android APK)
+    match /global_portfolio/{summaryId} {
+      allow get: if isValidId(summaryId) && (existing().sharedFeed == true || isAdmin());
+      allow list: if existing().sharedFeed == true || isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(summaryId)
+        && isValidGlobalPortfolioSummary(incoming())
+        && incoming().id == summaryId
+        && (incoming().ownerId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(summaryId)
+        && isValidGlobalPortfolioSummary(incoming())
+        && (isAdmin() || existing().ownerId == request.auth.uid)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'dateKey', 'totalCoins', 'gainers10Count', 'lossCount',
+            'totalSignalsAllTime', 'activeSignalsCount', 'tpHitCount',
+            'slHitCount', 'winRatePct', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(summaryId) && isAdmin();
     }
   }
 }

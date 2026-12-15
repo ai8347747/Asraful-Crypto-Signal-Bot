@@ -29,15 +29,20 @@ const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 const FIREBASE_SERVICE_ACCOUNT_RAW = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
 
-const TOP_PAIRS_LIMIT = 36;
+const TOP_PAIRS_LIMIT = 30;
 const TIMEFRAMES = ['15m', '1h'];
-const MIN_CONFIDENCE_HIGH_PROB = 66;
-const MIN_CONFIDENCE_SNIPER = 75;
-const HIGH_PROB_VOL_SPIKE = 1.4;
-const MAX_ALERTS_PER_RUN = 3;
+const MIN_CONFIDENCE_HIGH_PROB = 74;
+const MIN_CONFIDENCE_SNIPER = 80;
+const MIN_SNIPER_VOL_RATIO = 1.25;
+const HIGH_PROB_VOL_SPIKE = 1.6;
+const MIN_PAIR_VOLUME_24H_USD = 25_000_000;
+const MAX_SL_DISTANCE_PCT = 2.6;
+const MIN_TP1_RR_RATIO = 1.25;
+const MAX_ALERTS_PER_RUN = 2;
 
 const BLOCKED_BASE_ASSETS = new Set([
-  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'AEUR', 'EUR', 'GBP', 'PAXG', 'XAUT',
+  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'AEUR', 'EUR', 'GBP',
+  'PAXG', 'XAUT', 'CL', 'WTI', 'BRENT', 'XAU', 'XAG', 'SPX', 'NDX', 'DXY', 'BTCDOM', 'KORU', 'SKHYNIX', 'TSLA', 'NVDA',
 ]);
 
 function loadAppletFirebaseConfig() {
@@ -191,7 +196,7 @@ async function fetchTopLiquidUsdtPairs() {
     if (Array.isArray(data) && data.length > 0) {
       const pairs = data
         .filter((t) => {
-          if (!isValidFuturesUsdtPair(t.symbol) || Number(t.quoteVolume) <= 5_000_000) return false;
+          if (!isValidFuturesUsdtPair(t.symbol) || Number(t.quoteVolume) < MIN_PAIR_VOLUME_24H_USD) return false;
           if (cryptoWhitelist && !cryptoWhitelist.has(t.symbol)) return false;
           return true;
         })
@@ -204,7 +209,7 @@ async function fetchTopLiquidUsdtPairs() {
           priceChangePct: Number(t.priceChangePercent),
           source: 'Binance Futures',
         }));
-      if (pairs.length >= 20) return pairs;
+      if (pairs.length >= 15) return pairs;
     }
   } catch (err) {
     console.warn(`Binance Futures ticker fetch failed (${err.message}), trying Bybit V5 fallback...`);
@@ -215,7 +220,7 @@ async function fetchTopLiquidUsdtPairs() {
     const list = bybit?.result?.list;
     if (Array.isArray(list) && list.length > 0) {
       return list
-        .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.turnover24h) > 3_000_000)
+        .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.turnover24h) >= MIN_PAIR_VOLUME_24H_USD)
         .sort((a, b) => Number(b.turnover24h) - Number(a.turnover24h))
         .slice(0, TOP_PAIRS_LIMIT)
         .map((t) => ({
@@ -458,22 +463,33 @@ function analyzeCandles(candles) {
   const prev10High = Math.max(...prev10.map((c) => c.high));
   const prev10Low = Math.min(...prev10.map((c) => c.low));
 
+  // Anti-Chase & Candle Quality Checks
+  const candleRange = Math.max(1e-9, last.high - last.low);
+  const candleBody = Math.abs(last.close - last.open);
+  const bodyRatio = candleBody / candleRange;
+  const upperWickRatio = (last.high - Math.max(last.open, last.close)) / candleRange;
+  const lowerWickRatio = (Math.min(last.open, last.close) - last.low) / candleRange;
+  const distFromEma20Atr = Math.abs(last.close - ema20) / Math.max(1e-9, atr14);
+
+  const bullCandleConfirmed = last.close > last.open && bodyRatio >= 0.35 && upperWickRatio <= 0.42;
+  const bearCandleConfirmed = last.close < last.open && bodyRatio >= 0.35 && lowerWickRatio <= 0.42;
+
   const bullPillars = [
-    (last.close > ema20 && ema20 > ema50) || emaCrossBull || (last.close > ema50 && ema50 > ema200),
-    (rsi14 >= 44 && rsi14 <= 70 && rsi14 >= prevRsi14 - 1.5) || (rsi14 <= 40 && rsi14 > prevRsi14),
-    macdCur > macdSig || (macdHist > prevMacdHist && macdHist > -Math.abs(macdCur) * 0.2),
-    adx14 >= 18 && plusDi >= minusDi,
-    last.close >= vwap && volumeRatio >= 1.05,
-    last.close > prev10High * 0.998 || (last.close > prev.high && last.low >= prev10Low),
+    last.close > ema20 && ema20 > ema50 && last.close > ema200,
+    rsi14 >= 48 && rsi14 <= 64 && rsi14 >= prevRsi14 - 0.5,
+    macdCur > macdSig && macdHist >= prevMacdHist,
+    adx14 >= 22 && adx14 <= 52 && plusDi > minusDi + 2,
+    last.close >= vwap && volumeRatio >= MIN_SNIPER_VOL_RATIO,
+    (last.close > prev.high && last.low >= prev10Low) || last.close > prev10High * 0.999,
   ];
 
   const bearPillars = [
-    (last.close < ema20 && ema20 < ema50) || emaCrossBear || (last.close < ema50 && ema50 < ema200),
-    (rsi14 >= 30 && rsi14 <= 56 && rsi14 <= prevRsi14 + 1.5) || (rsi14 >= 60 && rsi14 < prevRsi14),
-    macdCur < macdSig || (macdHist < prevMacdHist && macdHist < Math.abs(macdCur) * 0.2),
-    adx14 >= 18 && minusDi >= plusDi,
-    last.close <= vwap && volumeRatio >= 1.05,
-    last.close < prev10Low * 1.002 || (last.close < prev.low && last.high <= prev10High),
+    last.close < ema20 && ema20 < ema50 && last.close < ema200,
+    rsi14 >= 36 && rsi14 <= 52 && rsi14 <= prevRsi14 + 0.5,
+    macdCur < macdSig && macdHist <= prevMacdHist,
+    adx14 >= 22 && adx14 <= 52 && minusDi > plusDi + 2,
+    last.close <= vwap && volumeRatio >= MIN_SNIPER_VOL_RATIO,
+    (last.close < prev.low && last.high <= prev10High) || last.close < prev10Low * 1.001,
   ];
 
   const bullCount = bullPillars.filter(Boolean).length;
@@ -481,14 +497,25 @@ function analyzeCandles(candles) {
   const direction = bullCount >= bearCount ? 'LONG' : 'SHORT';
   const passedCount = direction === 'LONG' ? bullCount : bearCount;
 
-  let score = Math.round((passedCount / 6) * 76);
-  if (adx14 >= 24) score += 6;
-  else if (adx14 >= 18) score += 3;
+  let score = Math.round((passedCount / 6) * 74);
+  if (adx14 >= 24 && adx14 <= 48) score += 7;
+  else if (adx14 >= 22 && adx14 <= 52) score += 4;
   if (volumeRatio >= 1.6) score += 8;
-  else if (volumeRatio >= HIGH_PROB_VOL_SPIKE) score += 5;
-  if ((direction === 'LONG' && emaCrossBull) || (direction === 'SHORT' && emaCrossBear)) score += 4;
-  if ((direction === 'LONG' && last.close > ema200) || (direction === 'SHORT' && last.close < ema200)) score += 3;
+  else if (volumeRatio >= MIN_SNIPER_VOL_RATIO) score += 5;
+  if ((direction === 'LONG' && emaCrossBull) || (direction === 'SHORT' && emaCrossBear)) score += 3;
+  if ((direction === 'LONG' && last.close > ema200 && ema50 >= ema200) || (direction === 'SHORT' && last.close < ema200 && ema50 <= ema200)) score += 4;
   score = Math.min(96, Math.max(0, score));
+
+  const notOverextended = distFromEma20Atr <= 1.6;
+  const candleQualityOk = direction === 'LONG' ? bullCandleConfirmed : bearCandleConfirmed;
+  const rsiHealthy =
+    direction === 'LONG'
+      ? rsi14 >= 48 && rsi14 <= 64
+      : rsi14 >= 36 && rsi14 <= 52;
+  const htfTrendAligned =
+    direction === 'LONG'
+      ? last.close > ema20 && ema20 > ema50 && last.close > ema200
+      : last.close < ema20 && ema20 < ema50 && last.close < ema200;
 
   return {
     direction,
@@ -502,32 +529,53 @@ function analyzeCandles(candles) {
     emaCrossBull,
     emaCrossBear,
     aboveVwap: last.close >= vwap,
+    htfTrendAligned,
+    entryQualityPassed: notOverextended && candleQualityOk && rsiHealthy && htfTrendAligned && adx14 >= 22 && adx14 <= 52,
   };
 }
 
-function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf }) {
+function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }) {
+  if (!evalPrimary || !evalPrimary.entryQualityPassed || evalPrimary.passedCount < 5) return null;
+
   const entryPrice = pair.lastPrice > 0 ? pair.lastPrice : evalPrimary.closePrice;
+  // Anti-slippage / anti-chase guard: reject if live price already ran >0.65% away from closed candle
+  if (Math.abs(entryPrice - evalPrimary.closePrice) / Math.max(1e-9, evalPrimary.closePrice) > 0.0065) {
+    return null;
+  }
+
   const isLong = evalPrimary.direction === 'LONG';
 
-  const htfMatches = !evalHtf || evalHtf.direction === evalPrimary.direction;
+  // Enforce strict 1H HTF trend alignment on ALL signals
+  const htfMatches = evalHtf
+    ? evalHtf.direction === evalPrimary.direction && evalHtf.htfTrendAligned
+    : evalPrimary.htfTrendAligned;
+  if (!htfMatches) return null;
+
+  // Enforce Live BTC Market Regime Alignment on all altcoins
+  if (pair.symbol !== 'BTCUSDT' && btcRegime) {
+    if (isLong && btcRegime.blocksAltLong) return null;
+    if (!isLong && btcRegime.blocksAltShort) return null;
+  }
+
   const isSniper =
     evalPrimary.confidence >= MIN_CONFIDENCE_SNIPER &&
     evalPrimary.passedCount >= 5 &&
-    htfMatches;
+    evalPrimary.volumeRatio >= MIN_SNIPER_VOL_RATIO;
   const isHighProb =
     evalPrimary.confidence >= MIN_CONFIDENCE_HIGH_PROB &&
-    evalPrimary.passedCount >= 4 &&
-    evalPrimary.volumeRatio > HIGH_PROB_VOL_SPIKE;
+    evalPrimary.passedCount >= 5 &&
+    evalPrimary.volumeRatio >= HIGH_PROB_VOL_SPIKE;
 
   if (!isSniper && !isHighProb) return null;
 
   const tier = isSniper ? 'SNIPER' : 'HIGH_PROBABILITY';
 
-  // 1. Structural Stop-Loss (1.4x ATR)
+  // 1. Structural Stop-Loss (1.4x ATR) — reject excessive volatility > 2.6% SL distance
   const slDist = evalPrimary.atr14 * 1.4;
   const rawSl = isLong ? Math.max(0.00001, entryPrice - slDist) : entryPrice + slDist;
   const stopLoss = roundPrice(rawSl);
-  const slDistancePct = Math.max(0.1, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
+  const slDistancePct = Math.max(0.25, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
+  if (slDistancePct > MAX_SL_DISTANCE_PCT) return null;
 
   // 2. Analysis-Based Auto-Leverage: Math.round(6 / SL_Distance_%), clamped 3x–20x
   const leverage = Math.min(20, Math.max(3, Math.round(6 / slDistancePct)));
@@ -542,20 +590,24 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf }) {
   const tp1MovePct = (Math.abs(tp1 - entryPrice) / entryPrice) * 100;
   const tp1RoiPct = Math.max(10.0, tp1MovePct * leverage);
 
+  // Strictly require positive Risk-to-Reward (>= 1:1.25 at TP1)
+  const numericRr = tp1RoiPct / Math.max(1, Math.abs(slRoiPct));
+  if (numericRr < MIN_TP1_RR_RATIO) return null;
+
   const tp2 = roundPrice(
     isLong
-      ? entryPrice * (1 + (tp1DistancePct * 1.5) / 100)
-      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 1.5) / 100))
+      ? entryPrice * (1 + (tp1DistancePct * 1.6) / 100)
+      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 1.6) / 100))
   );
   const tp3 = roundPrice(
     isLong
-      ? entryPrice * (1 + (tp1DistancePct * 2.2) / 100)
-      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 2.2) / 100))
+      ? entryPrice * (1 + (tp1DistancePct * 2.4) / 100)
+      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 2.4) / 100))
   );
 
   const nowMs = Date.now();
-  const bucket30m = Math.floor(nowMs / (30 * 60 * 1000));
-  const signalId = `cloud_${pair.symbol}_${evalPrimary.direction}_${bucket30m}`;
+  const bucket60m = Math.floor(nowMs / (60 * 60 * 1000));
+  const signalId = `cloud_${pair.symbol}_${evalPrimary.direction}_${bucket60m}`;
 
   return {
     id: signalId,
@@ -962,6 +1014,39 @@ async function runCloudScan() {
     );
   }
 
+  // Evaluate Live BTC Market Regime so altcoin signals never fight Bitcoin's trend
+  const btcRegime = { blocksAltLong: false, blocksAltShort: false };
+  try {
+    const [btc15m, btc1h] = await Promise.all([
+      fetchCandles('BTCUSDT', '15m', 220),
+      fetchCandles('BTCUSDT', '1h', 220),
+    ]);
+    const btcEval15 = analyzeCandles(btc15m);
+    const btcEval1h = analyzeCandles(btc1h);
+    const btcRecentMovePct =
+      btc15m.length >= 5
+        ? ((btc15m[btc15m.length - 1].close - btc15m[btc15m.length - 5].close) /
+            Math.max(1, btc15m[btc15m.length - 5].close)) *
+          100
+        : 0;
+    if (
+      (btcEval1h && btcEval1h.direction === 'SHORT' && btcEval1h.htfTrendAligned) ||
+      btcRecentMovePct <= -0.55 ||
+      (btcEval15 && btcEval15.direction === 'SHORT' && btcEval15.adx14 >= 25)
+    ) {
+      btcRegime.blocksAltLong = true;
+    }
+    if (
+      (btcEval1h && btcEval1h.direction === 'LONG' && btcEval1h.htfTrendAligned) ||
+      btcRecentMovePct >= 0.55 ||
+      (btcEval15 && btcEval15.direction === 'LONG' && btcEval15.adx14 >= 25)
+    ) {
+      btcRegime.blocksAltShort = true;
+    }
+  } catch (err) {
+    console.warn(`BTC regime check skipped: ${err.message}`);
+  }
+
   const qualified = [];
 
   const BATCH_SIZE = 6;
@@ -981,7 +1066,7 @@ async function runCloudScan() {
             const evalPrimary = tf === '15m' ? eval15m : eval1h;
             if (!evalPrimary) continue;
             const evalHtf = tf === '15m' ? eval1h : null;
-            const pkg = buildSignalPackage({ pair, timeframe: tf, evalPrimary, evalHtf });
+            const pkg = buildSignalPackage({ pair, timeframe: tf, evalPrimary, evalHtf, btcRegime });
             if (pkg) qualified.push(pkg);
           }
         } catch (err) {
@@ -1059,6 +1144,115 @@ async function runCloudScan() {
     }
   }
 
+async function syncGlobalPortfolioSummary(db, pairs) {
+  if (!db) return;
+  try {
+    const priceBySymbol = new Map();
+    for (const p of pairs) {
+      if (p?.symbol && Number.isFinite(p.lastPrice) && p.lastPrice > 0) {
+        priceBySymbol.set(String(p.symbol).toUpperCase(), Number(p.lastPrice));
+      }
+    }
+
+    const snap = await db
+      .collection('signals')
+      .where('sharedFeed', '==', true)
+      .limit(250)
+      .get();
+
+    const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const bstDate = new Date(nowMs + BST_OFFSET_MS);
+    const y = bstDate.getUTCFullYear();
+    const m = bstDate.getUTCMonth();
+    const d = bstDate.getUTCDate();
+    const dateKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const dayStartMs = Date.UTC(y, m, d) - BST_OFFSET_MS;
+
+    let totalCoins = 0;
+    let gainers10Count = 0;
+    let lossCount = 0;
+    let activeSignalsCount = 0;
+    let tpHitCount = 0;
+    let slHitCount = 0;
+
+    snap.docs.forEach((docSnap) => {
+      const s = docSnap.data() || {};
+      const status = String(s.signalStatus || 'ACTIVE');
+      const slTrailed = Boolean(s.slTrailedToBreakeven);
+      const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
+
+      if (status === 'ACTIVE') activeSignalsCount += 1;
+      if (status === 'TP HIT' || tp0Hit) tpHitCount += 1;
+      if (status === 'SL HIT' && !slTrailed && !tp0Hit) slHitCount += 1;
+
+      const createdAtMs =
+        typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
+          ? s.createdAtMs
+          : typeof s.createdAt?.toMillis === 'function'
+          ? s.createdAt.toMillis()
+          : 0;
+      if (createdAtMs < dayStartMs) return;
+
+      totalCoins += 1;
+      const sym = String(s.symbol || '').toUpperCase();
+      const entry = Number(s.entryPrice) || 1;
+      const livePrice = priceBySymbol.get(sym) || entry;
+      const isLong = s.direction !== 'SHORT';
+      const leverage = Number(s.recommendedLeverage) || 10;
+      const delta = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
+      const roiPct = delta * leverage * 100;
+      const anyTpHit = status === 'TP HIT' || tp0Hit;
+      const stopLoss = Number(s.stopLoss) || 0;
+      const slHit =
+        status === 'SL HIT' ||
+        (!anyTpHit && !slTrailed && stopLoss > 0 && (isLong ? livePrice <= stopLoss : livePrice >= stopLoss));
+
+      if (roiPct >= 10 || anyTpHit) {
+        gainers10Count += 1;
+      } else if (!anyTpHit && !slTrailed && (roiPct < 0 || slHit)) {
+        lossCount += 1;
+      }
+    });
+
+    const resolved = tpHitCount + slHitCount;
+    const winRatePct = resolved > 0 ? Number(((tpHitCount / resolved) * 100).toFixed(1)) : 0;
+
+    const summaryRef = db.collection('global_portfolio').doc('summary');
+    const existing = await summaryRef.get();
+    const metricsPayload = {
+      id: 'summary',
+      dateKey,
+      totalCoins,
+      gainers10Count,
+      lossCount,
+      totalSignalsAllTime: snap.size,
+      activeSignalsCount,
+      tpHitCount,
+      slHitCount,
+      winRatePct,
+      sharedFeed: true,
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+
+    if (existing.exists) {
+      await summaryRef.set(metricsPayload, { merge: true });
+    } else {
+      await summaryRef.set({
+        ...metricsPayload,
+        ownerId: 'cloud-scanner',
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+    console.log(
+      `Synced /global_portfolio/summary (${dateKey}): Total=${totalCoins}, 10%+ROI=${gainers10Count}, Loss=${lossCount}, All=${snap.size}.`
+    );
+  } catch (err) {
+    console.warn(`Failed syncing /global_portfolio/summary: ${err.message}`);
+  }
+}
+
+  await syncGlobalPortfolioSummary(db, pairs);
   console.log(`[${formatBangladeshTime()}] 24/7 Dual-Channel Cloud Scan complete.`);
 }
 

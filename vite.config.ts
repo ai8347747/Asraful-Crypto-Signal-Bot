@@ -30,6 +30,11 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
           }
+          // Exclude unused chat attachment screenshots from the published production bundle
+          const unusedAiStudioAssets = path.resolve(distDir, 'assets/aistudio');
+          if (fs.existsSync(unusedAiStudioAssets)) {
+            fs.rmSync(unusedAiStudioAssets, { recursive: true, force: true });
+          }
         },
       },
     ],
@@ -65,7 +70,7 @@ export default defineConfig(() => {
               },
               {
                 name: 'vendor-ui',
-                test: /[\\/]node_modules[\\/](lucide-react|motion|framer-motion)[\\/]/,
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
                 priority: 1,
               },
             ],

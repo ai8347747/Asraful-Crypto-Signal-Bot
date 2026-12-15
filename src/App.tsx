@@ -229,6 +229,12 @@ import {
   signOutFirebase,
 } from './services/firebaseClient';
 import {
+  GlobalPortfolioSummaryDoc,
+  computeCanonicalPortfolioSummary,
+  subscribeGlobalPortfolioSummary,
+  syncGlobalPortfolioSummaryToFirestore,
+} from './services/globalPortfolioSync';
+import {
   getSavedPushPreferences,
   savePushVapidKey,
   enableMobilePushNotifications,
@@ -507,7 +513,9 @@ export default function App() {
   >('dashboard');
   const [tradingMode, setTradingMode] = useState<'PAPER' | 'TESTNET' | 'LIVE'>('PAPER');
   const [portfolioFilter, setPortfolioFilter] = useState<PortfolioFilterMode>('all');
-  const [signalCenterRecords, setSignalCenterRecords] = useState<CentralSignalRecord[]>(() => loadPersistedSignals());
+  // Populated directly from shared global Firestore `signals` collection via real-time `onSnapshot` (never device-local localStorage)
+  const [signalCenterRecords, setSignalCenterRecords] = useState<CentralSignalRecord[]>([]);
+  const [globalPortfolioSummary, setGlobalPortfolioSummary] = useState<GlobalPortfolioSummaryDoc | null>(null);
   const [signalSubFilter, setSignalSubFilter] = useState<'all' | 'qualified' | 'long' | 'short' | 'rejected' | 'active' | 'completed' | 'tphit' | 'slhit' | 'expired'>('all');
   const [signalSearch, setSignalSearch] = useState<string>('');
   const [selectedSignalDetail, setSelectedSignalDetail] = useState<CentralSignalRecord | null>(null);
@@ -1184,8 +1192,11 @@ export default function App() {
     }
   }, [candles, liveAiSuite, rtStats.livePrices, selectedSymbol]);
 
-  // Helper to update a specific signal record in both React state and localStorage
+  // Helper to optimistically update a signal record in React state while shared global Firestore onSnapshot remains the single source of truth
   const upsertSignalCenterRecord = useCallback((record: CentralSignalRecord) => {
+    if (!firebaseEmailVerified && record.source !== 'TEST_SIGNAL') {
+      return;
+    }
     const normalized = normalizeSignalRecord(record);
     setSignalCenterRecords((prev) => {
       const existsIdx = prev.findIndex((s) => s.id === normalized.id);
@@ -1196,11 +1207,9 @@ export default function App() {
       } else {
         next = [normalized, ...prev];
       }
-      const sorted = next.sort((a, b) => b.createdAt - a.createdAt);
-      savePersistedSignals(sorted);
-      return sorted;
+      return next.sort((a, b) => b.createdAt - a.createdAt);
     });
-  }, []);
+  }, [firebaseEmailVerified]);
 
   const pushSignalToCloud = useCallback((record: CentralSignalRecord) => {
     if (record.source === 'TEST_SIGNAL' || record.source === 'HISTORICAL') return;
@@ -1237,14 +1246,13 @@ export default function App() {
     };
   }, [firebaseAuthReady, firebaseEmailVerified]);
 
+  // 1. Direct real-time `onSnapshot` subscription to the shared global Firestore `signals` collection
+  // Identical across Web Preview, Published Web App, and Android APK (no per-user/anonymous split, no localStorage fallback).
   useEffect(() => {
-    if (!firebaseAuthReady) return;
-    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
     const unsubscribe = subscribeFirestoreSignals(
-      isAdminUser,
-      firebaseEmailVerified ? firebaseUserEmail : null,
+      false,
+      null,
       ({ signals: cloudSignals, fromCache }) => {
-        const pendingUpsertIds = getPendingSignalIds();
         const pendingDeletedIds = getPendingDeletedIds();
         if (!fromCache) {
           firestoreSyncedOnceRef.current = true;
@@ -1252,18 +1260,16 @@ export default function App() {
 
         setSignalCenterRecords((prev) => {
           const prevMap = new Map(prev.map((s) => [s.id, s]));
-          const cloudIds = new Set<string>();
           const nextRecords: CentralSignalRecord[] = [];
 
           for (const cloudSig of cloudSignals) {
             if (pendingDeletedIds.has(cloudSig.id)) continue;
-            cloudIds.add(cloudSig.id);
             const existing = prevMap.get(cloudSig.id);
             const mergedTpTargets =
               existing?.tpTargets && existing.tpTargets.length >= 8
                 ? existing.tpTargets.map((t, idx) =>
                     idx === 0 && cloudSig.signalStatus === 'TP HIT' && !t.hit
-                      ? { ...t, hit: true, hitTimestamp: Date.now() }
+                      ? { ...t, hit: true }
                       : t
                   )
                 : cloudSig.tpTargets;
@@ -1282,25 +1288,62 @@ export default function App() {
             nextRecords.push(normalized);
           }
 
-          for (const localSig of prev) {
-            if (cloudIds.has(localSig.id) || pendingDeletedIds.has(localSig.id)) continue;
-            if (pendingUpsertIds.has(localSig.id)) {
-              nextRecords.push(localSig);
-            } else if (!firestoreSyncedOnceRef.current && cloudSignals.length === 0 && fromCache) {
-              nextRecords.push(localSig);
-            }
-          }
-
-          const sorted = nextRecords
+          return nextRecords
             .sort((a, b) => b.createdAt - a.createdAt)
             .slice(0, 500);
-          savePersistedSignals(sorted);
-          return sorted;
         });
       }
     );
     return unsubscribe;
-  }, [firebaseAuthReady, firebaseUserEmail, firebaseEmailVerified]);
+  }, []);
+
+  // 2. Direct real-time `onSnapshot` subscription to shared global Firestore `/global_portfolio/summary`
+  // Ensures Portfolio Summary, Total Coins, 10%+ ROI, and Loss Coins stay 100% identical across Web Preview and Android APK.
+  useEffect(() => {
+    const unsubscribe = subscribeGlobalPortfolioSummary((summary) => {
+      setGlobalPortfolioSummary(summary);
+    });
+    return unsubscribe;
+  }, []);
+
+  // 3. Debounced publisher: keeps `/global_portfolio/summary` synchronized in Firestore whenever an email-verified user
+  // receives updated live signals or live TP1/SL price outcomes (skips no-op writes for quota efficiency).
+  const lastPortfolioSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseEmailVerified || !firestoreSyncedOnceRef.current) return;
+
+    const discoveredPriceMap: Record<string, number> = {};
+    for (const p of discoveredPairs) {
+      const liveMark =
+        p.markPrice || p.prices?.binance || p.prices?.bybit || p.prices?.okx || p.prices?.bitget || 0;
+      if (Number.isFinite(liveMark) && liveMark > 0) {
+        discoveredPriceMap[p.symbol.toUpperCase()] = liveMark;
+      }
+    }
+
+    const metrics = computeCanonicalPortfolioSummary(
+      signalCenterRecords,
+      rtStats.livePrices,
+      discoveredPriceMap
+    );
+    const sigKey = `${metrics.dateKey}|${metrics.totalCoins}|${metrics.gainers10Count}|${metrics.lossCount}|${metrics.totalSignalsAllTime}|${metrics.activeSignalsCount}|${metrics.tpHitCount}|${metrics.slHitCount}|${metrics.winRatePct}`;
+    if (sigKey === lastPortfolioSyncSigRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastPortfolioSyncSigRef.current = sigKey;
+      void syncGlobalPortfolioSummaryToFirestore(metrics).catch((err) => {
+        console.warn('Global portfolio summary sync skipped:', err instanceof Error ? err.message : err);
+      });
+    }, 1500);
+
+    return () => clearTimeout(timer);
+  }, [
+    firebaseAuthReady,
+    firebaseEmailVerified,
+    signalCenterRecords,
+    rtStats.livePrices,
+    discoveredPairs,
+  ]);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -1990,11 +2033,14 @@ export default function App() {
     };
   }, [autoScanEnabled]);
 
-  // Hydrate 24/7 Server-Side Autonomous Scanner signals into UI + Firestore & keep web bot warm
+  // Publish 24/7 Server-Side Autonomous Scanner signals into the shared global Firestore collection
+  // (only when authenticated) so Web Preview and Android APK always render the exact same Firestore onSnapshot state.
+  const syncedServerSignalIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let active = true;
 
     const syncServerSignals = async () => {
+      if (!firebaseEmailVerified) return;
       try {
         const res = await fetch('/api/scanner/signals', { cache: 'no-store' });
         if (!res.ok || !active) return;
@@ -2003,92 +2049,53 @@ export default function App() {
         if (serverSignals.length === 0 || !active) return;
 
         const pendingDeletedIds = getPendingDeletedIds();
-        const toPushCloud: CentralSignalRecord[] = [];
 
-        setSignalCenterRecords((prev) => {
-          const prevMap = new Map(prev.map((s) => [s.id, s]));
-          let changed = false;
-          const nextMap = new Map(prevMap);
+        for (const raw of serverSignals) {
+          const id = String(raw?.id || '').trim();
+          if (!id || pendingDeletedIds.has(id)) continue;
 
-          for (const raw of serverSignals) {
-            const id = String(raw?.id || '').trim();
-            if (!id || pendingDeletedIds.has(id)) continue;
+          const statusKey = `${id}:${raw?.signalStatus || 'ACTIVE'}`;
+          if (syncedServerSignalIdsRef.current.has(statusKey)) continue;
+          syncedServerSignalIdsRef.current.add(statusKey);
 
-            const existing = prevMap.get(id);
-            const entryVal = Number(raw.entryPrice) || 0;
-            const normalized = normalizeSignalRecord({
-              id,
-              symbol: String(raw.symbol || '').toUpperCase(),
-              exchange: String(raw.exchange || 'Binance Futures'),
-              direction: raw.direction === 'SHORT' ? 'SHORT' : 'LONG',
-              confidence: Number(raw.confidence) || 70,
-              entry: entryVal,
-              entryPrice: entryVal,
-              entryZone: entryVal > 0 ? `$${entryVal}` : '',
-              recommendedLeverage: Number(raw.recommendedLeverage) || 10,
-              marginMode: 'CROSS',
-              stopLoss: Number(raw.stopLoss) || 0,
-              originalStopLoss: Number(raw.originalStopLoss) || Number(raw.stopLoss) || 0,
-              slTrailedToBreakeven: Boolean(raw.slTrailedToBreakeven),
-              tp1: Number(raw.tp1) || 0,
-              tp2: Number(raw.tp2) || 0,
-              tp3: Number(raw.tp3) || 0,
-              tpTargets: [],
-              estimatedFeesUsdt: 0,
-              riskRewardRatio: String(raw.riskRewardRatio || '1:2.0'),
-              signalTier: raw.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-              signalStatus:
-                raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
-                  ? raw.signalStatus
-                  : 'ACTIVE',
-              telegramStatus:
-                raw.telegramStatus === 'SENT' || raw.telegramStatus === 'FAILED'
-                  ? raw.telegramStatus
-                  : 'PENDING',
-              source: 'AUTO_SCANNER',
-              timeframe: String(raw.timeframe || '15m'),
-              smcReason: String(raw.smcReason || '24/7 Server Bot Multi-Pillar Signal'),
-              formattedDhakaTime: String(raw.formattedDhakaTime || ''),
-              createdAt: Number(raw.createdAt) || Date.now(),
-            });
-
-            if (!existing) {
-              nextMap.set(id, normalized);
-              toPushCloud.push(normalized);
-              changed = true;
-            } else if (
-              existing.signalStatus === 'ACTIVE' &&
-              (normalized.signalStatus === 'TP HIT' || normalized.signalStatus === 'SL HIT')
-            ) {
-              const merged = normalizeSignalRecord({
-                ...existing,
-                signalStatus: normalized.signalStatus,
-                stopLoss: normalized.stopLoss,
-                slTrailedToBreakeven: normalized.slTrailedToBreakeven,
-                tpTargets: existing.tpTargets?.map((t, idx) =>
-                  idx === 0 && normalized.signalStatus === 'TP HIT'
-                    ? { ...t, hit: true }
-                    : t
-                ),
-              });
-              nextMap.set(id, merged);
-              toPushCloud.push(merged);
-              changed = true;
-            }
-          }
-
-          if (!changed) return prev;
-          const sorted = Array.from(nextMap.values())
-            .sort((a, b) => b.createdAt - a.createdAt)
-            .slice(0, 500);
-          savePersistedSignals(sorted);
-          return sorted;
-        });
-
-        if (toPushCloud.length > 0) {
-          queueMicrotask(() => {
-            toPushCloud.forEach((sig) => pushSignalToCloud(sig));
+          const entryVal = Number(raw.entryPrice) || 0;
+          const normalized = normalizeSignalRecord({
+            id,
+            symbol: String(raw.symbol || '').toUpperCase(),
+            exchange: String(raw.exchange || 'Binance Futures'),
+            direction: raw.direction === 'SHORT' ? 'SHORT' : 'LONG',
+            confidence: Number(raw.confidence) || 70,
+            entry: entryVal,
+            entryPrice: entryVal,
+            entryZone: entryVal > 0 ? `$${entryVal}` : '',
+            recommendedLeverage: Number(raw.recommendedLeverage) || 10,
+            marginMode: 'CROSS',
+            stopLoss: Number(raw.stopLoss) || 0,
+            originalStopLoss: Number(raw.originalStopLoss) || Number(raw.stopLoss) || 0,
+            slTrailedToBreakeven: Boolean(raw.slTrailedToBreakeven),
+            tp1: Number(raw.tp1) || 0,
+            tp2: Number(raw.tp2) || 0,
+            tp3: Number(raw.tp3) || 0,
+            tpTargets: [],
+            estimatedFeesUsdt: 0,
+            riskRewardRatio: String(raw.riskRewardRatio || '1:2.0'),
+            signalTier: raw.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+            signalStatus:
+              raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+                ? raw.signalStatus
+                : 'ACTIVE',
+            telegramStatus:
+              raw.telegramStatus === 'SENT' || raw.telegramStatus === 'FAILED'
+                ? raw.telegramStatus
+                : 'PENDING',
+            source: 'AUTO_SCANNER',
+            timeframe: String(raw.timeframe || '15m'),
+            smcReason: String(raw.smcReason || '24/7 Server Bot Multi-Pillar Signal'),
+            formattedDhakaTime: String(raw.formattedDhakaTime || ''),
+            createdAt: Number(raw.createdAt) || Date.now(),
           });
+
+          pushSignalToCloud(normalized);
         }
       } catch {
         // Server signals endpoint unreachable (e.g., offline APK); silent fallback
@@ -2118,7 +2125,7 @@ export default function App() {
       clearInterval(keepAliveTimer);
       document.removeEventListener('visibilitychange', handleVisibleSync);
     };
-  }, [pushSignalToCloud]);
+  }, [firebaseEmailVerified, pushSignalToCloud]);
 
   // Re-evaluate all in-memory buffers immediately when timeframe or Sniper mode toggles
   useEffect(() => {
@@ -5251,6 +5258,7 @@ export default function App() {
           onTriggerFullSweep={() => rtEngineRef.current?.triggerImmediateFullSweep()}
           signals={signalCenterRecords}
           livePrices={rtStats.livePrices}
+          globalPortfolioSummary={globalPortfolioSummary}
           onOpenPortfolioFilter={(filter) => {
             setPortfolioFilter(filter);
             setActiveTab('portfolio-overview');

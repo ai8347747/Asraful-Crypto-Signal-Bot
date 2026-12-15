@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -1256,7 +1257,7 @@ Rules:
     for (const fn of order) {
       const result = await fn();
       if (result) {
-        if (klinesCache.size > 1000) {
+        if (klinesCache.size > 300) {
           const firstKey = klinesCache.keys().next().value;
           if (firstKey) klinesCache.delete(firstKey);
         }
@@ -1438,7 +1439,7 @@ Rules:
       for (const fn of ordered) {
         const result = await fn();
         if (result) {
-          if (klinesCache.size > 1000) {
+          if (klinesCache.size > 300) {
             const firstKey = klinesCache.keys().next().value;
             if (firstKey) klinesCache.delete(firstKey);
           }
@@ -2058,7 +2059,7 @@ Rules:
   };
 
   // Background 24/7 Telegram Queue Dispatcher Loop (runs alongside Server247ScannerWorker)
-  setInterval(async () => {
+  const telegramQueueTimer = setInterval(async () => {
     try {
       for (const item of telegramQueue) {
         if (item.status === 'PENDING') {
@@ -2251,30 +2252,81 @@ Rules:
     });
   });
 
+  app.get('/healthz', (_req, res) => {
+    res.status(200).send('ok');
+  });
+
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found' });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.resolve(distDir, 'index.html');
+  const isDevMode =
+    process.env.NODE_ENV === 'development' ||
+    process.env.npm_lifecycle_event === 'dev' ||
+    !fs.existsSync(distIndexPath);
+
+  let viteServer: { close: () => Promise<void> } | null = null;
+  if (isDevMode) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    app.use(
+      express.static(distDir, {
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('firebase-messaging-sw.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(distIndexPath);
     });
   }
 
   const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on port ${PORT}`);
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on port ${PORT} (${isDevMode ? 'development' : 'production'})`);
     // Start 24/7 autonomous market scanner after Express binds PORT
     serverScanner.start();
   });
+
+  // Clean SIGTERM/SIGINT shutdown so Cloud Run deployments & rollouts complete immediately
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down cleanly...`);
+    serverScanner.stop();
+    clearInterval(telegramQueueTimer);
+    const forceTimer = setTimeout(() => process.exit(0), 3000);
+    forceTimer.unref();
+    httpServer.close(async () => {
+      if (viteServer) {
+        await viteServer.close().catch(() => {});
+      }
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer();

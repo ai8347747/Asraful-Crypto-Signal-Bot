@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
+import { getCanonicalBstDayBounds } from '../services/globalPortfolioSync';
 
 export type PortfolioFilterMode = 'all' | 'today_all' | 'today_gainers_10' | 'today_loss';
 
@@ -221,10 +222,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     }
   }, [signalSymbols]);
 
-  // Classify today's signals for filter bar & summary sync
+  // Classify today's signals using canonical BST (UTC+6) day boundary so Web Preview & Android APK match 100%
   const filterStats = useMemo(() => {
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const { dayStartMs: todayStart } = getCanonicalBstDayBounds();
     const todaySignals: CentralSignalRecord[] = [];
     const todayGainers10: CentralSignalRecord[] = [];
     const todayLoss: CentralSignalRecord[] = [];

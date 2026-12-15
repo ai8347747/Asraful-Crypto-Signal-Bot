@@ -292,19 +292,19 @@ export interface TechnicalConfluenceReport {
 }
 
 export const MIN_CLOSED_CANDLES = 200;
-export const MAX_ALLOWED_ENTROPY_PCT = 82;
-export const ADAPTIVE_MIN_ADX = 18;
-export const MAX_ALLOWED_CHOP = 61.5;
-export const MIN_CORE_PILLARS_HIGH_PROB = 4;
+export const MAX_ALLOWED_ENTROPY_PCT = 74;
+export const ADAPTIVE_MIN_ADX = 22;
+export const MAX_ALLOWED_CHOP = 56;
+export const MIN_CORE_PILLARS_HIGH_PROB = 5;
 export const MIN_CORE_PILLARS_SNIPER = 5;
 export const MIN_CORE_PILLARS = MIN_CORE_PILLARS_HIGH_PROB;
-export const MIN_PRO_SCORE_HIGH_PROB = 66;
+export const MIN_PRO_SCORE_HIGH_PROB = 74;
 export const MIN_PRO_SCORE_STANDARD = MIN_PRO_SCORE_HIGH_PROB;
-export const MIN_PRO_SCORE_SNIPER = 75;
-export const HIGH_PROB_VOLUME_SPIKE_RATIO = 1.4;
-export const MIN_SIGNAL_VOLUME_RATIO = 1.05;
-export const MIN_RSI_SHORT_STANDARD = 30;
-export const MIN_RSI_SHORT_EXTREME_VOL = 1.5;
+export const MIN_PRO_SCORE_SNIPER = 80;
+export const HIGH_PROB_VOLUME_SPIKE_RATIO = 1.6;
+export const MIN_SIGNAL_VOLUME_RATIO = 1.25;
+export const MIN_RSI_SHORT_STANDARD = 36;
+export const MIN_RSI_SHORT_EXTREME_VOL = 1.8;
 
 /**
  * Hard anti-contradiction & high-entropy safety gate.
@@ -446,40 +446,37 @@ export function validateHardTechnicalGate(
     failures.push(`Choppiness ${chop14.toFixed(1)} > ${MAX_ALLOWED_CHOP} (Chop Blocked)`);
   }
 
-  // Directional DI check (relaxed for High-Probability oversold bounce / resistance rejection setups)
-  const isOversoldBounceLong = dir === 'LONG' && report.rsi14 <= 38;
-  const isOverboughtRejectShort = dir === 'SHORT' && report.rsi14 >= 62;
-  if (isSniper && !isOversoldBounceLong && !isOverboughtRejectShort) {
-    if (dir === 'LONG' && report.diPlus14 <= report.diMinus14) {
-      failures.push(`DI- (${report.diMinus14.toFixed(1)}) ≥ DI+ (${report.diPlus14.toFixed(1)}) blocks LONG`);
-    } else if (dir === 'SHORT' && report.diMinus14 <= report.diPlus14) {
-      failures.push(`DI+ (${report.diPlus14.toFixed(1)}) ≥ DI- (${report.diMinus14.toFixed(1)}) blocks SHORT`);
-    }
+  // Directional DI check (never fight directional momentum)
+  if (dir === 'LONG' && report.diPlus14 <= report.diMinus14) {
+    failures.push(`DI- (${report.diMinus14.toFixed(1)}) ≥ DI+ (${report.diPlus14.toFixed(1)}) blocks LONG`);
+  } else if (dir === 'SHORT' && report.diMinus14 <= report.diPlus14) {
+    failures.push(`DI+ (${report.diPlus14.toFixed(1)}) ≥ DI- (${report.diMinus14.toFixed(1)}) blocks SHORT`);
   }
 
-  // RSI Extreme Exhaustion Guard:
-  const tf1hBear = adv?.htfAlignment?.tf1hBias === 'BEAR';
-  const oversoldShortConfirmed = report.volumeRatio > MIN_RSI_SHORT_EXTREME_VOL && tf1hBear;
-  if (dir === 'LONG' && (!Number.isFinite(report.rsi14) || report.rsi14 > 74)) {
-    failures.push(`RSI ${report.rsi14.toFixed(1)} > 74 (Overbought Exhaustion)`);
-  } else if (dir === 'SHORT' && (!Number.isFinite(report.rsi14) || (report.rsi14 < 26 && !oversoldShortConfirmed))) {
-    failures.push(
-      `RSI ${report.rsi14.toFixed(1)} < 26 Oversold Blocked SHORT`
-    );
+  // Strict Anti-Chase RSI Sweet-Spot Guard (eliminates buying overbought tops & shorting oversold bottoms)
+  if (dir === 'LONG' && (!Number.isFinite(report.rsi14) || report.rsi14 > 66 || report.rsi14 < 45)) {
+    failures.push(`RSI ${Number.isFinite(report.rsi14) ? report.rsi14.toFixed(1) : 'N/A'} outside LONG profit zone (45–66)`);
+  } else if (dir === 'SHORT' && (!Number.isFinite(report.rsi14) || report.rsi14 < 34 || report.rsi14 > 55)) {
+    failures.push(`RSI ${Number.isFinite(report.rsi14) ? report.rsi14.toFixed(1) : 'N/A'} outside SHORT profit zone (34–55)`);
+  }
+
+  // Block late parabolic exhaustion spikes (ADX > 54)
+  if (Number.isFinite(report.adx14) && report.adx14 > 54) {
+    failures.push(`ADX ${report.adx14.toFixed(1)} > 54 (Late Blow-Off Exhaustion Blocked)`);
   }
 
   if (adv) {
-    // SNIPER requires multi-timeframe trend alignment; HIGH_PROBABILITY executes independently on 15m/1H/4H
-    if (isSniper) {
-      const tf1h = adv.htfAlignment.tf1hBias;
-      const tf4h = adv.htfAlignment.tf4hBias;
-      if (tf1h !== 'UNAVAILABLE') {
-        if (dir === 'LONG' && tf1h === 'BEAR') {
-          failures.push(`HTF 1H Trend is BEAR (blocks Sniper LONG)`);
-        } else if (dir === 'SHORT' && tf1h === 'BULL') {
-          failures.push(`HTF 1H Trend is BULL (blocks Sniper SHORT)`);
-        }
+    // Enforce strict 1H HTF alignment on ALL tiers (never trade against the 1H institutional trend)
+    const tf1h = adv.htfAlignment.tf1hBias;
+    const tf4h = adv.htfAlignment.tf4hBias;
+    if (tf1h !== 'UNAVAILABLE') {
+      if (dir === 'LONG' && tf1h === 'BEAR') {
+        failures.push('HTF 1H Trend is BEAR (blocks counter-trend LONG)');
+      } else if (dir === 'SHORT' && tf1h === 'BULL') {
+        failures.push('HTF 1H Trend is BULL (blocks counter-trend SHORT)');
       }
+    }
+    if (isSniper) {
       if (tf4h !== 'UNAVAILABLE') {
         if (dir === 'LONG' && tf4h === 'BEAR') {
           failures.push('HTF 4H Trend is BEAR (blocks Sniper LONG)');

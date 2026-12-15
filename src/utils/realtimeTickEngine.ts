@@ -1179,6 +1179,15 @@ export class RealtimeTickEngine {
       if (isBlockedNonCryptoSymbol(baseSignal.symbol) || !isVerifiedCryptoPair(baseSignal.symbol)) {
         return;
       }
+      // Liquidity floor: skip thin/illiquid altcoins prone to stop-hunt wicks (< $15M 24h volume)
+      if (
+        pairMeta &&
+        Number.isFinite(pairMeta.quoteVolume24h) &&
+        pairMeta.quoteVolume24h > 0 &&
+        pairMeta.quoteVolume24h < 15_000_000
+      ) {
+        return;
+      }
 
       // 1. Unbypassable Tier-Aware Hard-Gate Technical Validation
       if (!technicalReport || !technicalReport.qualified) {
@@ -1291,10 +1300,10 @@ export class RealtimeTickEngine {
         return;
       }
 
-      // Reject stale/mismatched candles if close price diverges >5% from live verified ticker
+      // Anti-chase & anti-slippage guard: reject if live price already moved >0.75% away from confirmed candle close
       if (
         enrichedReport.closePrice > 0 &&
-        Math.abs(verifiedTicker.price - enrichedReport.closePrice) / verifiedTicker.price > 0.05
+        Math.abs(verifiedTicker.price - enrichedReport.closePrice) / verifiedTicker.price > 0.0075
       ) {
         return;
       }
@@ -1345,8 +1354,19 @@ export class RealtimeTickEngine {
         orderflowReport,
       });
 
-      // Strict Real-Time Anti-Slippage, Confirmed Entry Zone & Structural Risk Guard
+      // Strict Real-Time Anti-Slippage, Confirmed Entry Zone & Positive Expectancy Risk Guard
       if (!vip.antiSlippageValid || vip.setupStatus === 'WAIT FOR RETEST / CLOSE') {
+        return;
+      }
+      const slMovePct =
+        vip.entryPrice > 0 ? (Math.abs(vip.entryPrice - vip.stopLoss) / vip.entryPrice) * 100 : 99;
+      const tp1Price = vip.tpTargets[0]?.price ?? 0;
+      const tp1MovePct =
+        vip.entryPrice > 0 && tp1Price > 0
+          ? (Math.abs(tp1Price - vip.entryPrice) / vip.entryPrice) * 100
+          : 0;
+      const tp1RrRatio = slMovePct > 0 ? tp1MovePct / slMovePct : 0;
+      if (slMovePct > 2.8 || tp1RrRatio < 1.2) {
         return;
       }
 
@@ -1357,7 +1377,7 @@ export class RealtimeTickEngine {
         signalTier: finalTier,
         signalTierLabel:
           enrichedReport.signalTierLabel ||
-          (finalTier === 'SNIPER' ? '⚡ SNIPER (5/6+ MTF)' : '🎯 HIGH-PROB (66%+)'),
+          (finalTier === 'SNIPER' ? '⚡ SNIPER (5/6+ MTF)' : '🎯 HIGH-PROB (74%+ MTF)'),
         createdAt: exactTriggerMs,
         formattedDhakaTime: dhaka.formatted,
         source: 'AUTO_SCANNER',
