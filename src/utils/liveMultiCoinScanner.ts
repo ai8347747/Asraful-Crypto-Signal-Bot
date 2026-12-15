@@ -32,6 +32,12 @@ import {
   isBlockedNonCryptoSymbol,
   isVerifiedCryptoPair,
 } from '../services/multiExchangeFeed';
+import {
+  checkBtcShockCooldown,
+  enforceConcurrentPositionCap,
+  getAdjustedMinConfluence,
+  passesLiquidityFilter,
+} from './institutionalPortfolioRisk';
 import { evaluateNewsMacroGate, getCachedNewsSentinelSnapshot } from '../services/freeNewsEngine';
 import {
   analyzeOrderflowFootprint,
@@ -423,7 +429,8 @@ export async function runLiveMultiCoinScan(
   accountBalance = 10000,
   riskPercent = 2
 ): Promise<MultiCoinScanReport> {
-  const thresholdUsed = sniperMode ? MIN_PRO_SCORE_SNIPER : MIN_PRO_SCORE_HIGH_PROB;
+  const baseThreshold = sniperMode ? MIN_PRO_SCORE_SNIPER : MIN_PRO_SCORE_HIGH_PROB;
+  const thresholdUsed = getAdjustedMinConfluence(baseThreshold);
   let usedFallbackData = false;
 
   // Fetch live BTCUSDT 15m & 1h context once for the BTC Correlation & Dominance Guard
@@ -434,6 +441,26 @@ export async function runLiveMultiCoinScan(
   const btcCandles15m = btc15mRes.candles;
   const btcCandles1h = btc1hRes.candles;
   const btcDominancePct = getCachedNewsSentinelSnapshot()?.globalMarket?.btcDominancePct ?? null;
+
+  // Macro Volatility Circuit Breaker Check (BTC Shock Cooldown)
+  const shockCheck = checkBtcShockCooldown(btcCandles15m);
+  if (shockCheck.isCooldownActive) {
+    const scannedAt = Date.now();
+    const dhaka = formatDhakaTimestamp(scannedAt);
+    return {
+      scannedAt,
+      scannedAtShortDhaka: dhaka.shortTimeStr,
+      scannedAtFullDhaka: dhaka.formatted,
+      timeframe: timeframe || '15m+1h+4h',
+      pairsScanned: 0,
+      thresholdUsed,
+      sniperMode,
+      highestPair: { symbol: 'BTCUSDT', confidence: 0, direction: 'WAIT' },
+      qualifiedSignals: [],
+      allEvaluations: [],
+      usedFallbackData: false,
+    };
+  }
 
   const evalBatches = await Promise.all(
     TRACKED_SCAN_PAIRS.map(async (pair) => {
@@ -548,9 +575,12 @@ export async function runLiveMultiCoinScan(
   const evaluations = evalBatches.flat();
   const sortedByConf = [...evaluations].sort((a, b) => b.confidence - a.confidence);
   const top = sortedByConf[0] || { symbol: 'BTCUSDT', confidence: 0, direction: 'WAIT' as const };
-  const qualifiedSignals = sortedByConf
+  const rawQualified = sortedByConf
     .filter((e) => e.qualified && e.signal)
     .map((e) => e.signal as CentralSignalRecord);
+
+  // Cap maximum simultaneous active signals to 5 highest-conviction setups
+  const qualifiedSignals = enforceConcurrentPositionCap(rawQualified);
 
   const scannedAt = Date.now();
   const dhaka = formatDhakaTimestamp(scannedAt);

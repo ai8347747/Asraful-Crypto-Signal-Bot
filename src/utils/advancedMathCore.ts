@@ -270,3 +270,127 @@ export function computeBayesianAdaptiveMultiplier(params: {
   const adaptiveMultiplier = Math.max(0.6, Math.min(1.8, (posteriorWinRate / 0.65) / Math.max(0.7, volatilityRegimeFactor)));
   return Number(adaptiveMultiplier.toFixed(2));
 }
+
+// ============================================================================
+// 5. Ehlers Super Smoother Noise Filter
+// ============================================================================
+export function computeEhlersSuperSmoother(prices: number[]): number[] {
+  const n = prices.length;
+  if (n < 3) return [...prices];
+  const filtered = new Array(n).fill(0);
+  const pi = Math.PI;
+  const sqrt2 = Math.sqrt(2);
+  const angle = (sqrt2 * pi) / 10;
+  const a = Math.exp(-angle);
+  const c2 = 2 * a * Math.cos((sqrt2 * pi) / 10);
+  const c3 = -a * a;
+  const c1 = 1 - c2 - c3;
+
+  filtered[0] = prices[0];
+  filtered[1] = prices[1];
+  for (let i = 2; i < n; i++) {
+    filtered[i] =
+      (c1 * (prices[i] + prices[i - 1])) / 2 +
+      c2 * filtered[i - 1] +
+      c3 * filtered[i - 2];
+  }
+  return filtered;
+}
+
+// ============================================================================
+// 6. Volume-Weighted Indicator Sensitivity
+// ============================================================================
+export function computeVolumeWeightedSensitivity(
+  values: number[],
+  volumes: number[],
+  smaVolumes: number[]
+): number[] {
+  return values.map((val, i) => {
+    const vol = volumes[i] ?? 1;
+    const smaVol = smaVolumes[i] ?? vol;
+    const relVol = smaVol > 0 ? vol / smaVol : 1;
+    const weight = Math.max(0.5, Math.min(2.0, relVol));
+    return val * weight;
+  });
+}
+
+// ============================================================================
+// 7. Hurst Exponent Regime-Gated Voting
+// ============================================================================
+export interface HurstRegimeResult {
+  hurst: number;
+  regime: 'TRENDING' | 'RANGING' | 'NEUTRAL';
+  muteMeanReversion: boolean;
+  muteTrendFollowers: boolean;
+}
+
+export function computeHurstExponentRegimeGate(prices: number[]): HurstRegimeResult {
+  const n = prices.length;
+  if (n < 30) {
+    return { hurst: 0.5, regime: 'NEUTRAL', muteMeanReversion: false, muteTrendFollowers: false };
+  }
+  const logPrices = prices.map((p) => Math.log(Math.max(1e-9, p)));
+  const rets: number[] = [];
+  for (let i = 1; i < n; i++) rets.push(logPrices[i] - logPrices[i - 1]);
+
+  const meanRet = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const dev = rets.map((r) => r - meanRet);
+  let cumSum = 0;
+  const cumDev = dev.map((d) => {
+    cumSum += d;
+    return cumSum;
+  });
+  const maxDev = Math.max(...cumDev);
+  const minDev = Math.min(...cumDev);
+  const R = Math.max(1e-9, maxDev - minDev);
+  const variance = dev.reduce((acc, d) => acc + d * d, 0) / dev.length;
+  const S = Math.max(1e-9, Math.sqrt(variance));
+  const rs = R / S;
+  const hurst = Math.max(0.1, Math.min(0.95, Math.log(rs) / Math.log(n)));
+
+  const muteMeanReversion = hurst > 0.55;
+  const muteTrendFollowers = hurst < 0.45;
+  const regime = hurst > 0.55 ? 'TRENDING' : hurst < 0.45 ? 'RANGING' : 'NEUTRAL';
+
+  return { hurst: Number(hurst.toFixed(2)), regime, muteMeanReversion, muteTrendFollowers };
+}
+
+// ============================================================================
+// 8. Linear Regression Slope Divergence Guard
+// ============================================================================
+export function computeLinearRegressionSlopeDivergence(
+  prices: number[],
+  oscillatorSeries: number[]
+): 'BULLISH' | 'BEARISH' | 'DIVERGENCE_WARNING' {
+  const n = Math.min(prices.length, oscillatorSeries.length);
+  if (n < 10) return 'BULLISH';
+  const pSub = prices.slice(-10);
+  const oSub = oscillatorSeries.slice(-10);
+
+  let sumX = 0,
+    sumPY = 0,
+    sumOY = 0,
+    sumX2 = 0;
+  for (let i = 0; i < 10; i++) {
+    sumX += i;
+    sumPY += i * pSub[i];
+    sumOY += i * oSub[i];
+    sumX2 += i * i;
+  }
+  const pSlope = (10 * sumPY - sumX * pSub.reduce((a, b) => a + b, 0)) / (10 * sumX2 - sumX * sumX);
+  const oSlope = (10 * sumOY - sumX * oSub.reduce((a, b) => a + b, 0)) / (10 * sumX2 - sumX * sumX);
+
+  if (pSlope > 0 && oSlope < 0) return 'DIVERGENCE_WARNING';
+  if (pSlope < 0 && oSlope > 0) return 'DIVERGENCE_WARNING';
+  return pSlope >= 0 ? 'BULLISH' : 'BEARISH';
+}
+
+// ============================================================================
+// 9. Confidence Calibration (Anti-Overconfidence Sigmoid)
+// ============================================================================
+export function applySigmoidConfidenceCalibration(rawScore: number): number {
+  const normalized = (rawScore - 50) / 10;
+  const calibrated = 100 / (1 + Math.exp(-normalized * 0.6));
+  return Math.max(45, Math.min(94, Math.round(calibrated)));
+}
+
