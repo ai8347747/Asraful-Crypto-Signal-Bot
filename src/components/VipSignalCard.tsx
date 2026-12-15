@@ -9,10 +9,12 @@ import {
 } from '../utils/signalCenterStore';
 import { formatPlainVipSignal } from '../utils/telegramNotifier';
 import { evaluateNewsMacroGate } from '../services/freeNewsEngine';
+import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
 
 interface VipSignalCardProps {
   signal: CentralSignalRecord;
   isLatest?: boolean;
+  orderflowAlert?: ActiveTradeOrderflowAlert;
   onSelect?: (signal: CentralSignalRecord) => void;
   onResendTelegram?: (signal: CentralSignalRecord) => void;
   onOpenSlFailureAnalysis?: (signal: CentralSignalRecord) => void;
@@ -21,6 +23,7 @@ interface VipSignalCardProps {
 export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   signal: rawSignal,
   isLatest = false,
+  orderflowAlert,
   onSelect,
   onResendTelegram,
   onOpenSlFailureAnalysis,
@@ -134,6 +137,42 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
           <span className="text-emerald-400 font-semibold">{rel}</span>
         </div>
       </div>
+
+      {/* Live VPIN & CVD-Flip Emergency Reversal Warning Banner (Active Trades) */}
+      {orderflowAlert &&
+        orderflowAlert.triggered &&
+        (sig.signalStatus === 'ACTIVE' || sig.signalStatus === 'QUALIFIED') && (
+          <div
+            className={`rounded-xl border px-3 py-2 space-y-1 ${
+              orderflowAlert.severity === 'CRITICAL'
+                ? 'bg-rose-950/65 border-rose-500/60 text-rose-100'
+                : 'bg-amber-950/50 border-amber-500/50 text-amber-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 font-extrabold text-[11px] uppercase tracking-wide">
+                <ShieldAlert
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    orderflowAlert.severity === 'CRITICAL' ? 'text-rose-400' : 'text-amber-400'
+                  }`}
+                />
+                <span>{orderflowAlert.headline}</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[10px] font-bold tabular-nums">
+                <span className="px-1.5 py-0.5 rounded bg-black/35 border border-rose-500/40 text-rose-200">
+                  CVD {orderflowAlert.cvdDeltaPct >= 0 ? '+' : ''}
+                  {orderflowAlert.cvdDeltaPct.toFixed(1)}%
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-black/35 border border-amber-500/40 text-amber-200">
+                  VPIN {orderflowAlert.vpinPct.toFixed(1)}%
+                </span>
+              </div>
+            </div>
+            <p className="text-[10px] text-slate-200/95 leading-snug">
+              {orderflowAlert.reasons.join(' • ')} — consider early exit before SL.
+            </p>
+          </div>
+        )}
 
       {/* Primary Trade Spec Block: Universal Coin, Exchange Badges, Direction, Leverage, Entry, Stoploss */}
       <div className="space-y-2 bg-[#12161F] border border-slate-800/90 rounded-xl p-3">

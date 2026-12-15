@@ -16,6 +16,7 @@ import {
 import { CentralSignalRecord, formatDhakaTimestamp, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import { getCanonicalBstDayBounds } from '../services/globalPortfolioSync';
+import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
 
 export type PortfolioFilterMode = 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'entry_hit';
 
@@ -23,6 +24,7 @@ export interface PortfolioSignalsChartPanelProps {
   signals: CentralSignalRecord[];
   discoveredPairs: DiscoveredPair[];
   livePrices?: Record<string, number>;
+  orderflowAlerts?: Record<string, ActiveTradeOrderflowAlert>;
   activeFilter?: PortfolioFilterMode;
   onFilterChange?: (filter: PortfolioFilterMode) => void;
   onSelectSignalDetail: (sig: CentralSignalRecord) => void;
@@ -253,6 +255,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   signals,
   discoveredPairs,
   livePrices = EMPTY_LIVE_PRICES,
+  orderflowAlerts,
   activeFilter,
   onFilterChange,
   onSelectSignalDetail,
@@ -1021,6 +1024,78 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     </div>
                   </div>
                 )}
+
+                {/* VPIN & CVD-Flip Emergency Reversal Alert (Active Open Trades Only) */}
+                {(() => {
+                  const ofAlert = orderflowAlerts?.[sig.id];
+                  const isStillOpen =
+                    !slHit &&
+                    sig.signalStatus !== 'SL HIT' &&
+                    sig.signalStatus !== 'COMPLETED' &&
+                    sig.signalStatus !== 'EXPIRED';
+                  if (!isStillOpen || !ofAlert || !ofAlert.triggered) return null;
+                  const isCrit = ofAlert.severity === 'CRITICAL';
+                  return (
+                    <div
+                      className={`rounded-2xl border px-3.5 py-2.5 space-y-1.5 ${
+                        isCrit
+                          ? 'bg-gradient-to-r from-rose-950/70 via-rose-950/45 to-amber-950/45 border-rose-500/60 shadow-[0_0_20px_rgba(244,63,94,0.18)]'
+                          : 'bg-gradient-to-r from-amber-950/55 via-amber-950/35 to-rose-950/35 border-amber-500/50'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full animate-pulse shrink-0 ${
+                              isCrit ? 'bg-rose-400' : 'bg-amber-400'
+                            }`}
+                          />
+                          <ShieldAlert
+                            className={`w-4 h-4 shrink-0 ${
+                              isCrit ? 'text-rose-400' : 'text-amber-400'
+                            }`}
+                          />
+                          <span
+                            className={`text-xs font-extrabold tracking-wide uppercase ${
+                              isCrit ? 'text-rose-200' : 'text-amber-200'
+                            }`}
+                          >
+                            {ofAlert.headline}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 font-mono text-[10px] tabular-nums shrink-0">
+                          <span
+                            className={`px-2 py-0.5 rounded-md border font-bold ${
+                              ofAlert.cvdTriggered
+                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-200'
+                                : 'bg-slate-900/80 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            CVD {ofAlert.cvdDeltaPct >= 0 ? '+' : ''}
+                            {ofAlert.cvdDeltaPct.toFixed(1)}%
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border font-bold ${
+                              ofAlert.vpinTriggered
+                                ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                                : 'bg-slate-900/80 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            VPIN {ofAlert.vpinPct.toFixed(1)}%
+                          </span>
+                        </div>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-200/95 leading-snug">
+                        {ofAlert.reasons.join(' • ')}
+                      </div>
+                      <div className="text-[10px] font-mono text-amber-300/90">
+                        {isLong
+                          ? 'Aggressive selling orderflow detected — consider early exit or tightening SL before invalidation.'
+                          : 'Aggressive buying orderflow detected — consider early exit or tightening SL before squeeze hits stop.'}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Inner Live Price & Exact ROI / PnL Panel */}
                 <div className="rounded-2xl bg-[#070B14] border border-slate-800/90 p-4 space-y-3">

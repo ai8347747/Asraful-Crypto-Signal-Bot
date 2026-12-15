@@ -1379,6 +1379,8 @@ export class RealtimeTickEngine {
         allIndicators: rtEvaluatedAtEntry,
         enabledMap: rtEnabledMap,
         direction: baseSignal.direction,
+        symbol: baseSignal.symbol,
+        atrPct: enrichedReport.atrPct,
       });
       if (!rtToggleGate.allowed) {
         return;

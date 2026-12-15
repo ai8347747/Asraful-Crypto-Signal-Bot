@@ -727,6 +727,8 @@ export async function scanMarketPoolForCandidates(params: {
             allIndicators: evaluatedAtCand,
             enabledMap,
             direction: tech.direction,
+            symbol: pair.symbol,
+            atrPct: tech.atrPct,
           });
           if (toggleGate.allowed) {
             qualifiedCandidates.push(item);

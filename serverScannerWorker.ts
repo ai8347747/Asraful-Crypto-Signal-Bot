@@ -264,7 +264,17 @@ function calcAtrAndAdx(candles: RawCandle[], period = 14) {
   return { atr14: atr, adx14, plusDi: lastPlusDi, minusDi: lastMinusDi };
 }
 
-function analyzeCandles(candles: RawCandle[]) {
+function isHighBetaServerSymbol(symbol?: string): boolean {
+  if (!symbol) return false;
+  const base = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/(USDT|USDC|PERP|USD)$/i, '');
+  if (!base) return false;
+  if (/^(1000|10000|1000000|1M)[A-Z0-9]{2,}$/.test(base)) return true;
+  return /(FARTCOIN|PEPE|BANANAS31|SHIB|BONK|FLOKI|WIF|DOGE|POPCAT|BRETT|MEW|BOME|NEIRO|PNUT|MOODENG|GOAT|TURBO|MEME|TRUMP|PENGU|SPX|AI16Z|VINE|PIPPIN)/.test(
+    base
+  );
+}
+
+function analyzeCandles(candles: RawCandle[], symbol?: string) {
   if (!candles || candles.length < 65) return null;
   const closed = candles.slice(0, -1);
   const closes = closed.map((c) => c.close);
@@ -358,14 +368,37 @@ function analyzeCandles(candles: RawCandle[]) {
   const direction: 'LONG' | 'SHORT' = bullCount >= bearCount ? 'LONG' : 'SHORT';
   const passedCount = direction === 'LONG' ? bullCount : bearCount;
 
+  const atrPct = last.close > 0 ? (atr14 / last.close) * 100 : 0;
+  const isHighBeta = isHighBetaServerSymbol(symbol) || atrPct > 1.2;
+  const leadingMult = isHighBeta ? 2.0 : 1.0;
+  const laggingMult = isHighBeta ? 0.5 : 1.0;
+
+  // Compute live 10-bar CVD % for leading orderflow confirmation
+  let netDelta10 = 0;
+  let totVol10 = 0;
+  for (let i = Math.max(0, n - 10); i < n; i++) {
+    const c = closed[i];
+    const rng = Math.max(1e-9, c.high - c.low);
+    const buyRatio = Math.max(0.05, Math.min(0.95, (c.close - c.low) / rng));
+    netDelta10 += c.volume * (2 * buyRatio - 1);
+    totVol10 += c.volume;
+  }
+  const cvdDeltaPct = totVol10 > 0 ? (netDelta10 / totVol10) * 100 : 0;
+  const cvdAligned = direction === 'LONG' ? cvdDeltaPct > 5 : cvdDeltaPct < -5;
+  const cvdOpposing = direction === 'LONG' ? cvdDeltaPct < -10 : cvdDeltaPct > 10;
+
   const baseScore = (passedCount / 6) * 74;
   const adxBonus = adx14 >= 22 && adx14 <= 48 ? Math.min(10, (adx14 - 20) * 0.5) : 0;
   const volBonus = Math.min(10, Math.max(0, (volumeRatio - 1.1) * 9));
+  const cvdOrderflowBonus = cvdAligned ? 4 * leadingMult : cvdOpposing ? -6 * leadingMult : 0;
   const trendAlignBonus =
-    direction === 'LONG'
+    (direction === 'LONG'
       ? last.close > e200 && e50 >= e200 ? 6 : 0
-      : last.close < e200 && e50 <= e200 ? 6 : 0;
-  const confidence = Math.min(96, Math.round(baseScore + adxBonus + volBonus + trendAlignBonus));
+      : last.close < e200 && e50 <= e200 ? 6 : 0) * laggingMult;
+  const confidence = Math.max(
+    10,
+    Math.min(96, Math.round(baseScore + adxBonus + volBonus + cvdOrderflowBonus + trendAlignBonus))
+  );
 
   // Pro Anti-Chop & Anti-Chase Metrics: CHOP(14), Z-Score(20), and HMA(21) slope
   let choppiness14 = 48;
@@ -1195,8 +1228,8 @@ export class Server247ScannerWorker {
               fetchCandles(pair.symbol, '15m'),
               fetchCandles(pair.symbol, '1h'),
             ]);
-            const eval15 = analyzeCandles(c15);
-            const eval1h = analyzeCandles(c1h);
+            const eval15 = analyzeCandles(c15, pair.symbol);
+            const eval1h = analyzeCandles(c1h, pair.symbol);
             if (!eval15 && !eval1h) return;
             evaluatedCount += 1;
 

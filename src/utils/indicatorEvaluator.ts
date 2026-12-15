@@ -25,6 +25,11 @@ import { computeProIndicators, ProIndicatorsSnapshot } from './proIndicators';
 import { evaluateFreeCryptoAgentCouncil, FreeAgentCouncilVerdict } from './freeCryptoAgentCouncil';
 import { FreeCryptoProIntel, getCachedFreeProIntel } from '../services/freeCryptoIntelApi';
 import { NewsSentinelSnapshot, getCachedNewsSentinelSnapshot } from '../services/freeNewsEngine';
+import {
+  HighBetaWeightingProfile,
+  detectHighBetaProfile,
+  getDynamicIndicatorWeightMultiplier,
+} from './highBetaWeighting';
 
 export type IndicatorCategoryName =
   | 'Trend & Moving Averages'
@@ -87,6 +92,7 @@ export interface IndicatorAggregateResult {
   hasSqueeze: boolean;
   categorySummary: CategoryConsensus[];
   topDrivers: EvaluatedIndicatorItem[];
+  highBetaProfile?: HighBetaWeightingProfile;
 }
 
 export interface ScannedCoinRawBundle {
@@ -694,16 +700,39 @@ export function buildEvaluatedIndicatorItems(params: {
 
 export function aggregateIndicatorsWithEnabledMap(
   allIndicators: EvaluatedIndicatorItem[],
-  enabledMap: Record<string, boolean>
+  enabledMap: Record<string, boolean>,
+  dynamicContext?: { symbol?: string | null; atrPct?: number | null }
 ): {
   enabledIndicators: EvaluatedIndicatorItem[];
   aggregate: IndicatorAggregateResult;
 } {
   const enabledIndicators = allIndicators.filter((item) => isIndicatorEnabled(enabledMap, item.id));
   const savedConfigs = loadAllIndicatorConfigs();
+
+  // Resolve 15M ATR % from explicit context or directly from the live ATR indicator item
+  let resolvedAtrPct =
+    typeof dynamicContext?.atrPct === 'number' && Number.isFinite(dynamicContext.atrPct)
+      ? dynamicContext.atrPct
+      : null;
+  if (resolvedAtrPct === null) {
+    const atrItem = allIndicators.find((i) => i.id === 'atr_sizing');
+    const atrMatch = atrItem?.badge.match(/([\d.]+)%\s*ATR/i);
+    if (atrMatch) {
+      const parsed = parseFloat(atrMatch[1]);
+      if (Number.isFinite(parsed)) resolvedAtrPct = parsed;
+    }
+  }
+
+  const highBetaProfile = detectHighBetaProfile({
+    symbol: dynamicContext?.symbol,
+    atr15mPct: resolvedAtrPct,
+  });
+
   const weightOf = (id: string): number => {
     const w = savedConfigs[id]?.voteWeight;
-    return typeof w === 'number' && Number.isFinite(w) ? Math.max(1, Math.min(5, Math.round(w))) : 1;
+    const baseWeight = typeof w === 'number' && Number.isFinite(w) ? Math.max(1, Math.min(5, Math.round(w))) : 1;
+    const dynMult = getDynamicIndicatorWeightMultiplier(id, highBetaProfile);
+    return baseWeight * dynMult;
   };
 
   let bullVotes = 0;
@@ -815,6 +844,7 @@ export function aggregateIndicatorsWithEnabledMap(
       hasSqueeze,
       categorySummary,
       topDrivers,
+      highBetaProfile,
     },
   };
 }
@@ -827,13 +857,18 @@ export function evaluateEnabledIndicatorsGate(params: {
   enabledMap: Record<string, boolean>;
   direction: 'LONG' | 'SHORT';
   minConfidence?: number;
+  symbol?: string;
+  atrPct?: number;
 }): {
   allowed: boolean;
   reason?: string;
   aggregate: IndicatorAggregateResult;
 } {
-  const { allIndicators, enabledMap, direction, minConfidence = 58 } = params;
-  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, enabledMap);
+  const { allIndicators, enabledMap, direction, minConfidence = 58, symbol, atrPct } = params;
+  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, enabledMap, {
+    symbol,
+    atrPct,
+  });
 
   if (aggregate.enabledCount === 0) {
     return {
@@ -1010,7 +1045,10 @@ export function analyzeCoinWithAllIndicators(params: {
   });
 
   const activeEnabledMap = enabledMap ?? loadEnabledIndicators();
-  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, activeEnabledMap);
+  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, activeEnabledMap, {
+    symbol: pair.symbol,
+    atrPct: report.atrPct,
+  });
   const agentVerdict = evaluateFreeCryptoAgentCouncil({
     symbol: pair.symbol,
     direction: aggregate.direction,

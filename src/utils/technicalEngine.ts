@@ -5,6 +5,7 @@
  * plus live Binance Futures Open Interest & live BTCUSDT multi-timeframe context.
  */
 import { analyzeSMC } from './smcEngine';
+import { detectHighBetaProfile } from './highBetaWeighting';
 
 export interface TechnicalCandle {
   time: number;
@@ -3024,6 +3025,10 @@ export function evaluatePureTechnicalConfluence(params: {
     squeezeWarning = 'LONG_SQUEEZE';
   }
 
+  const highBetaProfile = detectHighBetaProfile({ symbol, atr15mPct: atrPct });
+  const leadingMult = highBetaProfile.leadingMultiplier; // 2.0x on meme / ATR > 1.2%, else 1.0x
+  const laggingMult = highBetaProfile.laggingMultiplier; // 0.5x on meme / ATR > 1.2%, else 1.0x
+
   // Weighted Pro Score Calculator for any candidate direction (LONG / SHORT)
   const computeWeightedProScore = (dir: 'LONG' | 'SHORT'): number => {
     const coreCnt = dir === 'LONG' ? bullPassed : bearPassed;
@@ -3033,7 +3038,7 @@ export function evaluatePureTechnicalConfluence(params: {
       score += 4; // >1.4x volume spike bonus reaches 68% immediately at 4/6 pillars
     }
     if ((dir === 'LONG' && emaCrossBull) || (dir === 'SHORT' && emaCrossBear)) {
-      score += 3; // Fresh EMA 9/21 or 20/50 crossover bonus
+      score += 3 * laggingMult; // Halved on high-beta/meme pairs to avoid EMA ribbon lag
     }
     if ((dir === 'LONG' && oversoldBounceLong) || (dir === 'SHORT' && overboughtRejectShort)) {
       score += 3;
@@ -3051,10 +3056,10 @@ export function evaluatePureTechnicalConfluence(params: {
       }
     }
     if ((dir === 'LONG' && cvdObv.alignedLong) || (dir === 'SHORT' && cvdObv.alignedShort)) {
-      score += 4;
+      score += 4 * leadingMult; // Doubled on high-beta/meme pairs to catch fast orderflow reversals
     }
     if ((dir === 'LONG' && htfAlignment.alignedLong) || (dir === 'SHORT' && htfAlignment.alignedShort)) {
-      score += 4;
+      score += 4 * laggingMult; // Halved on high-beta/meme pairs to prevent 1H/4H lag traps
     }
     if ((dir === 'LONG' && chandelier.trendDir === 'BULL') || (dir === 'SHORT' && chandelier.trendDir === 'BEAR')) {
       score += 3;
@@ -3094,7 +3099,7 @@ export function evaluatePureTechnicalConfluence(params: {
       score += 3;
     }
     if (adx14 >= 22) score += 2;
-    score += orderflowConfidenceBonus;
+    score += orderflowConfidenceBonus * leadingMult;
 
     return Math.min(96, Math.max(10, Math.round(score)));
   };

@@ -232,6 +232,10 @@ import { OrderflowMatrixPanel } from './components/OrderflowMatrixPanel';
 import { IndicatorsAnalysisPanel } from './components/IndicatorsAnalysisPanel';
 import { TelegramStatusPanel } from './components/TelegramStatusPanel';
 import {
+  ActiveTradeOrderflowAlert,
+  pollActiveTradesOrderflowAlerts,
+} from './utils/activeTradeOrderflowGuard';
+import {
   AggTradeTick,
   OrderflowServerSnapshot,
   analyzeOrderflowFootprint,
@@ -625,6 +629,9 @@ export default function App() {
   const [maxSpreadFilter, setMaxSpreadFilter] = useState<number>(0.05);
   const [scanIntervalSeconds, setScanIntervalSeconds] = useState<number>(60);
   const [autonomousSignals, setAutonomousSignals] = useState<AutonomousSignalRecord[]>([]);
+  const [activeOrderflowAlerts, setActiveOrderflowAlerts] = useState<
+    Record<string, ActiveTradeOrderflowAlert>
+  >({});
 
   // Portfolio & Analytics State (purges any legacy mock entries from earlier versions)
   const [portfolioAssets, setPortfolioAssets] = useState<PortfolioAsset[]>(() => {
@@ -2652,6 +2659,30 @@ export default function App() {
     setFullMarketSummary(runFullMarketScan(signalCenterRecords, discoveredPairs.length));
   }, [signalCenterRecords, discoveredPairs.length, telegramToken, telegramChatId]);
 
+  // Live 20s VPIN & CVD-Flip Emergency Orderflow Monitor for all open active trades
+  useEffect(() => {
+    let active = true;
+    const openSignals = signalCenterRecords.filter(
+      (s) => s.signalStatus === 'ACTIVE' || s.signalStatus === 'QUALIFIED'
+    );
+    if (openSignals.length === 0) {
+      setActiveOrderflowAlerts({});
+      return;
+    }
+
+    const runOrderflowCheck = async () => {
+      const next = await pollActiveTradesOrderflowAlerts(openSignals);
+      if (active) setActiveOrderflowAlerts(next);
+    };
+
+    void runOrderflowCheck();
+    const timer = window.setInterval(() => void runOrderflowCheck(), 20_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [signalCenterRecords]);
+
   const multiAgentResult = useMemo(() => {
     const livePx = liveMarketPriceForDerivatives || candles[candles.length - 1]?.close || 0;
     // Compute genuine live RSI(14), ADX(14), ATR%, and 30-candle CVD from real candles
@@ -3688,6 +3719,8 @@ export default function App() {
         allIndicators: testEvaluatedAtEntry,
         enabledMap: enabledIndicatorsMapRef.current,
         direction: tech.direction,
+        symbol: pair.symbol,
+        atrPct: tech.atrPct,
       });
       if (!testToggleGate.allowed) {
         continue;
@@ -4095,6 +4128,8 @@ export default function App() {
         allIndicators: evaluatedAtEntry,
         enabledMap: currentEnabledMap,
         direction: params.direction,
+        symbol: params.symbol,
+        atrPct: activeReport.atrPct,
       });
       if (!analyticsToggleGate.allowed) {
         return {
@@ -6584,6 +6619,7 @@ export default function App() {
             signals={signalCenterRecords}
             discoveredPairs={discoveredPairs}
             livePrices={rtStats.livePrices}
+            orderflowAlerts={activeOrderflowAlerts}
             activeFilter={portfolioFilter}
             onFilterChange={setPortfolioFilter}
             onSelectSignalDetail={(sig) => setSelectedSignalDetail(sig)}
@@ -8255,6 +8291,7 @@ export default function App() {
                   key={sig.id}
                   signal={sig}
                   isLatest={index === 0}
+                  orderflowAlert={activeOrderflowAlerts[sig.id]}
                   onSelect={(selected) => setSelectedSignalDetail(selected)}
                   onResendTelegram={(target) => {
                     dispatchNewSignal(target, { forceManual: true });

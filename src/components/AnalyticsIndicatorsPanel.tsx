@@ -467,7 +467,8 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
       if (!bundle) continue;
       const { enabledIndicators, aggregate } = aggregateIndicatorsWithEnabledMap(
         bundle.allIndicators,
-        enabledMap
+        enabledMap,
+        { symbol: pair.symbol, atrPct: bundle.report?.atrPct }
       );
       map.set(pair.symbol, {
         symbol: pair.symbol,
@@ -486,7 +487,10 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     // 2. Always ensure the live active symbol from App is represented with freshest chart data
     const activePairMeta = sortedMarketUniverse.find((p) => p.symbol === symbol);
     const { enabledIndicators: activeEnabled, aggregate: activeAgg } =
-      aggregateIndicatorsWithEnabledMap(activeSelectedEvaluated, enabledMap);
+      aggregateIndicatorsWithEnabledMap(activeSelectedEvaluated, enabledMap, {
+        symbol,
+        atrPct: report?.atrPct,
+      });
     const existingBundle = globalMarketScanCache.get(`${symbol}_${timeframe}`);
     map.set(symbol, {
       symbol,

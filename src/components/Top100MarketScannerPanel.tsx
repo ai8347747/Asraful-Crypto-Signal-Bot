@@ -323,7 +323,8 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
 
       const { enabledIndicators, aggregate } = aggregateIndicatorsWithEnabledMap(
         bundle.allIndicators,
-        enabledMap
+        enabledMap,
+        { symbol: pair.symbol, atrPct: bundle.report?.atrPct }
       );
       const totalEnabled = Math.max(1, aggregate.enabledCount);
       const bullPct = Math.round((aggregate.bullVotes / totalEnabled) * 100);

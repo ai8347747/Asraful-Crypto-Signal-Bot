@@ -301,6 +301,8 @@ export function evaluatePairCandles(
     allIndicators: evaluatedAtEntry,
     enabledMap,
     direction: tech.direction,
+    symbol,
+    atrPct: tech.atrPct,
   });
   if (!toggleGate.allowed) {
     return {
