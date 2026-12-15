@@ -630,31 +630,52 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
             </p>
           </div>
 
-          {/* Compact Segmented ALL ON / ALL OFF Pill */}
-          <div className="inline-flex items-center rounded-xl bg-[#101827]/90 border border-white/[0.1] p-0.5 shrink-0">
+          {/* Compact Segmented ALL ON / ALL OFF Pill + Auto-Optimize Top 18 */}
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
-              onClick={() => onSetAllIndicators(allIds, true)}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
-                enabledCount === allIndicators.length
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'text-slate-300 hover:text-white'
-              }`}
+              onClick={() => {
+                const sorted = [...enrichedIndicators].sort((a, b) => {
+                  const wpA = a.stats.allTimeWinPct ?? -1;
+                  const wpB = b.stats.allTimeWinPct ?? -1;
+                  if (Math.abs(wpB - wpA) > 0.001) return wpB - wpA;
+                  return b.stats.triggeredCount - a.stats.triggeredCount;
+                });
+                const top18Ids = sorted.slice(0, 18).map((i) => i.id);
+                onSetAllIndicators(allIndicators.map((i) => i.id), false);
+                setTimeout(() => onSetAllIndicators(top18Ids, true), 50);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-mono font-bold text-emerald-300 transition-colors cursor-pointer whitespace-nowrap shadow-[0_0_12px_rgba(16,185,129,0.2)]"
+              title="Automatically keep only the top 18 highest win-rate indicators active"
             >
-              ALL ON
+              ⚡ Auto-Optimize Top 18
             </button>
-            <span className="text-slate-700 text-xs select-none">/</span>
-            <button
-              type="button"
-              onClick={() => onSetAllIndicators(allIds, false)}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
-                enabledCount === 0
-                  ? 'bg-rose-500/20 text-rose-300'
-                  : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              ALL OFF
-            </button>
+
+            <div className="inline-flex items-center rounded-xl bg-[#101827]/90 border border-white/[0.1] p-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onSetAllIndicators(allIds, true)}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
+                  enabledCount === allIndicators.length
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                ALL ON
+              </button>
+              <span className="text-slate-700 text-xs select-none">/</span>
+              <button
+                type="button"
+                onClick={() => onSetAllIndicators(allIds, false)}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold tracking-wide transition-colors cursor-pointer whitespace-nowrap ${
+                  enabledCount === 0
+                    ? 'bg-rose-500/20 text-rose-300'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                ALL OFF
+              </button>
+            </div>
           </div>
         </div>
 

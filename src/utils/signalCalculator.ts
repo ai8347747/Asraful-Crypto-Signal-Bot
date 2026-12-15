@@ -646,8 +646,13 @@ export function validateAntiSlippageAndEntryRisk(params: {
   atr14?: number;
   fundingRatePct?: number;
   obiPct?: number;
+  adx14?: number;
+  mfi14?: number;
+  williamsR?: number;
+  zScore20?: number;
+  rsi14?: number;
 }): { allowed: boolean; reason?: string } {
-  const { direction, livePrice, entryStart, entryEnd, entryPrice, stopLoss, tp1Price, setupStatus, atr14, fundingRatePct, obiPct } = params;
+  const { direction, livePrice, entryStart, entryEnd, entryPrice, stopLoss, tp1Price, setupStatus, atr14, fundingRatePct, obiPct, adx14, mfi14, williamsR, zScore20, rsi14 } = params;
   if (!Number.isFinite(livePrice) || livePrice <= 0 || !Number.isFinite(stopLoss) || stopLoss <= 0) {
     return { allowed: false, reason: 'Anti-Slippage Aborted: invalid live price or stop loss' };
   }
@@ -668,7 +673,31 @@ export function validateAntiSlippageAndEntryRisk(params: {
     };
   }
 
-  // 3. Live Binance Orderbook & Funding Rate Crowded Trade Guard
+  // 3. Minimum Trend Strength Gate (ADX >= 22 for all signals)
+  if (typeof adx14 === 'number' && Number.isFinite(adx14) && adx14 < 22.0) {
+    return {
+      allowed: false,
+      reason: `Trend Strength Gate Blocked: ADX (${adx14.toFixed(1)}) < 22.0 (weak trend / chop filter)`,
+    };
+  }
+
+  // 4. Stricter Overbought / Top-Chasing Block for LONGs
+  if (direction === 'LONG') {
+    if (typeof mfi14 === 'number' && Number.isFinite(mfi14) && mfi14 > 66) {
+      return { allowed: false, reason: `Stricter Overbought Block LONG: MFI (${mfi14.toFixed(1)}) > 66 exhaustion cap` };
+    }
+    if (typeof williamsR === 'number' && Number.isFinite(williamsR) && williamsR > -20) {
+      return { allowed: false, reason: `Stricter Top-Chasing Block LONG: Williams %R (${williamsR.toFixed(1)}) > -20 overbought top` };
+    }
+    if (typeof zScore20 === 'number' && Number.isFinite(zScore20) && zScore20 > 1.4) {
+      return { allowed: false, reason: `Stricter Z-Score Block LONG: Z-Score (+${zScore20.toFixed(2)}σ) > +1.4σ overextended chase` };
+    }
+    if (typeof rsi14 === 'number' && Number.isFinite(rsi14) && rsi14 > 68) {
+      return { allowed: false, reason: `Stricter RSI Resistance Block LONG: RSI (${rsi14.toFixed(1)}) triggered resistance rejection warning` };
+    }
+  }
+
+  // 5. Live Binance Orderbook & Funding Rate Crowded Trade Guard
   if (typeof fundingRatePct === 'number' && Number.isFinite(fundingRatePct)) {
     if (direction === 'SHORT' && fundingRatePct <= -0.015 && (typeof obiPct !== 'number' || obiPct < -5)) {
       return {

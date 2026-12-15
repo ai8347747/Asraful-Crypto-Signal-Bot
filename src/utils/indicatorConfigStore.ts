@@ -599,16 +599,27 @@ export function getSavedIndicatorConfig(
   const all = loadAllIndicatorConfigs();
   const defaults = getDefaultParamsForIndicator(id, name, category);
   const existing = all[id];
+
+  const defaultWeights: Record<string, number> = {
+    ai_pattern: 0.8,
+    ai_mtf_ensemble: 0.8,
+    ai_netflow_whale: 0.8,
+    cvd_obv: 3.5,
+    delta_river: 3.5,
+    check_spot_perp_basis: 4.0,
+  };
+  const defaultWeight = defaultWeights[id] ?? 1.0;
+
   if (!existing) {
     return {
       params: defaults,
-      voteWeight: 1,
+      voteWeight: defaultWeight,
       updatedAt: 0,
     };
   }
   return {
     params: { ...defaults, ...(existing.params || {}) },
-    voteWeight: Math.max(1, Math.min(5, Math.round(existing.voteWeight || 1))),
+    voteWeight: Math.max(0.5, Math.min(5, existing.voteWeight ?? defaultWeight)),
     updatedAt: existing.updatedAt || 0,
   };
 }

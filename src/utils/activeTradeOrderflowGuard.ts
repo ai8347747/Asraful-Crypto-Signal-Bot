@@ -131,6 +131,7 @@ export function evaluateActiveTradeOrderflowAlert(params: {
   } = params;
 
   const isShort = signal.direction === 'SHORT';
+  const isLong = signal.direction === 'LONG';
   const entryCvd = extractEntryCvdPct(signal);
   const refPrevCvd =
     entryCvd !== null && ((isShort && entryCvd < 0) || (!isShort && entryCvd > 0))
@@ -138,8 +139,6 @@ export function evaluateActiveTradeOrderflowAlert(params: {
       : prevCvdDeltaPct;
 
   // 1. CVD-Flip / Opposing Flow Check:
-  //    SHORT: CVD > +10% positive (especially after flipping from negative)
-  //    LONG:  CVD < -10% negative (especially after flipping from positive)
   const cvdTriggered = isShort
     ? cvdDeltaPct > CVD_FLIP_THRESHOLD_PCT
     : cvdDeltaPct < -CVD_FLIP_THRESHOLD_PCT;
@@ -149,14 +148,24 @@ export function evaluateActiveTradeOrderflowAlert(params: {
     : refPrevCvd >= 0 && cvdDeltaPct < -CVD_FLIP_THRESHOLD_PCT;
 
   // 2. Toxic VPIN Check (> 58% toxic opposing pressure):
-  //    SHORT: VPIN > 58% with buying pressure (or CVD positive)
-  //    LONG:  VPIN > 58% with selling pressure (or CVD negative)
   const vpinOpposingFlow = isShort
     ? vpinDominantSide === 'BUYING' || cvdDeltaPct > 0
     : vpinDominantSide === 'SELLING' || cvdDeltaPct < 0;
   const vpinTriggered = vpinPct > VPIN_TOXIC_THRESHOLD_PCT && vpinOpposingFlow;
 
-  const triggered = cvdTriggered || vpinTriggered;
+  // 3. Active LONG Dump Protection (Basis backwardation < -0.05% or BTC drop < -1.0%)
+  const basisStr = signal.telemetry?.basisPct;
+  const basisNum = basisStr ? parseFloat(basisStr) : null;
+  const basisBackwardation = isLong && typeof basisNum === 'number' && Number.isFinite(basisNum) && basisNum < -0.05;
+
+  const btcLine = signal.telemetry?.btcDominance || '';
+  const btcDropMatch = btcLine.match(/(-?[\d.]+)%/);
+  const btcChangeNum = btcDropMatch ? parseFloat(btcDropMatch[1]) : 0;
+  const btcDumpActive = isLong && btcChangeNum <= -1.0;
+
+  const dumpProtectionTriggered = isLong && (basisBackwardation || btcDumpActive);
+
+  const triggered = cvdTriggered || vpinTriggered || dumpProtectionTriggered;
   const reasons: string[] = [];
 
   if (cvdTriggered) {
@@ -183,8 +192,18 @@ export function evaluateActiveTradeOrderflowAlert(params: {
     );
   }
 
+  if (dumpProtectionTriggered) {
+    if (basisBackwardation) {
+      reasons.push(`Spot-Perp basis flipped into Backwardation (${basisNum!.toFixed(3)}% < -0.05%)`);
+    }
+    if (btcDumpActive) {
+      reasons.push(`BTC dropped ${btcChangeNum.toFixed(1)}% (< -1.0%) during active trade window`);
+    }
+  }
+
+  const headline = dumpProtectionTriggered ? 'Early Exit / Reversal Alert' : 'CVD/VPIN Reversal Warning';
   const severity: 'CRITICAL' | 'WARNING' | 'SAFE' =
-    cvdTriggered && vpinTriggered
+    dumpProtectionTriggered || (cvdTriggered && vpinTriggered)
       ? 'CRITICAL'
       : triggered
       ? Math.abs(cvdDeltaPct) >= 20 || vpinPct >= 68
@@ -205,7 +224,7 @@ export function evaluateActiveTradeOrderflowAlert(params: {
     vpinTriggered,
     triggered,
     severity,
-    headline: 'CVD/VPIN Reversal Warning',
+    headline,
     reasons,
     updatedAt,
   };
