@@ -189,7 +189,7 @@ import { runStrategyBacktest, BacktestConfig, BacktestResult } from './utils/bac
 import { RiskConfig, DEFAULT_RISK_CONFIG, evaluateRisk, calculatePositionSize, RiskAuditLogEntry, RiskEvaluationResult } from './utils/riskManagementEngine';
 import { executeExchangeOrder, fetchExchangeAccountStatus, ExchangeCredentials, ExchangeAccountStatus, OrderRequest } from './utils/executionEngine';
 import { PortfolioAsset, INITIAL_PORTFOLIO_ASSETS, TradeJournalEntry, INITIAL_JOURNAL_ENTRIES, calculatePerformanceMetrics, calculateStrategyComparison, PerformanceMetrics } from './utils/portfolioAnalytics';
-import { SystemHealthStatus, INITIAL_SYSTEM_SERVICES, runSecurityAudit, SecurityAuditReport } from './utils/systemMonitoring';
+import { SystemHealthStatus, INITIAL_SYSTEM_SERVICES, fetchLiveSystemServices, runSecurityAudit, SecurityAuditReport } from './utils/systemMonitoring';
 import { calculateIntelligentLeverage } from './utils/leverageEngine';
 import { evaluateSignalConfidence, EvaluatedSignal } from './utils/strictConfidenceEngine';
 import { runProductionVerification, ProductionVerificationReport } from './utils/productionVerification';
@@ -349,22 +349,22 @@ interface ActivePosition {
 }
 
 const COINS = [
-  { symbol: 'BTCUSDT', name: 'Bitcoin', basePrice: 92450, vol: 0.015 },
-  { symbol: 'ETHUSDT', name: 'Ethereum', basePrice: 3420, vol: 0.02 },
-  { symbol: 'SOLUSDT', name: 'Solana', basePrice: 195.5, vol: 0.035 },
-  { symbol: 'BNBUSDT', name: 'Binance Coin', basePrice: 645, vol: 0.018 },
-  { symbol: 'XRPUSDT', name: 'Ripple', basePrice: 2.35, vol: 0.04 },
-  { symbol: 'ADAUSDT', name: 'Cardano', basePrice: 0.85, vol: 0.038 },
-  { symbol: 'DOGEUSDT', name: 'Dogecoin', basePrice: 0.38, vol: 0.05 },
-  { symbol: 'AVAXUSDT', name: 'Avalanche', basePrice: 42.5, vol: 0.03 },
-  { symbol: 'LINKUSDT', name: 'Chainlink', basePrice: 22.8, vol: 0.025 },
-  { symbol: 'TONUSDT', name: 'Toncoin', basePrice: 6.15, vol: 0.028 },
-  { symbol: 'ONDOUSDT', name: 'Ondo Finance', basePrice: 1.48, vol: 0.036 },
-  { symbol: 'SUIUSDT', name: 'Sui', basePrice: 3.45, vol: 0.045 },
-  { symbol: 'NEARUSDT', name: 'NEAR Protocol', basePrice: 6.85, vol: 0.038 },
-  { symbol: 'ARBUSDT', name: 'Arbitrum', basePrice: 0.72, vol: 0.042 },
-  { symbol: 'OPUSDT', name: 'Optimism', basePrice: 1.85, vol: 0.04 },
-  { symbol: 'RENDERUSDT', name: 'Render', basePrice: 8.40, vol: 0.048 },
+  { symbol: 'BTCUSDT', name: 'Bitcoin', basePrice: 0, vol: 0 },
+  { symbol: 'ETHUSDT', name: 'Ethereum', basePrice: 0, vol: 0 },
+  { symbol: 'SOLUSDT', name: 'Solana', basePrice: 0, vol: 0 },
+  { symbol: 'BNBUSDT', name: 'Binance Coin', basePrice: 0, vol: 0 },
+  { symbol: 'XRPUSDT', name: 'Ripple', basePrice: 0, vol: 0 },
+  { symbol: 'ADAUSDT', name: 'Cardano', basePrice: 0, vol: 0 },
+  { symbol: 'DOGEUSDT', name: 'Dogecoin', basePrice: 0, vol: 0 },
+  { symbol: 'AVAXUSDT', name: 'Avalanche', basePrice: 0, vol: 0 },
+  { symbol: 'LINKUSDT', name: 'Chainlink', basePrice: 0, vol: 0 },
+  { symbol: 'TONUSDT', name: 'Toncoin', basePrice: 0, vol: 0 },
+  { symbol: 'ONDOUSDT', name: 'Ondo Finance', basePrice: 0, vol: 0 },
+  { symbol: 'SUIUSDT', name: 'Sui', basePrice: 0, vol: 0 },
+  { symbol: 'NEARUSDT', name: 'NEAR Protocol', basePrice: 0, vol: 0 },
+  { symbol: 'ARBUSDT', name: 'Arbitrum', basePrice: 0, vol: 0 },
+  { symbol: 'OPUSDT', name: 'Optimism', basePrice: 0, vol: 0 },
+  { symbol: 'RENDERUSDT', name: 'Render', basePrice: 0, vol: 0 },
 ];
 
 const TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h'] as const;
@@ -624,139 +624,50 @@ export default function App() {
   const [minVolumeFilter, setMinVolumeFilter] = useState<number>(10000000);
   const [maxSpreadFilter, setMaxSpreadFilter] = useState<number>(0.05);
   const [scanIntervalSeconds, setScanIntervalSeconds] = useState<number>(60);
-  const [autonomousSignals, setAutonomousSignals] = useState<AutonomousSignalRecord[]>([
-    {
-      id: 'sig_bnb_1001',
-      symbol: 'BNBUSDT',
-      direction: 'LONG',
-      marginMode: 'ISOLATED',
-      leverage: 5,
-      entry: 576.05,
-      stopLoss: 530.104,
-      tpTargets: [
-        { level: 1, price: 579.081, hit: true, hitTimestamp: Date.now() - 3600000, profitPct: 0.53, leveragedRoiPct: 2.65, netProfitUsdt: 26.50 },
-        { level: 2, price: 581.962, hit: true, hitTimestamp: Date.now() - 1800000, profitPct: 1.03, leveragedRoiPct: 5.15, netProfitUsdt: 51.50 },
-        { level: 3, price: 585.000, hit: false, profitPct: 1.55, leveragedRoiPct: 7.75, netProfitUsdt: 77.50 },
-        { level: 4, price: 589.500, hit: false, profitPct: 2.33, leveragedRoiPct: 11.65, netProfitUsdt: 116.50 },
-        { level: 5, price: 594.000, hit: false, profitPct: 3.12, leveragedRoiPct: 15.60, netProfitUsdt: 156.00 },
-        { level: 6, price: 600.000, hit: false, profitPct: 4.16, leveragedRoiPct: 20.80, netProfitUsdt: 208.00 },
-        { level: 7, price: 608.000, hit: false, profitPct: 5.55, leveragedRoiPct: 27.75, netProfitUsdt: 277.50 },
-        { level: 8, price: 620.000, hit: false, profitPct: 7.63, leveragedRoiPct: 38.15, netProfitUsdt: 381.50 },
-      ],
-      estimatedMaxLossUsdt: 45.95,
-      riskRewardRatio: '1 : 4.25',
-      confidenceScore: 88,
-      tier: 'HIGH_CONFIDENCE',
-      status: 'ACTIVE',
-      remainingQuantityPct: 50,
-      breakEvenTriggered: true,
-      trailingStopActive: true,
-      tradingFeesUsdt: 1.45,
-      fundingFeesUsdt: 0.38,
-      estimatedPnlUsdt: 128.00,
-      actualPnlUsdt: 78.00,
-      createdAt: Date.now() - 7200000,
-      expiresAt: Date.now() + 14400000,
-      executionType: 'EXECUTED_PAPER_TRADE',
-    },
-    {
-      id: 'sig_btc_1002',
-      symbol: 'BTCUSDT',
-      direction: 'LONG',
-      marginMode: 'ISOLATED',
-      leverage: 10,
-      entry: 96500.0,
-      stopLoss: 94200.0,
-      tpTargets: [
-        { level: 1, price: 97800.0, hit: true, hitTimestamp: Date.now() - 900000, profitPct: 1.35, leveragedRoiPct: 13.50, netProfitUsdt: 135.00 },
-        { level: 2, price: 99100.0, hit: false, profitPct: 2.70, leveragedRoiPct: 27.00, netProfitUsdt: 270.00 },
-        { level: 3, price: 100500.0, hit: false, profitPct: 4.15, leveragedRoiPct: 41.50, netProfitUsdt: 415.00 },
-        { level: 4, price: 102000.0, hit: false, profitPct: 5.70, leveragedRoiPct: 57.00, netProfitUsdt: 570.00 },
-        { level: 5, price: 104000.0, hit: false, profitPct: 7.77, leveragedRoiPct: 77.70, netProfitUsdt: 777.00 },
-        { level: 6, price: 106500.0, hit: false, profitPct: 10.36, leveragedRoiPct: 103.60, netProfitUsdt: 1036.00 },
-        { level: 7, price: 109000.0, hit: false, profitPct: 12.95, leveragedRoiPct: 129.50, netProfitUsdt: 1295.00 },
-        { level: 8, price: 112000.0, hit: false, profitPct: 16.06, leveragedRoiPct: 160.60, netProfitUsdt: 1606.00 },
-      ],
-      estimatedMaxLossUsdt: 23.83,
-      riskRewardRatio: '1 : 5.80',
-      confidenceScore: 92,
-      tier: 'PREMIUM',
-      status: 'ACTIVE',
-      remainingQuantityPct: 80,
-      breakEvenTriggered: true,
-      trailingStopActive: false,
-      tradingFeesUsdt: 2.10,
-      fundingFeesUsdt: 0.52,
-      estimatedPnlUsdt: 340.00,
-      actualPnlUsdt: 135.00,
-      createdAt: Date.now() - 3600000,
-      expiresAt: Date.now() + 18000000,
-      executionType: 'THEORETICAL_SIGNAL',
-    },
-    {
-      id: 'sig_sol_1003',
-      symbol: 'SOLUSDT',
-      direction: 'SHORT',
-      marginMode: 'ISOLATED',
-      leverage: 5,
-      entry: 212.50,
-      stopLoss: 221.00,
-      tpTargets: [
-        { level: 1, price: 207.20, hit: true, hitTimestamp: Date.now() - 14400000, profitPct: 2.49, leveragedRoiPct: 12.45, netProfitUsdt: 62.25 },
-        { level: 2, price: 202.00, hit: true, hitTimestamp: Date.now() - 7200000, profitPct: 4.94, leveragedRoiPct: 24.70, netProfitUsdt: 123.50 },
-        { level: 3, price: 197.50, hit: false, profitPct: 7.06, leveragedRoiPct: 35.30, netProfitUsdt: 176.50 },
-        { level: 4, price: 192.00, hit: false, profitPct: 9.65, leveragedRoiPct: 48.25, netProfitUsdt: 241.25 },
-        { level: 5, price: 186.00, hit: false, profitPct: 12.47, leveragedRoiPct: 62.35, netProfitUsdt: 311.75 },
-        { level: 6, price: 180.00, hit: false, profitPct: 15.29, leveragedRoiPct: 76.45, netProfitUsdt: 382.25 },
-        { level: 7, price: 172.00, hit: false, profitPct: 19.06, leveragedRoiPct: 95.30, netProfitUsdt: 476.50 },
-        { level: 8, price: 165.00, hit: false, profitPct: 22.35, leveragedRoiPct: 111.75, netProfitUsdt: 558.75 },
-      ],
-      estimatedMaxLossUsdt: 40.00,
-      riskRewardRatio: '1 : 6.10',
-      confidenceScore: 84,
-      tier: 'QUALIFIED',
-      status: 'TP_HIT',
-      remainingQuantityPct: 0,
-      breakEvenTriggered: true,
-      trailingStopActive: false,
-      tradingFeesUsdt: 1.80,
-      fundingFeesUsdt: 0.45,
-      estimatedPnlUsdt: 185.75,
-      actualPnlUsdt: 185.75,
-      createdAt: Date.now() - 28800000,
-      expiresAt: Date.now() - 1000000,
-      executionType: 'EXECUTED_PAPER_TRADE',
-    }
-  ]);
+  const [autonomousSignals, setAutonomousSignals] = useState<AutonomousSignalRecord[]>([]);
 
-  // Portfolio & Analytics State
+  // Portfolio & Analytics State (purges any legacy mock entries from earlier versions)
   const [portfolioAssets, setPortfolioAssets] = useState<PortfolioAsset[]>(() => {
     try {
       const saved = localStorage.getItem('asraful_portfolio_assets');
-      return saved ? JSON.parse(saved) : INITIAL_PORTFOLIO_ASSETS;
+      if (!saved) return INITIAL_PORTFOLIO_ASSETS;
+      const parsed: PortfolioAsset[] = JSON.parse(saved);
+      const isLegacyMock =
+        Array.isArray(parsed) &&
+        parsed.some((a) => a.symbol === 'OTHER' && a.valueUsd === 5350);
+      if (isLegacyMock) {
+        localStorage.removeItem('asraful_portfolio_assets');
+        return [];
+      }
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
-      return INITIAL_PORTFOLIO_ASSETS;
+      return [];
     }
   });
   const [journalEntries, setJournalEntries] = useState<TradeJournalEntry[]>(() => {
     try {
       const saved = localStorage.getItem('asraful_trade_journal');
-      return saved ? JSON.parse(saved) : INITIAL_JOURNAL_ENTRIES;
+      if (!saved) return INITIAL_JOURNAL_ENTRIES;
+      const parsed: TradeJournalEntry[] = JSON.parse(saved);
+      if (!Array.isArray(parsed)) return [];
+      const cleaned = parsed.filter(
+        (e) => !['tr_1', 'tr_2', 'tr_3'].includes(String(e?.id || ''))
+      );
+      if (cleaned.length !== parsed.length) {
+        localStorage.setItem('asraful_trade_journal', JSON.stringify(cleaned));
+      }
+      return cleaned;
     } catch {
-      return INITIAL_JOURNAL_ENTRIES;
+      return [];
     }
   });
   const [journalLanguage, setJournalLanguage] = useState<'English' | 'Bengali'>('English');
 
-  // Execution Engine & Exchange State
+  // Execution Engine & Exchange State (never persists API keys/secrets in browser storage)
   const [selectedExchange, setSelectedExchange] = useState<'binance' | 'bybit'>('binance');
   const [exchangeEnv, setExchangeEnv] = useState<'PAPER' | 'TESTNET' | 'LIVE'>('TESTNET');
-  const [exchangeApiKey, setExchangeApiKey] = useState<string>(() => {
-    try { return localStorage.getItem('asraful_ex_key') || ''; } catch { return ''; }
-  });
-  const [exchangeApiSecret, setExchangeApiSecret] = useState<string>(() => {
-    try { return localStorage.getItem('asraful_ex_sec') || ''; } catch { return ''; }
-  });
+  const [exchangeApiKey, setExchangeApiKey] = useState<string>('');
+  const [exchangeApiSecret, setExchangeApiSecret] = useState<string>('');
   const [exchangeStatus, setExchangeStatus] = useState<ExchangeAccountStatus | null>(null);
   const [executionLogs, setExecutionLogs] = useState<{ id: string; message: string; timestamp: string; success: boolean }[]>([]);
 
@@ -1310,10 +1221,12 @@ export default function App() {
 
         setSignalCenterRecords((prev) => {
           const prevMap = new Map(prev.map((s) => [s.id, s]));
+          const cloudIdSet = new Set<string>();
           const nextRecords: CentralSignalRecord[] = [];
 
           for (const cloudSig of cloudSignals) {
             if (pendingDeletedIds.has(cloudSig.id)) continue;
+            cloudIdSet.add(cloudSig.id);
             const existing = prevMap.get(cloudSig.id);
             const mergedTpTargets =
               existing?.tpTargets && existing.tpTargets.length >= 8
@@ -1324,12 +1237,25 @@ export default function App() {
                   )
                 : cloudSig.tpTargets;
 
+            // Preserve a resolved TP/SL state if local/server already confirmed a real exchange hit
+            const resolvedStatus =
+              cloudSig.signalStatus === 'TP HIT' || cloudSig.signalStatus === 'SL HIT'
+                ? cloudSig.signalStatus
+                : existing && (existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT')
+                ? existing.signalStatus
+                : cloudSig.signalStatus;
+
             const normalized = normalizeSignalRecord(
               existing
                 ? {
                     ...existing,
                     ...cloudSig,
+                    signalStatus: resolvedStatus,
                     tpTargets: mergedTpTargets,
+                    slTrailedToBreakeven:
+                      Boolean(cloudSig.slTrailedToBreakeven) || Boolean(existing.slTrailedToBreakeven),
+                    slHitAt: cloudSig.slHitAt ?? existing.slHitAt,
+                    slHitPrice: cloudSig.slHitPrice ?? existing.slHitPrice,
                     sizing: existing.sizing ?? cloudSig.sizing,
                     telemetry: existing.telemetry ?? cloudSig.telemetry,
                   }
@@ -1338,9 +1264,19 @@ export default function App() {
             nextRecords.push(normalized);
           }
 
-          return nextRecords
+          // Preserve live 24/7 server-discovered or locally generated signals not yet written to Firestore
+          for (const localSig of prev) {
+            if (cloudIdSet.has(localSig.id) || pendingDeletedIds.has(localSig.id)) continue;
+            if (localSig.id.startsWith('srv_') || localSig.source === 'AUTO_SCANNER' || localSig.source === 'LIVE_SCANNER') {
+              nextRecords.push(localSig);
+            }
+          }
+
+          const sorted = nextRecords
             .sort((a, b) => b.createdAt - a.createdAt)
             .slice(0, 500);
+          savePersistedSignals(sorted);
+          return sorted;
         });
       }
     );
@@ -1609,6 +1545,35 @@ export default function App() {
         telegramError: undefined,
       });
       upsertSignalCenterRecord(sendingSignal);
+      // Register live signal with the 24/7 server scanner so TP/SL continues tracking even if browser closes
+      void fetch('/api/scanner/track-signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: sendingSignal.id,
+          symbol: sendingSignal.symbol,
+          exchange: sendingSignal.exchange,
+          direction: sendingSignal.direction,
+          confidence: sendingSignal.confidence,
+          entryPrice: sendingSignal.entryPrice,
+          recommendedLeverage: sendingSignal.recommendedLeverage,
+          marginMode: sendingSignal.marginMode,
+          stopLoss: sendingSignal.stopLoss,
+          originalStopLoss: sendingSignal.originalStopLoss ?? sendingSignal.stopLoss,
+          slTrailedToBreakeven: Boolean(sendingSignal.slTrailedToBreakeven),
+          tp1: sendingSignal.tpTargets?.[0]?.price ?? sendingSignal.tp1,
+          tp2: sendingSignal.tpTargets?.[1]?.price ?? sendingSignal.tp2,
+          tp3: sendingSignal.tpTargets?.[2]?.price ?? sendingSignal.tp3,
+          riskRewardRatio: sendingSignal.riskRewardRatio,
+          signalTier: sendingSignal.signalTier,
+          signalStatus: sendingSignal.signalStatus,
+          source: sendingSignal.source,
+          timeframe: sendingSignal.timeframe,
+          smcReason: sendingSignal.smcReason,
+          formattedDhakaTime: sendingSignal.formattedDhakaTime,
+          createdAt: sendingSignal.createdAt,
+        }),
+      }).catch(() => {});
       setIndicatorAccuracyState(
         recordSignalTriggeredForIndicators(sendingSignal, enabledIndicatorsMapRef.current)
       );
@@ -2086,14 +2051,18 @@ export default function App() {
     };
   }, [autoScanEnabled]);
 
-  // Publish 24/7 Server-Side Autonomous Scanner signals into the shared global Firestore collection
-  // (only when authenticated) so Web Preview and Android APK always render the exact same Firestore onSnapshot state.
+  // 24/7 Server-Side Autonomous Scanner Synchronization & Offline/Closed-Browser Candle Reconciliation.
+  // Always merges live 24/7 server-discovered signals AND catches up any TP/SL hits that occurred
+  // while the app or browser was closed or offline using real exchange candle high/low history.
+  const signalCenterRecordsRef = useRef<CentralSignalRecord[]>(signalCenterRecords);
+  signalCenterRecordsRef.current = signalCenterRecords;
   const syncedServerSignalIdsRef = useRef<Set<string>>(new Set());
+  const registeredActiveServerIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     let active = true;
 
     const syncServerSignals = async () => {
-      if (!firebaseEmailVerified) return;
       try {
         const res = await fetch('/api/scanner/signals', { cache: 'no-store' });
         if (!res.ok || !active) return;
@@ -2102,16 +2071,15 @@ export default function App() {
         if (serverSignals.length === 0 || !active) return;
 
         const pendingDeletedIds = getPendingDeletedIds();
+        const normalizedIncoming: CentralSignalRecord[] = [];
 
         for (const raw of serverSignals) {
           const id = String(raw?.id || '').trim();
           if (!id || pendingDeletedIds.has(id)) continue;
 
-          const statusKey = `${id}:${raw?.signalStatus || 'ACTIVE'}`;
-          if (syncedServerSignalIdsRef.current.has(statusKey)) continue;
-          syncedServerSignalIdsRef.current.add(statusKey);
-
           const entryVal = Number(raw.entryPrice) || 0;
+          if (!Number.isFinite(entryVal) || entryVal <= 0) continue;
+
           const normalized = normalizeSignalRecord({
             id,
             symbol: String(raw.symbol || '').toUpperCase(),
@@ -2146,12 +2114,231 @@ export default function App() {
             smcReason: String(raw.smcReason || '24/7 Server Bot Multi-Pillar Signal'),
             formattedDhakaTime: String(raw.formattedDhakaTime || ''),
             createdAt: Number(raw.createdAt) || Date.now(),
+            slHitAt: typeof raw.slHitAt === 'number' ? raw.slHitAt : undefined,
+            slHitPrice: typeof raw.slHitPrice === 'number' ? raw.slHitPrice : undefined,
           });
 
-          pushSignalToCloud(normalized);
+          normalizedIncoming.push(normalized);
+
+          if (firebaseEmailVerified) {
+            const statusKey = `${id}:${normalized.signalStatus}`;
+            if (!syncedServerSignalIdsRef.current.has(statusKey)) {
+              syncedServerSignalIdsRef.current.add(statusKey);
+              pushSignalToCloud(normalized);
+            }
+          }
+        }
+
+        if (normalizedIncoming.length > 0 && active) {
+          const newlyResolved: CentralSignalRecord[] = [];
+          setSignalCenterRecords((prev) => {
+            const map = new Map<string, CentralSignalRecord>(prev.map((s) => [s.id, s]));
+            let changed = false;
+
+            for (const incoming of normalizedIncoming) {
+              const existing = map.get(incoming.id);
+              if (!existing) {
+                map.set(incoming.id, incoming);
+                changed = true;
+                if (incoming.signalStatus === 'TP HIT' || incoming.signalStatus === 'SL HIT') {
+                  newlyResolved.push(incoming);
+                }
+              } else {
+                const incomingResolved =
+                  incoming.signalStatus === 'TP HIT' || incoming.signalStatus === 'SL HIT';
+                const existingResolved =
+                  existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT';
+                if (incomingResolved && !existingResolved) {
+                  const merged: CentralSignalRecord = {
+                    ...existing,
+                    signalStatus: incoming.signalStatus,
+                    slTrailedToBreakeven:
+                      existing.slTrailedToBreakeven || incoming.slTrailedToBreakeven,
+                    stopLoss: incoming.slTrailedToBreakeven ? incoming.stopLoss : existing.stopLoss,
+                    slHitAt: incoming.slHitAt ?? existing.slHitAt,
+                    slHitPrice: incoming.slHitPrice ?? existing.slHitPrice,
+                    tpTargets:
+                      incoming.signalStatus === 'TP HIT' && existing.tpTargets?.length
+                        ? existing.tpTargets.map((t, idx) =>
+                            idx === 0 && !t.hit ? { ...t, hit: true, hitTimestamp: Date.now() } : t
+                          )
+                        : existing.tpTargets,
+                  };
+                  map.set(incoming.id, merged);
+                  newlyResolved.push(merged);
+                  changed = true;
+                }
+              }
+            }
+
+            if (!changed) return prev;
+            const nextList = Array.from(map.values())
+              .sort((a, b) => b.createdAt - a.createdAt)
+              .slice(0, 500);
+            savePersistedSignals(nextList);
+            return nextList;
+          });
+
+          if (newlyResolved.length > 0) {
+            queueMicrotask(() => {
+              newlyResolved.forEach((sig) => {
+                if (sig.signalStatus === 'TP HIT' || sig.signalStatus === 'SL HIT') {
+                  setIndicatorAccuracyState(
+                    recordSignalOutcomeForIndicators(
+                      sig,
+                      sig.signalStatus === 'TP HIT' ? 'TP' : 'SL',
+                      sig.slHitAt || Date.now(),
+                      enabledIndicatorsMapRef.current
+                    )
+                  );
+                }
+              });
+            });
+          }
         }
       } catch {
-        // Server signals endpoint unreachable (e.g., offline APK); silent fallback
+        // Server signals endpoint unreachable (e.g., temporary offline state); will retry on online/visible
+      }
+    };
+
+    const reconcileActiveSignalsAgainstExchange = async () => {
+      try {
+        const currentSignals = signalCenterRecordsRef.current;
+        const activeSignals = currentSignals.filter((s) => s.signalStatus === 'ACTIVE').slice(0, 40);
+        if (activeSignals.length === 0 || !active) return;
+
+        // Ensure every active signal is registered with the 24/7 server worker so monitoring persists after browser close
+        for (const sig of activeSignals) {
+          if (!registeredActiveServerIdsRef.current.has(sig.id)) {
+            registeredActiveServerIdsRef.current.add(sig.id);
+            void fetch('/api/scanner/track-signal', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                id: sig.id,
+                symbol: sig.symbol,
+                exchange: sig.exchange,
+                direction: sig.direction,
+                confidence: sig.confidence,
+                entryPrice: sig.entryPrice || sig.entry,
+                recommendedLeverage: sig.recommendedLeverage || 10,
+                marginMode: sig.marginMode || 'CROSS',
+                stopLoss: sig.stopLoss,
+                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
+                slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+                tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
+                tp2: sig.tpTargets?.[1]?.price ?? sig.tp2,
+                tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
+                riskRewardRatio: sig.riskRewardRatio,
+                signalTier: sig.signalTier,
+                signalStatus: sig.signalStatus,
+                source: sig.source,
+                timeframe: sig.timeframe,
+                smcReason: sig.smcReason,
+                formattedDhakaTime: sig.formattedDhakaTime,
+                createdAt: sig.createdAt,
+              }),
+            }).catch(() => {});
+          }
+        }
+
+        const res = await fetch('/api/scanner/reconcile-signals', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            signals: activeSignals.map((sig) => ({
+              id: sig.id,
+              symbol: sig.symbol,
+              direction: sig.direction,
+              entryPrice: sig.entryPrice || sig.entry,
+              stopLoss: sig.stopLoss,
+              tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
+              tp2: sig.tpTargets?.[1]?.price ?? sig.tp2,
+              tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
+              recommendedLeverage: sig.recommendedLeverage || 10,
+              slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+              createdAt: sig.createdAt,
+            })),
+          }),
+        });
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        const results: any[] = Array.isArray(data?.results) ? data.results : [];
+        if (results.length === 0 || !active) return;
+
+        const resultMap = new Map(results.map((r) => [String(r.id), r]));
+        const changedSignals: CentralSignalRecord[] = [];
+        const now = Date.now();
+
+        setSignalCenterRecords((prev) => {
+          let anyChanged = false;
+          const next = prev.map((sig) => {
+            const evalRes = resultMap.get(sig.id);
+            if (!evalRes || sig.signalStatus !== 'ACTIVE') return sig;
+            if (evalRes.signalStatus !== 'TP HIT' && evalRes.signalStatus !== 'SL HIT') return sig;
+
+            anyChanged = true;
+            const entry = sig.entryPrice || sig.entry || 0;
+            const hitLevels: number[] = Array.isArray(evalRes.tpLevelsHit) ? evalRes.tpLevelsHit : [];
+
+            if (evalRes.signalStatus === 'TP HIT') {
+              const updatedTargets = (sig.tpTargets || []).map((tp) => {
+                if (tp.hit) return tp;
+                if (hitLevels.includes(tp.level) || tp.level === 1) {
+                  return { ...tp, hit: true, hitTimestamp: evalRes.hitAt || now };
+                }
+                return tp;
+              });
+              const updatedSig: CentralSignalRecord = {
+                ...sig,
+                signalStatus: 'TP HIT',
+                tpTargets: updatedTargets,
+                slTrailedToBreakeven: true,
+                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
+                stopLoss: roundCalcPrice(entry),
+                slBasisLabel: 'Breakeven ✓ (10% ROI TP1 Hit)',
+                slPercent: '0.00',
+                slPercentAbs: '0.00',
+                slRoiPercent: '0.0',
+              };
+              changedSignals.push(updatedSig);
+              return updatedSig;
+            }
+
+            const updatedSig: CentralSignalRecord = {
+              ...sig,
+              signalStatus: 'SL HIT',
+              slHitAt: evalRes.hitAt || now,
+              slHitPrice: evalRes.hitPrice || evalRes.livePrice || sig.stopLoss,
+            };
+            changedSignals.push(updatedSig);
+            return updatedSig;
+          });
+
+          if (!anyChanged) return prev;
+          savePersistedSignals(next);
+          return next;
+        });
+
+        if (changedSignals.length > 0) {
+          queueMicrotask(() => {
+            changedSignals.forEach((changedSig) => {
+              pushSignalToCloud(changedSig);
+              if (changedSig.signalStatus === 'TP HIT' || changedSig.signalStatus === 'SL HIT') {
+                setIndicatorAccuracyState(
+                  recordSignalOutcomeForIndicators(
+                    changedSig,
+                    changedSig.signalStatus === 'TP HIT' ? 'TP' : 'SL',
+                    changedSig.slHitAt || now,
+                    enabledIndicatorsMapRef.current
+                  )
+                );
+              }
+            });
+          });
+        }
+      } catch {
+        // Offline or server unavailable; will retry automatically on online/visible
       }
     };
 
@@ -2159,24 +2346,34 @@ export default function App() {
       void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
     };
 
-    void syncServerSignals();
+    void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
+
     const signalSyncTimer = window.setInterval(() => {
       void syncServerSignals();
-    }, 60_000);
+    }, 30_000);
+    const reconcileTimer = window.setInterval(() => {
+      void reconcileActiveSignalsAgainstExchange();
+    }, 90_000);
     const keepAliveTimer = window.setInterval(pingHealthKeepAlive, 4 * 60_000);
 
-    const handleVisibleSync = () => {
+    const handleResumeSync = () => {
       if (document.visibilityState === 'visible') {
-        void syncServerSignals();
+        void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
       }
     };
-    document.addEventListener('visibilitychange', handleVisibleSync);
+    const handleOnlineSync = () => {
+      void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
+    };
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('online', handleOnlineSync);
 
     return () => {
       active = false;
       clearInterval(signalSyncTimer);
+      clearInterval(reconcileTimer);
       clearInterval(keepAliveTimer);
-      document.removeEventListener('visibilitychange', handleVisibleSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('online', handleOnlineSync);
     };
   }, [firebaseEmailVerified, pushSignalToCloud]);
 
@@ -2409,17 +2606,131 @@ export default function App() {
       ),
     [selectedSymbol, liveMarketPriceForDerivatives, candles, liveDerivativesTelemetry, openInterest, oiChangePct, fundingRate]
   );
+  // Keep live system health services synced from /api/system/live-health (zero fake latencies/PostgreSQL rows)
+  useEffect(() => {
+    let active = true;
+    try {
+      localStorage.removeItem('asraful_ex_key');
+      localStorage.removeItem('asraful_ex_sec');
+    } catch {}
+    const refreshHealth = async () => {
+      const tg = getTelegramConfigFromStorage();
+      const liveServices = await fetchLiveSystemServices({
+        firestoreSynced: firestoreSyncedOnceRef.current,
+        wsConnected:
+          rtStats.connectionState === 'LIVE_WSS' || rtStats.connectionState === 'MULTI_EXCHANGE_FEED',
+        telegramConfigured: Boolean(tg.telegramBotToken && tg.telegramChatId),
+      });
+      if (active) setSystemServices(liveServices);
+    };
+    void refreshHealth();
+    const timer = window.setInterval(() => void refreshHealth(), 60_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [rtStats.connectionState]);
+
+  // Keep all Phase 11–14 audits, metrics, and Full Market Summary synchronized with live signalCenterRecords
+  useEffect(() => {
+    const tgReady = Boolean(telegramToken && telegramChatId);
+    const runtimeCtx = {
+      pairsScanned: discoveredPairs.length,
+      telegramConfigured: tgReady,
+      serverActive: true,
+    };
+    setPhase11Audit(runPhase11Audit(signalCenterRecords, runtimeCtx));
+    setPhase11_1Audit(runPhase11_1Audit(signalCenterRecords, runtimeCtx));
+    setPhase12Audit(runPhase12ValidationAudit(signalCenterRecords, tgReady));
+    setPhase12_1Metrics(getPhase12_1Metrics(signalCenterRecords));
+    setPhase12_1Audit(runPhase12_1Audit(signalCenterRecords));
+    setPhase13Tests(runPhase13FinalTests(signalCenterRecords, discoveredPairs.length, tgReady));
+    setPhase13_3Tests(runPhase13_3Tests(signalCenterRecords, runtimeCtx));
+    setStressReport(runPhase13_3StressTest(signalCenterRecords, runtimeCtx));
+    setPhase14Records(generatePhase14Dataset(signalCenterRecords));
+    setPhase14QA(runPhase14QAReport(signalCenterRecords));
+    setFullMarketSummary(runFullMarketScan(signalCenterRecords, discoveredPairs.length));
+  }, [signalCenterRecords, discoveredPairs.length, telegramToken, telegramChatId]);
+
   const multiAgentResult = useMemo(() => {
+    const livePx = liveMarketPriceForDerivatives || candles[candles.length - 1]?.close || 0;
+    // Compute genuine live RSI(14), ADX(14), ATR%, and 30-candle CVD from real candles
+    let liveRsi = 50;
+    let liveAdx = 0;
+    let liveAtrPct = 0;
+    let liveCvdUsd = 0;
+    if (candles.length >= 16) {
+      let gains = 0;
+      let losses = 0;
+      let trSum = 0;
+      let plusDmSum = 0;
+      let minusDmSum = 0;
+      const start = Math.max(1, candles.length - 14);
+      for (let i = start; i < candles.length; i++) {
+        const diff = candles[i].close - candles[i - 1].close;
+        if (diff >= 0) gains += diff;
+        else losses -= diff;
+        const c = candles[i];
+        const prevC = candles[i - 1];
+        const tr = Math.max(c.high - c.low, Math.abs(c.high - prevC.close), Math.abs(c.low - prevC.close));
+        trSum += tr;
+        const upMove = c.high - prevC.high;
+        const downMove = prevC.low - c.low;
+        if (upMove > downMove && upMove > 0) plusDmSum += upMove;
+        if (downMove > upMove && downMove > 0) minusDmSum += downMove;
+      }
+      const n = candles.length - start;
+      liveRsi = losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
+      const atr = trSum / Math.max(1, n);
+      liveAtrPct = livePx > 0 ? (atr / livePx) * 100 : 0;
+      if (trSum > 0) {
+        const plusDi = (plusDmSum / trSum) * 100;
+        const minusDi = (minusDmSum / trSum) * 100;
+        const diSum = plusDi + minusDi;
+        liveAdx = diSum > 0 ? (Math.abs(plusDi - minusDi) / diSum) * 100 : 0;
+      }
+
+      for (const b of candles.slice(-30)) {
+        const span = Math.max(1e-9, b.high - b.low);
+        const buyShare = (b.close - b.low) / span;
+        liveCvdUsd += (buyShare * 2 - 1) * (b.volume || 0) * b.close;
+      }
+    }
+    const resolved = signalCenterRecords.filter(
+      (s) => s.signalStatus === 'TP HIT' || s.signalStatus === 'SL HIT'
+    );
+    const tpWins = resolved.filter((s) => s.signalStatus === 'TP HIT').length;
+    const liveWinRatePct = resolved.length > 0 ? (tpWins / resolved.length) * 100 : 0;
+
     return runMultiAgentAnalysis(
       selectedSymbol,
-      liveMarketPriceForDerivatives || candles[candles.length - 1]?.close || 0,
-      55,
-      28,
+      livePx,
+      liveRsi,
+      liveAdx,
       smcResult.marketTrend,
       fundingRate,
-      derivativesData.openInterestChange24h
+      derivativesData.openInterestChange24h,
+      {
+        fearAndGreedValue: newsSentinel?.fng?.score ?? null,
+        fearAndGreedLabel: newsSentinel?.fng?.label ?? null,
+        macroLockActive: Boolean(newsSentinel?.macroLockActive),
+        macroEventTitle: newsSentinel?.macroLockEvent?.title ?? null,
+        cvdUsd: liveCvdUsd,
+        atrPct: liveAtrPct,
+        winRatePct: liveWinRatePct,
+        resolvedCount: resolved.length,
+      }
     );
-  }, [selectedSymbol, liveMarketPriceForDerivatives, candles, smcResult.marketTrend, fundingRate, derivativesData.openInterestChange24h]);
+  }, [
+    selectedSymbol,
+    liveMarketPriceForDerivatives,
+    candles,
+    smcResult.marketTrend,
+    fundingRate,
+    derivativesData.openInterestChange24h,
+    newsSentinel,
+    signalCenterRecords,
+  ]);
 
   const currentSignal: SignalAnalysis = useMemo(() => {
     if (candles.length < 50) {
@@ -3036,6 +3347,11 @@ export default function App() {
       savePersistedSignals(updated);
       return updated;
     });
+    void fetch('/api/scanner/remove-signal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    }).catch(() => {});
     void deleteSignalFromFirestore(id)
       .then(() => setPendingCloudSyncCount(getPendingSignalSyncCount()))
       .catch(() => {});
@@ -3962,13 +4278,13 @@ export default function App() {
   const lastBacktestRunKeyRef = useRef<string>('');
 
   useEffect(() => {
-    if (selectedSymbolLivePx <= 0) return;
-    const roundedPx = Number(selectedSymbolLivePx.toPrecision(6));
-    const runKey = `${backtestConfig.symbol}|${backtestConfig.timeframe}|${backtestConfig.strategy}|${backtestConfig.initialBalance}|${backtestConfig.leverage}|${backtestConfig.riskPerTrade}|${roundedPx}`;
+    if (selectedSymbolLivePx <= 0 || candles.length < 30) return;
+    const lastCandleTime = candles[candles.length - 1]?.time || 0;
+    const runKey = `${backtestConfig.symbol}|${backtestConfig.timeframe}|${backtestConfig.strategy}|${backtestConfig.initialBalance}|${backtestConfig.leverage}|${backtestConfig.riskPerTrade}|${candles.length}|${lastCandleTime}`;
     if (runKey === lastBacktestRunKeyRef.current) return;
     lastBacktestRunKeyRef.current = runKey;
-    setBacktestResult(runStrategyBacktest(backtestConfig, selectedSymbolLivePx));
-  }, [backtestConfig, selectedSymbolLivePx]);
+    setBacktestResult(runStrategyBacktest(backtestConfig, selectedSymbolLivePx, candles));
+  }, [backtestConfig, selectedSymbolLivePx, candles]);
 
   const chartData = useMemo(() => {
     if (!candles.length) return [];
@@ -6096,9 +6412,8 @@ export default function App() {
                     value={exchangeApiKey}
                     onChange={(e) => {
                       setExchangeApiKey(e.target.value);
-                      localStorage.setItem('asraful_ex_key', e.target.value);
                     }}
-                    placeholder="Enter exchange testnet API key..."
+                    placeholder="Enter exchange testnet API key (session memory only)..."
                     className="w-full mt-1 bg-[#12161F] border border-slate-700 rounded-xl p-2.5 text-white"
                   />
                 </div>
@@ -6109,9 +6424,8 @@ export default function App() {
                     value={exchangeApiSecret}
                     onChange={(e) => {
                       setExchangeApiSecret(e.target.value);
-                      localStorage.setItem('asraful_ex_sec', e.target.value);
                     }}
-                    placeholder="Enter exchange API secret..."
+                    placeholder="Enter exchange API secret (session memory only)..."
                     className="w-full mt-1 bg-[#12161F] border border-slate-700 rounded-xl p-2.5 text-white"
                   />
                 </div>
@@ -6654,7 +6968,7 @@ export default function App() {
             </div>
             <div className="flex items-center gap-3">
               <span className="px-3 py-1.5 rounded-xl bg-emerald-500/20 text-emerald-400 text-xs font-mono font-bold border border-emerald-500/30">
-                24/7 WORKER: ACTIVE (PID #8402)
+                24/7 SERVER WORKER: ACTIVE ({discoveredPairs.length} LIVE PAIRS)
               </span>
               <button
                 onClick={() => {
@@ -6668,6 +6982,19 @@ export default function App() {
           </div>
 
           {/* Telegram Automation Center & Daily Summary Dashboard */}
+          {(() => {
+            const p10Total = signalCenterRecords.length;
+            const p10Qualified = signalCenterRecords.filter((r) => r.confidence >= 80).length;
+            const p10Rejected = signalCenterRecords.filter((r) => r.confidence < 80).length;
+            const p10TgSent = signalCenterRecords.filter((r) => r.telegramStatus === 'SENT' || Boolean(r.messageId)).length;
+            const p10Wins = signalCenterRecords.filter((r) => r.signalStatus === 'TP HIT' || r.signalStatus === 'COMPLETED').length;
+            const p10Losses = signalCenterRecords.filter((r) => r.signalStatus === 'SL HIT').length;
+            const p10Resolved = p10Wins + p10Losses;
+            const p10WinRate = p10Resolved > 0 ? ((p10Wins / p10Resolved) * 100).toFixed(1) : '--';
+            const p10TgConnected = Boolean(telegramToken && telegramChatId);
+            const p10NetPnl = phase12_1Metrics.netSimulatedPnlUsdt;
+            const p10MaxDd = phase12_1Metrics.maxDrawdownPct;
+            return (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Telegram Automation Center (Section H) */}
             <div className="bg-[#151A23] border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
@@ -6677,35 +7004,37 @@ export default function App() {
               <div className="grid grid-cols-2 gap-3 text-xs font-mono">
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[10px]">SCANNER STATUS</div>
-                  <div className="text-emerald-400 font-bold mt-1">ACTIVE (24/7 Server)</div>
+                  <div className="text-emerald-400 font-bold mt-1">{scannerActive ? 'ACTIVE (24/7 Server)' : 'PAUSED'}</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[10px]">TELEGRAM STATUS</div>
-                  <div className="text-emerald-400 font-bold mt-1">CONNECTED & VERIFIED</div>
+                  <div className={`font-bold mt-1 ${p10TgConnected ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {p10TgConnected ? 'CONNECTED & READY' : 'NOT CONFIGURED'}
+                  </div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[10px]">EXCHANGE CONNECTIVITY</div>
-                  <div className="text-cyan-400 font-bold mt-1">Binance & Bybit V5 Live</div>
+                  <div className="text-cyan-400 font-bold mt-1">{discoveredPairs.length} Live Pairs ({rtStats.connectionState})</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[10px]">QUALIFIED SIGNALS (80%+)</div>
-                  <div className="text-white font-bold mt-1">24 Signals</div>
+                  <div className="text-white font-bold mt-1">{p10Qualified} Signals</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                  <div className="text-slate-400 text-[10px]">REJECTED SIGNALS (&lt;80%)</div>
-                  <div className="text-rose-400 font-bold mt-1">18 Signals</div>
+                  <div className="text-slate-400 text-[10px]">SUB-80% SIGNALS</div>
+                  <div className="text-rose-400 font-bold mt-1">{p10Rejected} Signals</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[10px]">SUCCESSFUL BROADCASTS</div>
-                  <div className="text-emerald-400 font-bold mt-1">142 Messages</div>
+                  <div className="text-emerald-400 font-bold mt-1">{p10TgSent} Messages</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                   <div className="text-slate-400 text-[10px]">TP HITS / SL HITS</div>
-                  <div className="text-white font-bold mt-1">98 TP / 18 SL</div>
+                  <div className="text-white font-bold mt-1">{p10Wins} TP / {p10Losses} SL</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                  <div className="text-slate-400 text-[10px]">RETRY QUEUE SIZE</div>
-                  <div className="text-cyan-400 font-bold mt-1">0 (All Delivered)</div>
+                  <div className="text-slate-400 text-[10px]">CLOUD SYNC QUEUE</div>
+                  <div className="text-cyan-400 font-bold mt-1">{pendingCloudSyncCount} Pending</div>
                 </div>
               </div>
             </div>
@@ -6713,32 +7042,36 @@ export default function App() {
             {/* Daily Performance Report (Section I) */}
             <div className="bg-[#151A23] border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
-                <BarChart3 className="w-5 h-5 text-indigo-400" /> Automatic Daily Telegram Report (Section I)
+                <BarChart3 className="w-5 h-5 text-indigo-400" /> Live Signal Performance Report (Section I)
               </h3>
               <div className="bg-[#12161F] p-4 rounded-xl border border-slate-800 space-y-3 text-xs font-mono">
                 <div className="flex justify-between pb-2 border-b border-slate-800">
-                  <span className="text-slate-400">Total Scanned / Qualified:</span>
-                  <span className="text-white font-bold">42 Total / 24 Qualified</span>
+                  <span className="text-slate-400">Total Tracked / Qualified:</span>
+                  <span className="text-white font-bold">{p10Total} Total / {p10Qualified} Qualified</span>
                 </div>
                 <div className="flex justify-between pb-2 border-b border-slate-800">
                   <span className="text-slate-400">Winning / Losing Signals:</span>
-                  <span className="text-emerald-400 font-bold">21 Wins / 3 Losses</span>
+                  <span className="text-emerald-400 font-bold">{p10Wins} Wins / {p10Losses} Losses</span>
                 </div>
                 <div className="flex justify-between pb-2 border-b border-slate-800">
-                  <span className="text-slate-400">Net Paper P&L / Fees:</span>
-                  <span className="text-emerald-400 font-bold">+$1,428.50 USDT (Fees: $42.10)</span>
+                  <span className="text-slate-400">Net Live Signal P&L:</span>
+                  <span className={`font-bold ${p10NetPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {p10NetPnl >= 0 ? '+' : '-'}${Math.abs(p10NetPnl).toLocaleString()} USDT
+                  </span>
                 </div>
                 <div className="flex justify-between pb-2 border-b border-slate-800">
                   <span className="text-slate-400">Resolved Win Rate:</span>
-                  <span className="text-emerald-400 font-bold">87.5%</span>
+                  <span className="text-emerald-400 font-bold">{p10WinRate === '--' ? '-- (0 Resolved)' : `${p10WinRate}%`}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">Maximum Drawdown:</span>
-                  <span className="text-amber-400 font-bold">3.2%</span>
+                  <span className="text-amber-400 font-bold">{p10MaxDd.toFixed(2)}%</span>
                 </div>
               </div>
             </div>
           </div>
+            );
+          })()}
 
           {/* QA Verification Results Grid */}
           <div className="bg-[#151A23] border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
@@ -6877,11 +7210,17 @@ export default function App() {
             </div>
             <div className="flex items-center gap-3">
               <span className="px-3 py-1.5 rounded-xl bg-emerald-500/20 text-emerald-400 text-xs font-mono font-bold border border-emerald-500/30">
-                OVERALL STATUS: ALL 8 DOMAINS PASSED
+                PASSED: {phase11Audit.filter((i) => i.status === 'PASS').length} / {phase11Audit.length} DOMAINS
               </span>
               <button
                 onClick={() => {
-                  setPhase11Audit(runPhase11Audit());
+                  setPhase11Audit(
+                    runPhase11Audit(signalCenterRecords, {
+                      pairsScanned: discoveredPairs.length,
+                      telegramConfigured: Boolean(telegramToken && telegramChatId),
+                      serverActive: true,
+                    })
+                  );
                 }}
                 className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
               >
@@ -6951,11 +7290,17 @@ export default function App() {
             </div>
             <div className="flex items-center gap-3">
               <span className="px-3 py-1.5 rounded-xl bg-indigo-500/20 text-indigo-400 text-xs font-mono font-bold border border-indigo-500/30">
-                STATUS: ALL 7 DOMAINS PASSED
+                PASSED: {phase11_1Audit.filter((i) => i.status === 'PASS').length} / {phase11_1Audit.length} DOMAINS
               </span>
               <button
                 onClick={() => {
-                  setPhase11_1Audit(runPhase11_1Audit());
+                  setPhase11_1Audit(
+                    runPhase11_1Audit(signalCenterRecords, {
+                      pairsScanned: discoveredPairs.length,
+                      telegramConfigured: Boolean(telegramToken && telegramChatId),
+                      serverActive: true,
+                    })
+                  );
                 }}
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
               >
@@ -7090,12 +7435,17 @@ export default function App() {
               </p>
             </div>
             <div className="flex items-center gap-3">
-              <span className="px-3 py-1.5 rounded-xl bg-amber-500/20 text-amber-400 text-xs font-mono font-bold border border-amber-500/30 animate-pulse">
-                30-DAY VALIDATION: IN PROGRESS (DAY 12 / 30)
+              <span className="px-3 py-1.5 rounded-xl bg-amber-500/20 text-amber-400 text-xs font-mono font-bold border border-amber-500/30">
+                LIVE VALIDATION: {signalCenterRecords.length} SIGNALS TRACKED
               </span>
               <button
                 onClick={() => {
-                  setPhase12Audit(runPhase12ValidationAudit());
+                  setPhase12Audit(
+                    runPhase12ValidationAudit(
+                      signalCenterRecords,
+                      Boolean(telegramToken && telegramChatId)
+                    )
+                  );
                 }}
                 className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
               >
@@ -7157,8 +7507,8 @@ export default function App() {
               </span>
               <button
                 onClick={() => {
-                  setPhase12_1Audit(runPhase12_1Audit());
-                  setPhase12_1Metrics(getPhase12_1Metrics());
+                  setPhase12_1Audit(runPhase12_1Audit(signalCenterRecords));
+                  setPhase12_1Metrics(getPhase12_1Metrics(signalCenterRecords));
                 }}
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
               >
@@ -7186,8 +7536,10 @@ export default function App() {
               <div className="text-emerald-400 font-bold text-base">{phase12_1Metrics.resolvedWinRatePct}%</div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl space-y-1">
-              <div className="text-slate-400 text-[10px]">SIMULATED P&L</div>
-              <div className="text-emerald-400 font-bold text-base">+${phase12_1Metrics.netSimulatedPnlUsdt.toLocaleString()}</div>
+              <div className="text-slate-400 text-[10px]">LIVE SIGNAL P&L</div>
+              <div className={`font-bold text-base ${phase12_1Metrics.netSimulatedPnlUsdt >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                {phase12_1Metrics.netSimulatedPnlUsdt >= 0 ? '+' : '-'}${Math.abs(phase12_1Metrics.netSimulatedPnlUsdt).toLocaleString()}
+              </div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl space-y-1">
               <div className="text-slate-400 text-[10px]">PROFIT FACTOR</div>
@@ -7249,7 +7601,13 @@ export default function App() {
               </span>
               <button
                 onClick={() => {
-                  setPhase13Tests(runPhase13FinalTests());
+                  setPhase13Tests(
+                    runPhase13FinalTests(
+                      signalCenterRecords,
+                      discoveredPairs.length,
+                      Boolean(telegramToken && telegramChatId)
+                    )
+                  );
                 }}
                 className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
               >
@@ -7303,6 +7661,14 @@ export default function App() {
           </div>
 
           {/* Monitoring Dashboard (Section 10) */}
+          {(() => {
+            const p13Longs = signalCenterRecords.filter((r) => r.direction === 'LONG').length;
+            const p13Shorts = signalCenterRecords.filter((r) => r.direction === 'SHORT').length;
+            const p13Qualified = signalCenterRecords.filter((r) => r.confidence >= 80).length;
+            const p13AvgConf = signalCenterRecords.length > 0
+              ? (signalCenterRecords.reduce((acc, r) => acc + r.confidence, 0) / signalCenterRecords.length).toFixed(1)
+              : '--';
+            return (
           <div className="bg-[#151A23] border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
             <h3 className="text-base font-bold text-white flex items-center gap-2">
               <Activity className="w-5 h-5 text-cyan-400" /> Live Market Scanner & Monitoring Dashboard (Section 10)
@@ -7310,30 +7676,34 @@ export default function App() {
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4 text-xs font-mono">
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">ELIGIBLE PAIRS</div>
-                <div className="text-white font-bold mt-1">184 Pairs</div>
+                <div className="text-white font-bold mt-1">{discoveredPairs.length} Pairs</div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">SCANNED PAIRS</div>
-                <div className="text-cyan-400 font-bold mt-1">184 / 184 (100%)</div>
+                <div className="text-cyan-400 font-bold mt-1">
+                  {discoveredPairs.length > 0 ? `${discoveredPairs.length} / ${discoveredPairs.length} (100%)` : '0 (Syncing)'}
+                </div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                <div className="text-slate-400 text-[10px]">LONG / SHORT OPPS</div>
-                <div className="text-emerald-400 font-bold mt-1">14 LONG / 9 SHORT</div>
+                <div className="text-slate-400 text-[10px]">LONG / SHORT SIGNALS</div>
+                <div className="text-emerald-400 font-bold mt-1">{p13Longs} LONG / {p13Shorts} SHORT</div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">QUALIFIED (80%+)</div>
-                <div className="text-emerald-400 font-bold mt-1">24 Signals</div>
+                <div className="text-emerald-400 font-bold mt-1">{p13Qualified} Signals</div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">AVG CONFIDENCE</div>
-                <div className="text-indigo-300 font-bold mt-1">88.4%</div>
+                <div className="text-indigo-300 font-bold mt-1">{p13AvgConf === '--' ? '--' : `${p13AvgConf}%`}</div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                <div className="text-slate-400 text-[10px]">WORKER HEARTBEAT</div>
-                <div className="text-emerald-400 font-bold mt-1">ACTIVE (100.0%)</div>
+                <div className="text-slate-400 text-[10px]">LIVE FEED STATUS</div>
+                <div className="text-emerald-400 font-bold mt-1">{rtStats.connectionState}</div>
               </div>
             </div>
           </div>
+            );
+          })()}
 
           {/* Telegram Delivery Monitor (Section 4 & 5) */}
           <div className="bg-[#151A23] border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
@@ -7379,23 +7749,29 @@ export default function App() {
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-4 text-xs font-mono">
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">TOTAL GENERATED</div>
-                <div className="text-white font-bold mt-1">145 Signals</div>
+                <div className="text-white font-bold mt-1">{signalCenterRecords.length} Signals</div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">QUALIFIED (80%+)</div>
-                <div className="text-emerald-400 font-bold mt-1">88 Signals</div>
+                <div className="text-emerald-400 font-bold mt-1">
+                  {signalCenterRecords.filter((r) => r.confidence >= 80).length} Signals
+                </div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                <div className="text-slate-400 text-[10px]">REJECTED (&lt;80%)</div>
-                <div className="text-rose-400 font-bold mt-1">57 Signals</div>
+                <div className="text-slate-400 text-[10px]">SUB-80% SIGNALS</div>
+                <div className="text-rose-400 font-bold mt-1">
+                  {signalCenterRecords.filter((r) => r.confidence < 80).length} Signals
+                </div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
                 <div className="text-slate-400 text-[10px]">SUCCESSFUL DELIVERED</div>
-                <div className="text-emerald-400 font-bold mt-1">142 Messages</div>
+                <div className="text-emerald-400 font-bold mt-1">
+                  {signalCenterRecords.filter((r) => r.telegramStatus === 'SENT' || Boolean(r.messageId)).length} Messages
+                </div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                <div className="text-slate-400 text-[10px]">PENDING / RETRY</div>
-                <div className="text-cyan-400 font-bold mt-1">0 Queue (Clear)</div>
+                <div className="text-slate-400 text-[10px]">PENDING CLOUD SYNC</div>
+                <div className="text-cyan-400 font-bold mt-1">{pendingCloudSyncCount} Pending</div>
               </div>
             </div>
 
@@ -7457,11 +7833,17 @@ export default function App() {
               </span>
               <button
                 onClick={() => {
-                  setPhase13_3Tests(runPhase13_3Tests());
+                  const ctx = {
+                    pairsScanned: discoveredPairs.length,
+                    telegramConfigured: Boolean(telegramToken && telegramChatId),
+                    serverActive: true,
+                  };
+                  setPhase13_3Tests(runPhase13_3Tests(signalCenterRecords, ctx));
+                  setStressReport(runPhase13_3StressTest(signalCenterRecords, ctx));
                 }}
                 className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg flex items-center gap-2"
               >
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <RefreshCw className="w-3.5 h-3.5" />
                 Re-Run Tests A-H
               </button>
             </div>
@@ -7470,19 +7852,23 @@ export default function App() {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs font-mono">
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
               <div className="text-slate-400 text-[10px]">BACKEND WORKER STATUS</div>
-              <div className="text-emerald-400 font-bold mt-1">ACTIVE (24/7 INTERVAL)</div>
+              <div className="text-emerald-400 font-bold mt-1">ACTIVE (24/7 SERVER)</div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
               <div className="text-slate-400 text-[10px]">TELEGRAM DISPATCHER</div>
-              <div className="text-white font-bold mt-1">CONNECTED & VERIFIED</div>
+              <div className={`font-bold mt-1 ${telegramToken && telegramChatId ? 'text-emerald-400' : 'text-amber-400'}`}>
+                {telegramToken && telegramChatId ? 'CONFIGURED & READY' : 'NOT CONFIGURED'}
+              </div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
-              <div className="text-slate-400 text-[10px]">PERSISTENT QUEUE</div>
-              <div className="text-cyan-400 font-bold mt-1">0 PENDING (RETRY READY)</div>
+              <div className="text-slate-400 text-[10px]">CLOUD SYNC QUEUE</div>
+              <div className="text-cyan-400 font-bold mt-1">{pendingCloudSyncCount} PENDING</div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
               <div className="text-slate-400 text-[10px]">SUCCESSFUL BROADCASTS</div>
-              <div className="text-emerald-400 font-bold mt-1">148 MESSAGES</div>
+              <div className="text-emerald-400 font-bold mt-1">
+                {signalCenterRecords.filter((r) => r.telegramStatus === 'SENT' || Boolean(r.messageId)).length} MESSAGES
+              </div>
             </div>
           </div>
 
@@ -7571,8 +7957,8 @@ export default function App() {
               </span>
               <button
                 onClick={() => {
-                  setPhase14Records(generatePhase14Dataset());
-                  setPhase14QA(runPhase14QAReport());
+                  setPhase14Records(generatePhase14Dataset(signalCenterRecords));
+                  setPhase14QA(runPhase14QAReport(signalCenterRecords));
                 }}
                 className="px-4 py-2.5 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg flex items-center gap-2"
               >
@@ -8135,7 +8521,7 @@ export default function App() {
               </span>
               <button
                 onClick={() => {
-                  setFullMarketSummary(runFullMarketScan());
+                  setFullMarketSummary(runFullMarketScan(signalCenterRecords, discoveredPairs.length));
                 }}
                 className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg flex items-center gap-2"
               >
@@ -8263,16 +8649,16 @@ export default function App() {
             <div className="flex items-center gap-3">
               <button
                 onClick={() => {
-                  const rep = runQuantitativeAudit();
+                  const rep = runQuantitativeAudit(signalCenterRecords);
                   setQuantAuditReport(rep);
                 }}
                 className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
               >
-                Run Quantitative Validation Audit (16 Items)
+                Run Quantitative Validation Audit
               </button>
               <button
                 onClick={() => {
-                  const rep = runMetricReconciliation();
+                  const rep = runMetricReconciliation(signalCenterRecords);
                   setMetricReconciliationReport(rep);
                 }}
                 className="px-4 py-2.5 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
@@ -8281,7 +8667,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  const rep = runDatasetConsistencyAudit();
+                  const rep = runDatasetConsistencyAudit(signalCenterRecords);
                   setDatasetConsistencyReport(rep);
                 }}
                 className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
@@ -8290,7 +8676,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  const rep = runBucketDataIntegrityFix();
+                  const rep = runBucketDataIntegrityFix(signalCenterRecords);
                   setBucketIntegrityReport(rep);
                 }}
                 className="px-4 py-2.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg"
@@ -8302,7 +8688,13 @@ export default function App() {
 
           {(() => {
             const liveQuantPx = liveMarketPriceForDerivatives || rtStats.livePrices[selectedSymbol] || candles[candles.length - 1]?.close || 0;
-            const quant = calculateQuantIntelligence(selectedSymbol, liveQuantPx);
+            const symMeta = discoveredPairs.find((p) => p.symbol === selectedSymbol);
+            const btcMeta = discoveredPairs.find((p) => p.symbol === 'BTCUSDT');
+            const quant = calculateQuantIntelligence(selectedSymbol, liveQuantPx, candles, {
+              symbol24hChangePct: symMeta?.change24hPct ?? 0,
+              btc24hChangePct: btcMeta?.change24hPct ?? 0,
+              resolvedSignals: signalCenterRecords,
+            });
             return (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6 font-mono">
                 <div className="bg-[#151A23] border border-slate-800 p-6 rounded-2xl shadow-xl space-y-4">
@@ -8310,7 +8702,9 @@ export default function App() {
                   <div className="space-y-3 text-xs">
                     <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl flex items-center justify-between">
                       <span className="text-slate-400">Order Book Imbalance (OBI)</span>
-                      <span className="font-bold text-emerald-400">+{quant.orderBookImbalance}% (Bullish)</span>
+                      <span className={`font-bold ${quant.orderBookImbalance >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {quant.orderBookImbalance >= 0 ? '+' : ''}{quant.orderBookImbalance}% ({quant.orderBookImbalance >= 0 ? 'Bullish' : 'Bearish'})
+                      </span>
                     </div>
                     <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl flex items-center justify-between">
                       <span className="text-slate-400">Bid/Ask Depth Ratio</span>
@@ -8318,7 +8712,9 @@ export default function App() {
                     </div>
                     <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl flex items-center justify-between">
                       <span className="text-slate-400">Cumulative Volume Delta</span>
-                      <span className="font-bold text-cyan-400">+{quant.cumulativeVolumeDelta.toLocaleString()} USDT</span>
+                      <span className={`font-bold ${quant.cumulativeVolumeDelta >= 0 ? 'text-cyan-400' : 'text-rose-400'}`}>
+                        {quant.cumulativeVolumeDelta >= 0 ? '+' : ''}{quant.cumulativeVolumeDelta.toLocaleString()} USDT
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -8549,7 +8945,7 @@ export default function App() {
               onClick={() => {
                 const livePx = liveMarketPriceForDerivatives || rtStats.livePrices[selectedSymbol] || candles[candles.length - 1]?.close || 0;
                 if (livePx > 0) {
-                  setBacktestResult(runStrategyBacktest(backtestConfig, livePx));
+                  setBacktestResult(runStrategyBacktest(backtestConfig, livePx, candles));
                 }
               }}
               className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg shadow-emerald-600/20"

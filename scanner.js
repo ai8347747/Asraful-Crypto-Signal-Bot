@@ -926,16 +926,89 @@ async function updateOpenFirestoreSignals(db, pairs) {
       }
       if (!Number.isFinite(livePrice) || livePrice <= 0) return;
 
-      const hitTp1 =
-        Number.isFinite(tp1) && tp1 > 0 && (direction === 'LONG' ? livePrice >= tp1 : livePrice <= tp1);
-      const hitSl =
-        Number.isFinite(stopLoss) && stopLoss > 0 && (direction === 'LONG' ? livePrice <= stopLoss : livePrice >= stopLoss);
+      const isLong = direction === 'LONG';
+      const createdAtMs =
+        typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
+          ? data.createdAtMs
+          : typeof data.createdAt?.toMillis === 'function'
+          ? data.createdAt.toMillis()
+          : now - 30 * 60_000;
+      const leverage = Number(data.recommendedLeverage) || 10;
+      const slTrailed = Boolean(data.slTrailedToBreakeven);
+
+      let hitTp1 = false;
+      let hitSl = false;
+      let hitTimestamp = now;
+      let slHitPrice = livePrice;
+
+      // 1. Chronological candle high/low sweep since signal creation (catches wicks between 15m cron runs)
+      try {
+        const ageMinutes = Math.max(1, (now - createdAtMs) / 60_000);
+        const tf = ageMinutes <= 750 ? '5m' : '15m';
+        const recentCandles = await fetchCandles(symbol, tf, 160);
+        for (const bar of recentCandles) {
+          if (!bar || bar.time + (tf === '5m' ? 300_000 : 900_000) < createdAtMs) continue;
+          const barTp1 =
+            (Number.isFinite(tp1) && tp1 > 0 && (isLong ? bar.high >= tp1 : bar.low <= tp1)) ||
+            (((isLong ? bar.high - entryPrice : entryPrice - bar.low) / entryPrice) * leverage * 100 >= 10);
+          const barSl =
+            !slTrailed &&
+            Number.isFinite(stopLoss) &&
+            stopLoss > 0 &&
+            (isLong ? bar.low <= stopLoss : bar.high >= stopLoss);
+
+          if (barTp1 && barSl) {
+            // Conservative tie-breaker on same candle: check distance from candle open
+            const distTp = Math.abs(bar.open - (tp1 || entryPrice));
+            const distSl = Math.abs(bar.open - stopLoss);
+            if (distTp <= distSl) {
+              hitTp1 = true;
+              hitTimestamp = bar.time;
+            } else {
+              hitSl = true;
+              hitTimestamp = bar.time;
+              slHitPrice = stopLoss;
+            }
+            break;
+          } else if (barTp1) {
+            hitTp1 = true;
+            hitTimestamp = bar.time;
+            break;
+          } else if (barSl) {
+            hitSl = true;
+            hitTimestamp = bar.time;
+            slHitPrice = stopLoss;
+            break;
+          }
+        }
+      } catch {
+        // Continue to instant live price evaluation below
+      }
+
+      // 2. Instant live ticker evaluation
+      if (!hitTp1 && !hitSl) {
+        const liveRoiPct =
+          ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * leverage * 100;
+        if ((Number.isFinite(tp1) && tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) || liveRoiPct >= 10) {
+          hitTp1 = true;
+          hitTimestamp = now;
+        } else if (
+          !slTrailed &&
+          Number.isFinite(stopLoss) &&
+          stopLoss > 0 &&
+          (isLong ? livePrice <= stopLoss : livePrice >= stopLoss)
+        ) {
+          hitSl = true;
+          hitTimestamp = now;
+          slHitPrice = livePrice;
+        }
+      }
 
       if (hitTp1) {
         tpHits += 1;
         const tpTargets = Array.isArray(data.tpTargets)
           ? data.tpTargets.map((t, idx) =>
-              idx === 0 ? { ...t, hit: true, hitAt: t.hitAt || now } : t
+              idx === 0 ? { ...t, hit: true, hitAt: t.hitAt || hitTimestamp, hitTimestamp: t.hitTimestamp || hitTimestamp } : t
             )
           : undefined;
         const patch = {
@@ -943,7 +1016,7 @@ async function updateOpenFirestoreSignals(db, pairs) {
           originalStopLoss: Number(data.originalStopLoss) || stopLoss,
           stopLoss: entryPrice,
           slTrailedToBreakeven: true,
-          updatedAt: now,
+          updatedAt: FieldValue.serverTimestamp(),
           ...(tpTargets ? { tpTargets } : {}),
         };
         await docSnap.ref.set(patch, { merge: true }).catch((e) => {
@@ -955,7 +1028,9 @@ async function updateOpenFirestoreSignals(db, pairs) {
           .set(
             {
               signalStatus: 'SL HIT',
-              updatedAt: now,
+              slHitAt: hitTimestamp,
+              slHitPrice,
+              updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           )

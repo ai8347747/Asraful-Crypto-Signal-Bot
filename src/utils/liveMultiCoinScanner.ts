@@ -60,17 +60,17 @@ export interface ScanCandle {
 }
 
 export const TRACKED_SCAN_PAIRS: { symbol: string; basePrice: number; vol: number; exchange: 'Binance Futures' | 'Bybit V5' }[] = [
-  { symbol: 'BTCUSDT', basePrice: 92450, vol: 0.015, exchange: 'Binance Futures' },
-  { symbol: 'ETHUSDT', basePrice: 3420, vol: 0.02, exchange: 'Binance Futures' },
-  { symbol: 'SOLUSDT', basePrice: 195.5, vol: 0.03, exchange: 'Binance Futures' },
-  { symbol: 'BNBUSDT', basePrice: 645, vol: 0.018, exchange: 'Binance Futures' },
-  { symbol: 'XRPUSDT', basePrice: 2.35, vol: 0.032, exchange: 'Binance Futures' },
-  { symbol: 'ADAUSDT', basePrice: 0.85, vol: 0.032, exchange: 'Binance Futures' },
-  { symbol: 'DOGEUSDT', basePrice: 0.38, vol: 0.04, exchange: 'Binance Futures' },
-  { symbol: 'AVAXUSDT', basePrice: 42.5, vol: 0.028, exchange: 'Bybit V5' },
-  { symbol: 'LINKUSDT', basePrice: 22.8, vol: 0.025, exchange: 'Bybit V5' },
-  { symbol: 'TONUSDT', basePrice: 6.15, vol: 0.026, exchange: 'Bybit V5' },
-  { symbol: 'ONDOUSDT', basePrice: 1.48, vol: 0.036, exchange: 'Binance Futures' },
+  { symbol: 'BTCUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'ETHUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'SOLUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'BNBUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'XRPUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'ADAUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'DOGEUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
+  { symbol: 'AVAXUSDT', basePrice: 0, vol: 0, exchange: 'Bybit V5' },
+  { symbol: 'LINKUSDT', basePrice: 0, vol: 0, exchange: 'Bybit V5' },
+  { symbol: 'TONUSDT', basePrice: 0, vol: 0, exchange: 'Bybit V5' },
+  { symbol: 'ONDOUSDT', basePrice: 0, vol: 0, exchange: 'Binance Futures' },
 ];
 
 export const SIGNAL_TIMEFRAMES = ['15m', '1h'] as const;

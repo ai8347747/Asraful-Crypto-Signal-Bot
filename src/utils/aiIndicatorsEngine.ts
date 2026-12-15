@@ -784,11 +784,12 @@ export function computeAiIndicatorSuite(params: {
     for (let i = n - look; i < n; i++) volSum += Math.abs(closes[i] - closes[i - 1]);
     ker = Number(clamp(volSum > 0 ? netChg / volSum : 0.5, 0.05, 0.98).toFixed(2));
   }
-  const noisePenalty = entropyPct > 78 || ker < 0.22 ? Math.round((entropyPct - 70) * 0.4 + (0.25 - Math.min(0.25, ker)) * 25) : 0;
+  const entropyScore = clamp(Math.round((100 - entropyPct) * 0.55 + ker * 45), 35, 95);
+  const noisePenalty = entropyPct >= 72 || ker < 0.28 ? Math.round(Math.max(0, entropyPct - 66) * 0.4 + Math.max(0, 0.30 - ker) * 25) : 0;
   const predictabilityLabel: 'HIGH' | 'MODERATE' | 'NOISY' =
-    ker >= 0.45 && entropyPct <= 68 ? 'HIGH' : noisePenalty > 0 ? 'NOISY' : 'MODERATE';
+    ker >= 0.45 && entropyPct <= 66 ? 'HIGH' : noisePenalty > 0 || entropyScore < 50 ? 'NOISY' : 'MODERATE';
   const entropyVote: AiVote =
-    predictabilityLabel === 'NOISY' ? 'NEUTRAL' : kalmanDir === 'BULL' ? 'BULL' : 'BEAR';
+    predictabilityLabel === 'NOISY' || entropyScore < 50 ? 'NEUTRAL' : kalmanDir === 'BULL' ? 'BULL' : 'BEAR';
 
   // =========================================================================
   // MODULE 7: AI Volume Profile (VPVR) & Institutional Order Flow (VPIN / CVD)

@@ -118,78 +118,28 @@ export function isBlockedNonCryptoSymbol(rawSymbol: string): boolean {
 }
 
 /**
- * Curated high-liquidity universal USDT perpetual/spot catalog (55+ active coins)
- * used as instant Day-0 seed before live discovery from Binance + Bybit + Bitget completes.
+ * Curated high-liquidity universal USDT perpetual/spot symbol whitelist (55+ active crypto coins)
+ * used solely as a symbol bootstrap until live discovery from Binance + Bybit + Bitget + OKX returns real prices & volumes.
+ * Zero hardcoded prices or synthetic volumes.
  */
 export const DEFAULT_UNIVERSAL_PAIRS: DiscoveredPair[] = [
-  ['BTCUSDT', 92450, 18_500_000_000, 0.015],
-  ['ETHUSDT', 3420, 12_200_000_000, 0.02],
-  ['SOLUSDT', 195.5, 4_800_000_000, 0.03],
-  ['XRPUSDT', 2.35, 3_600_000_000, 0.032],
-  ['BNBUSDT', 645, 2_100_000_000, 0.018],
-  ['DOGEUSDT', 0.38, 2_900_000_000, 0.04],
-  ['SUIUSDT', 3.45, 1_850_000_000, 0.042],
-  ['PEPEUSDT', 0.000018, 1_650_000_000, 0.055],
-  ['ADAUSDT', 0.85, 1_450_000_000, 0.032],
-  ['AVAXUSDT', 42.5, 1_120_000_000, 0.028],
-  ['LINKUSDT', 22.8, 980_000_000, 0.025],
-  ['WIFUSDT', 2.45, 920_000_000, 0.052],
-  ['TONUSDT', 6.15, 760_000_000, 0.028],
-  ['ONDOUSDT', 1.48, 720_000_000, 0.036],
-  ['RENDERUSDT', 8.4, 680_000_000, 0.042],
-  ['APTUSDT', 11.2, 640_000_000, 0.038],
-  ['ARBUSDT', 0.72, 620_000_000, 0.038],
-  ['OPUSDT', 1.85, 580_000_000, 0.038],
-  ['NEARUSDT', 6.85, 560_000_000, 0.036],
-  ['INJUSDT', 24.5, 520_000_000, 0.04],
-  ['FETUSDT', 1.55, 510_000_000, 0.045],
-  ['TIAUSDT', 6.4, 490_000_000, 0.044],
-  ['SEIUSDT', 0.52, 470_000_000, 0.045],
-  ['JUPUSDT', 1.05, 450_000_000, 0.042],
-  ['TAOUSDT', 515, 440_000_000, 0.046],
-  ['WLDUSDT', 2.6, 430_000_000, 0.045],
-  ['ENAUSDT', 0.82, 420_000_000, 0.048],
-  ['PENDLEUSDT', 5.2, 390_000_000, 0.044],
-  ['DOTUSDT', 7.8, 380_000_000, 0.03],
-  ['LTCUSDT', 108, 370_000_000, 0.025],
-  ['BCHUSDT', 485, 360_000_000, 0.028],
-  ['UNIUSDT', 13.4, 350_000_000, 0.032],
-  ['AAVEUSDT', 295, 345_000_000, 0.034],
-  ['TRXUSDT', 0.24, 340_000_000, 0.022],
-  ['FILUSDT', 5.8, 320_000_000, 0.035],
-  ['ATOMUSDT', 8.1, 310_000_000, 0.032],
-  ['ICPUSDT', 11.4, 305_000_000, 0.036],
-  ['STXUSDT', 2.15, 295_000_000, 0.038],
-  ['IMXUSDT', 1.75, 285_000_000, 0.04],
-  ['RUNEUSDT', 5.4, 280_000_000, 0.042],
-  ['GALAUSDT', 0.038, 275_000_000, 0.048],
-  ['ETCUSDT', 29.5, 260_000_000, 0.028],
-  ['XLMUSDT', 0.42, 255_000_000, 0.035],
-  ['HBARUSDT', 0.28, 250_000_000, 0.038],
-  ['VETUSDT', 0.046, 240_000_000, 0.036],
-  ['ALGOUSDT', 0.36, 235_000_000, 0.036],
-  ['MKRUSDT', 1820, 225_000_000, 0.03],
-  ['CRVUSDT', 0.78, 220_000_000, 0.044],
-  ['LDOUSDT', 1.92, 215_000_000, 0.04],
-  ['ORDIUSDT', 36.5, 210_000_000, 0.046],
-  ['PYTHUSDT', 0.44, 205_000_000, 0.042],
-  ['JTOUSDT', 3.25, 198_000_000, 0.044],
-  ['BONKUSDT', 0.000032, 195_000_000, 0.055],
-  ['FLOKIUSDT', 0.00021, 190_000_000, 0.052],
-  ['SHIBUSDT', 0.000024, 185_000_000, 0.048],
-].map(([sym, _seedPrice, vol24h, volatility]) => {
-  const symbol = sym as string;
-  return {
-    symbol,
-    baseCoin: symbol.replace(/USDT$/, ''),
-    markPrice: 0,
-    quoteVolume24h: vol24h as number,
-    change24hPct: 0,
-    vol: volatility as number,
-    prices: {},
-    exchanges: { binance: true, bybit: true, bitget: true, okx: true, kucoin: true },
-  };
-});
+  'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'DOGEUSDT', 'SUIUSDT', 'PEPEUSDT',
+  'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'WIFUSDT', 'TONUSDT', 'ONDOUSDT', 'RENDERUSDT', 'APTUSDT',
+  'ARBUSDT', 'OPUSDT', 'NEARUSDT', 'INJUSDT', 'FETUSDT', 'TIAUSDT', 'SEIUSDT', 'JUPUSDT',
+  'TAOUSDT', 'WLDUSDT', 'ENAUSDT', 'PENDLEUSDT', 'DOTUSDT', 'LTCUSDT', 'BCHUSDT', 'UNIUSDT',
+  'AAVEUSDT', 'TRXUSDT', 'FILUSDT', 'ATOMUSDT', 'ICPUSDT', 'STXUSDT', 'IMXUSDT', 'RUNEUSDT',
+  'GALAUSDT', 'ETCUSDT', 'XLMUSDT', 'HBARUSDT', 'VETUSDT', 'ALGOUSDT', 'MKRUSDT', 'CRVUSDT',
+  'LDOUSDT', 'ORDIUSDT', 'PYTHUSDT', 'JTOUSDT', 'BONKUSDT', 'FLOKIUSDT', 'SHIBUSDT',
+].map((symbol) => ({
+  symbol,
+  baseCoin: symbol.replace(/USDT$/, ''),
+  markPrice: 0,
+  quoteVolume24h: 0,
+  change24hPct: 0,
+  vol: 0,
+  prices: {},
+  exchanges: { binance: true, bybit: true, bitget: true, okx: true, kucoin: true },
+}));
 
 // Seeded with our verified crypto pairs; replaced/updated by live Binance USDT-M Futures + Bybit/Bitget whitelist on discovery
 const liveVerifiedCryptoWhitelist = new Set<string>(DEFAULT_UNIVERSAL_PAIRS.map((p) => p.symbol));

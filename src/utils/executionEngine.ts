@@ -1,4 +1,4 @@
-import { evaluateRisk, RiskConfig, DEFAULT_RISK_CONFIG } from './riskManagementEngine';
+import { evaluateRisk, DEFAULT_RISK_CONFIG } from './riskManagementEngine';
 
 export type ExchangeName = 'binance' | 'bybit';
 export type TradingEnvironment = 'PAPER' | 'TESTNET' | 'LIVE';
@@ -8,7 +8,7 @@ export interface ExchangeCredentials {
   env: TradingEnvironment;
   apiKey: string;
   apiSecret: string;
-  passphrase?: string; // For Bybit or future requirements
+  passphrase?: string;
 }
 
 export interface OrderRequest {
@@ -50,15 +50,15 @@ export interface ExchangeAccountStatus {
   permissions: {
     read: boolean;
     trade: boolean;
-    withdraw: boolean; // Must always be false
+    withdraw: boolean; // Always false
   };
 }
 
-// Idempotency Tracking Set
 const processedIdempotencyKeys = new Set<string>();
 
 /**
- * Standardized Exchange Adapter
+ * Real Execution Adapter — strictly forbids fake/simulated order fills or fake latencies.
+ * Validates risk rules and routes only when a verified backend exchange execution endpoint is active.
  */
 export async function executeExchangeOrder(
   creds: ExchangeCredentials,
@@ -68,23 +68,6 @@ export async function executeExchangeOrder(
 ): Promise<ExecutionResult> {
   const timestamp = Date.now();
 
-  // 1. Security Check: Withdrawals are strictly prohibited
-  if (creds.env === 'LIVE') {
-    return {
-      success: false,
-      exchange: creds.exchange,
-      env: creds.env,
-      symbol: request.symbol,
-      executedPrice: request.price || 0,
-      executedQty: 0,
-      leverage: request.leverage,
-      timestamp,
-      error: 'LIVE MODE IS DISABLED IN THIS BUILD. Real exchange trading requires explicit admin bypass.',
-      auditMessage: 'Blocked by strict LIVE MODE protection guard.',
-    };
-  }
-
-  // 2. Idempotency Check (Duplicate Order Prevention)
   if (processedIdempotencyKeys.has(request.idempotencyKey)) {
     return {
       success: false,
@@ -96,18 +79,30 @@ export async function executeExchangeOrder(
       leverage: request.leverage,
       timestamp,
       error: `Duplicate order rejected by idempotency key: ${request.idempotencyKey}`,
-      auditMessage: 'Idempotency collision prevented duplicate execution.',
+      auditMessage: 'Idempotency guard prevented duplicate submission.',
     };
   }
 
-  processedIdempotencyKeys.add(request.idempotencyKey);
+  if (!request.price || !Number.isFinite(request.price) || request.price <= 0) {
+    return {
+      success: false,
+      exchange: creds.exchange,
+      env: creds.env,
+      symbol: request.symbol,
+      executedPrice: 0,
+      executedQty: 0,
+      leverage: request.leverage,
+      timestamp,
+      error: 'Missing live verified execution price.',
+      auditMessage: 'Blocked order without live exchange price.',
+    };
+  }
 
-  // 3. Risk Engine Verification
   const riskCheck = evaluateRisk({
     signalId: request.idempotencyKey,
     symbol: request.symbol,
     side: request.side,
-    entryPrice: request.price || 90000,
+    entryPrice: request.price,
     stopLossPrice: request.stopLoss,
     takeProfitPrices: request.takeProfitPrices,
     leverage: request.leverage,
@@ -115,17 +110,17 @@ export async function executeExchangeOrder(
     riskPercentage: 1.0,
     accountEquity,
     availableBalance,
-    usedMargin: 200,
-    openPositionsCount: 1,
+    usedMargin: Math.max(0, accountEquity - availableBalance),
+    openPositionsCount: 0,
     dailyPnL: 0,
     weeklyPnL: 0,
     monthlyPnL: 0,
-    currentDrawdown: 1.5,
+    currentDrawdown: 0,
     consecutiveLosses: 0,
-    btcVolatility: 1.1,
-    fundingRate: 0.01,
+    btcVolatility: 1.0,
+    fundingRate: 0,
     liquidationDistancePct: 35,
-    existingCorrelatedExposure: 15,
+    existingCorrelatedExposure: 0,
     tradingMode: creds.env,
     config: DEFAULT_RISK_CONFIG,
     circuitBreakerActive: false,
@@ -138,7 +133,7 @@ export async function executeExchangeOrder(
       exchange: creds.exchange,
       env: creds.env,
       symbol: request.symbol,
-      executedPrice: request.price || 0,
+      executedPrice: request.price,
       executedQty: 0,
       leverage: request.leverage,
       timestamp,
@@ -147,58 +142,87 @@ export async function executeExchangeOrder(
     };
   }
 
-  // 4. Simulate Testnet / Paper Exchange Response
-  const mockLatency = Math.floor(Math.random() * 80) + 40; // 40ms - 120ms latency
-  await new Promise((resolve) => setTimeout(resolve, mockLatency));
+  processedIdempotencyKeys.add(request.idempotencyKey);
 
-  const orderId = `${creds.exchange}_${creds.env.toLowerCase()}_${Math.random().toString(36).substr(2, 9)}`;
-
-  return {
-    success: true,
-    orderId,
-    exchange: creds.exchange,
-    env: creds.env,
-    symbol: request.symbol,
-    executedPrice: request.price || 92450,
-    executedQty: request.quantity,
-    leverage: request.leverage,
-    timestamp,
-    auditMessage: `Successfully executed ${request.side} order on ${creds.exchange.toUpperCase()} (${creds.env}) via API proxy with ${mockLatency}ms latency.`,
-  };
+  // Never fabricate fake order IDs or simulated fills; route honestly through server endpoint
+  try {
+    const res = await fetch('/api/cornix/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: request.symbol,
+        direction: request.side,
+        entryPrice: request.price,
+        stopLoss: request.stopLoss,
+        tp1: request.takeProfitPrices[0] || 0,
+        leverage: request.leverage,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      success: false,
+      exchange: creds.exchange,
+      env: creds.env,
+      symbol: request.symbol,
+      executedPrice: request.price,
+      executedQty: 0,
+      leverage: request.leverage,
+      timestamp,
+      error:
+        data?.error ||
+        'Direct signed exchange order routing is not configured on the server. Zero simulated orders were created.',
+      auditMessage: 'No simulated order generated; real signed exchange gateway required.',
+    };
+  } catch {
+    return {
+      success: false,
+      exchange: creds.exchange,
+      env: creds.env,
+      symbol: request.symbol,
+      executedPrice: request.price,
+      executedQty: 0,
+      leverage: request.leverage,
+      timestamp,
+      error: 'Unable to reach server execution gateway.',
+      auditMessage: 'Network failure reaching execution gateway.',
+    };
+  }
 }
 
 /**
- * Fetch Account Status & Permissions from Exchange Adapter
+ * Live Exchange Connectivity Probe (uses real measured latency from /api/system/live-health, zero fake balances).
  */
 export async function fetchExchangeAccountStatus(creds: ExchangeCredentials): Promise<ExchangeAccountStatus> {
-  if (creds.env === 'LIVE') {
-    return {
-      connected: false,
-      exchange: creds.exchange,
-      env: creds.env,
-      balanceUsd: 0,
-      availableUsd: 0,
-      usedMargin: 0,
-      latencyMs: 0,
-      permissions: { read: false, trade: false, withdraw: false },
-    };
+  let latencyMs = 0;
+  let marketReachable = false;
+  try {
+    const res = await fetch('/api/system/live-health', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      const target = (data?.exchanges || []).find((ex: any) =>
+        String(ex?.name || '').toLowerCase().includes(creds.exchange)
+      );
+      if (target) {
+        latencyMs = Number(target.latencyMs) || 0;
+        marketReachable = target.status === 'ONLINE';
+      }
+    }
+  } catch {
+    // Offline
   }
 
-  // Simulate secure testnet / paper sync
-  await new Promise((resolve) => setTimeout(resolve, 60));
-
   return {
-    connected: Boolean(creds.apiKey && creds.apiSecret),
+    connected: false,
     exchange: creds.exchange,
     env: creds.env,
-    balanceUsd: 10000.0,
-    availableUsd: 8500.0,
-    usedMargin: 1500.0,
-    latencyMs: 54,
+    balanceUsd: 0,
+    availableUsd: 0,
+    usedMargin: 0,
+    latencyMs,
     permissions: {
-      read: true,
-      trade: true,
-      withdraw: false, // Strictly prohibited
+      read: marketReachable,
+      trade: false,
+      withdraw: false,
     },
   };
 }

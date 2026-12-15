@@ -176,80 +176,68 @@ const WinRateRing: React.FC<{
 WinRateRing.displayName = 'WinRateRing';
 
 /**
- * Compact Mini Sparkline Wave / Bar Preview (Right of card before ON/OFF toggle)
- * Deterministic per indicator shape + tinted dynamically by live bias / win rate.
+ * Compact Mini Sparkline driven 100% by real resolved TP/SL outcomes for this indicator.
+ * Renders a genuine cumulative performance curve (or a clean neutral baseline when 0 live outcomes exist yet).
  */
 const MiniIndicatorSparkline: React.FC<{
-  id: string;
-  category: string;
+  outcomes: Array<'TP' | 'SL'>;
   winPct: number | null;
   enabled: boolean;
-}> = React.memo(({ id, category, winPct, enabled }) => {
-  // Hash indicator id for distinct realistic wave shapes
-  let seed = 0;
-  for (let i = 0; i < id.length; i++) {
-    seed = (seed * 31 + id.charCodeAt(i)) % 997;
-  }
-
-  const isBarMode =
-    category === 'Volume, VPVR & Orderflow' && (id.includes('vpvr') || id.includes('footprint'));
-  const isPositive = winPct === null ? seed % 3 !== 0 : winPct >= 55;
-  const primaryColor = !enabled ? '#475569' : isPositive ? '#10B981' : '#F43F5E';
-  const secondaryColor = !enabled ? '#334155' : isPositive ? '#F43F5E' : '#10B981';
-
-  if (isBarMode) {
-    const heights = [6, 11, 16, 9, 19, 14, 21, 12];
+}> = React.memo(({ outcomes, winPct, enabled }) => {
+  if (!outcomes || outcomes.length === 0) {
     return (
-      <svg width="46" height="24" viewBox="0 0 46 24" className="shrink-0 opacity-90" aria-hidden="true">
-        {heights.map((baseH, idx) => {
-          const h = Math.max(4, ((baseH + ((seed + idx * 7) % 9)) % 20) + 3);
-          const isUpBar = (idx + seed) % 3 !== 0;
-          return (
-            <rect
-              key={idx}
-              x={idx * 5.6 + 1}
-              y={23 - h}
-              width="3.6"
-              rx="1"
-              height={h}
-              fill={!enabled ? '#334155' : isUpBar ? '#10B981' : '#F43F5E'}
-              opacity={isUpBar ? 0.85 : 0.65}
-            />
-          );
-        })}
+      <svg width="46" height="24" viewBox="0 0 46 24" className="shrink-0 opacity-70" aria-hidden="true">
+        <line
+          x1="2"
+          y1="12"
+          x2="44"
+          y2="12"
+          stroke={enabled ? '#475569' : '#334155'}
+          strokeWidth="1.4"
+          strokeDasharray="3 3"
+          strokeLinecap="round"
+        />
       </svg>
     );
   }
 
-  // Dual-wave institutional sparkline (emerald + rose reference curves)
-  const pts1: string[] = [];
-  const pts2: string[] = [];
-  for (let i = 0; i < 8; i++) {
-    const x = 2 + i * 6;
-    const wave1 = Math.sin((i + (seed % 7)) * 0.95) * 6 + (isPositive ? 15 - i * 1.15 : 8 + i * 1.15);
-    const wave2 = Math.cos((i + (seed % 5)) * 0.85) * 5 + 13;
-    pts1.push(`${x.toFixed(1)},${Math.max(3, Math.min(21, wave1)).toFixed(1)}`);
-    pts2.push(`${x.toFixed(1)},${Math.max(3, Math.min(21, wave2)).toFixed(1)}`);
+  const recent = outcomes.slice(-12);
+  const cumulative: number[] = [0];
+  let acc = 0;
+  for (const o of recent) {
+    acc += o === 'TP' ? 1 : -1;
+    cumulative.push(acc);
   }
 
+  const minVal = Math.min(...cumulative);
+  const maxVal = Math.max(...cumulative);
+  const span = Math.max(1, maxVal - minVal);
+  const stepX = 42 / Math.max(1, cumulative.length - 1);
+  const pts = cumulative.map((v, idx) => {
+    const x = 2 + idx * stepX;
+    const norm = (v - minVal) / span;
+    const y = 20 - norm * 16;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+
+  const primaryColor = !enabled
+    ? '#475569'
+    : winPct !== null && winPct >= 65
+    ? '#10B981'
+    : winPct !== null && winPct >= 50
+    ? '#F59E0B'
+    : '#F43F5E';
+
   return (
-    <svg width="46" height="24" viewBox="0 0 46 24" className="shrink-0 opacity-90" aria-hidden="true">
-      <polyline
-        fill="none"
-        stroke={secondaryColor}
-        strokeWidth="1.2"
-        strokeOpacity="0.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        points={pts2.join(' ')}
-      />
+    <svg width="46" height="24" viewBox="0 0 46 24" className="shrink-0 opacity-95" aria-hidden="true">
+      <line x1="2" y1="12" x2="44" y2="12" stroke="#1E293B" strokeWidth="1" />
       <polyline
         fill="none"
         stroke={primaryColor}
-        strokeWidth="1.7"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
-        points={pts1.join(' ')}
+        points={pts.join(' ')}
       />
     </svg>
   );
@@ -326,13 +314,28 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
     return list;
   }, [report, aiSuite]);
 
+  const recentOutcomesByIndicator = useMemo(() => {
+    const map: Record<string, Array<'TP' | 'SL'>> = {};
+    const entries = Object.values(resolvedAccuracyState.processedSignals || {}).sort(
+      (a, b) => (a.resolvedAt || 0) - (b.resolvedAt || 0)
+    );
+    for (const entry of entries) {
+      for (const indId of entry.indicatorIds || []) {
+        if (!map[indId]) map[indId] = [];
+        map[indId].push(entry.outcome);
+      }
+    }
+    return map;
+  }, [resolvedAccuracyState]);
+
   const enrichedIndicators = useMemo(() => {
     return allIndicators.map((ind, index) => ({
       ...ind,
       defaultIndex: index,
       stats: getIndicatorStats(resolvedAccuracyState, ind.id),
+      outcomes: recentOutcomesByIndicator[ind.id] || [],
     }));
-  }, [allIndicators, resolvedAccuracyState]);
+  }, [allIndicators, resolvedAccuracyState, recentOutcomesByIndicator]);
 
   const filterChips = useMemo(
     (): { id: FilterChipId; label: string; hot?: boolean }[] => [
@@ -572,8 +575,7 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
         <div className="flex items-center gap-2.5 shrink-0">
           <div className="hidden xs:block sm:block">
             <MiniIndicatorSparkline
-              id={ind.id}
-              category={ind.category}
+              outcomes={recentOutcomesByIndicator[ind.id] || []}
               winPct={allTimeWinPct}
               enabled={enabled}
             />

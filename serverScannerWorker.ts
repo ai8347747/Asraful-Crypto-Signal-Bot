@@ -6,6 +6,10 @@
  * broadcasting stay active 24/7 even when no browser tab is open.
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 export interface ServerDiscoveredSignal {
   id: string;
   symbol: string;
@@ -14,7 +18,7 @@ export interface ServerDiscoveredSignal {
   confidence: number;
   entryPrice: number;
   recommendedLeverage: number;
-  marginMode: 'CROSS';
+  marginMode: 'CROSS' | 'ISOLATED';
   stopLoss: number;
   originalStopLoss?: number;
   slTrailedToBreakeven: boolean;
@@ -27,12 +31,42 @@ export interface ServerDiscoveredSignal {
   signalTier: 'SNIPER' | 'HIGH_PROBABILITY';
   signalStatus: 'ACTIVE' | 'TP HIT' | 'SL HIT';
   telegramStatus: 'SENT' | 'PENDING' | 'FAILED';
-  source: 'AUTO_SCANNER';
+  source: 'AUTO_SCANNER' | 'LIVE_SCANNER' | 'CLOUD_SCANNER';
   timeframe: string;
   smcReason: string;
   formattedDhakaTime: string;
   createdAt: number;
   updatedAt: number;
+  tp1HitAt?: number;
+  slHitAt?: number;
+  slHitPrice?: number;
+  lastCheckedAt?: number;
+  lastLivePrice?: number;
+}
+
+export interface SignalReconciliationInput {
+  id: string;
+  symbol: string;
+  direction: 'LONG' | 'SHORT';
+  entryPrice: number;
+  stopLoss: number;
+  tp1: number;
+  tp2?: number;
+  tp3?: number;
+  recommendedLeverage?: number;
+  slTrailedToBreakeven?: boolean;
+  createdAt: number;
+}
+
+export interface SignalReconciliationResult {
+  id: string;
+  symbol: string;
+  signalStatus: 'ACTIVE' | 'TP HIT' | 'SL HIT';
+  livePrice: number | null;
+  hitPrice?: number;
+  hitAt?: number;
+  tpLevelsHit: number[];
+  checkedCandles: number;
 }
 
 export interface ServerScannerStats {
@@ -490,12 +524,17 @@ async function fetchTopPairs(): Promise<PairTicker[]> {
   return [];
 }
 
-async function fetchCandles(symbol: string, interval: '15m' | '1h'): Promise<RawCandle[]> {
+async function fetchCandles(
+  symbol: string,
+  interval: '5m' | '15m' | '1h',
+  limit = 160
+): Promise<RawCandle[]> {
+  const safeLimit = Math.min(250, Math.max(20, limit));
   const fapi = await fetchJsonTimeout(
-    `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=160`,
+    `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${safeLimit}`,
     5000
   );
-  if (Array.isArray(fapi) && fapi.length >= 65) {
+  if (Array.isArray(fapi) && fapi.length >= 2) {
     return fapi.map((k: any) => ({
       time: Number(k[0]),
       open: Number(k[1]),
@@ -506,13 +545,13 @@ async function fetchCandles(symbol: string, interval: '15m' | '1h'): Promise<Raw
     }));
   }
 
-  const bybitTf = interval === '1h' ? '60' : '15';
+  const bybitTf = interval === '1h' ? '60' : interval === '5m' ? '5' : '15';
   const bybit = await fetchJsonTimeout(
-    `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitTf}&limit=160`,
+    `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitTf}&limit=${safeLimit}`,
     5000
   );
   const list = bybit?.result?.list;
-  if (Array.isArray(list) && list.length >= 65) {
+  if (Array.isArray(list) && list.length >= 2) {
     return list
       .slice()
       .reverse()
@@ -528,6 +567,190 @@ async function fetchCandles(symbol: string, interval: '15m' | '1h'): Promise<Raw
 
   return [];
 }
+
+async function fetchLiveSymbolPrice(symbol: string): Promise<number | null> {
+  const sym = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!isValidUsdtPair(sym)) return null;
+
+  const fapi = await fetchJsonTimeout(
+    `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(sym)}`,
+    3500
+  );
+  const fPrice = Number(fapi?.price);
+  if (Number.isFinite(fPrice) && fPrice > 0) return fPrice;
+
+  const bybit = await fetchJsonTimeout(
+    `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(sym)}`,
+    3500
+  );
+  const bPrice = Number(bybit?.result?.list?.[0]?.lastPrice || bybit?.result?.list?.[0]?.markPrice);
+  if (Number.isFinite(bPrice) && bPrice > 0) return bPrice;
+
+  const spot = await fetchJsonTimeout(
+    `https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(sym)}`,
+    3500
+  );
+  const sPrice = Number(spot?.price);
+  if (Number.isFinite(sPrice) && sPrice > 0) return sPrice;
+
+  return null;
+}
+
+export async function evaluateSignalAgainstLiveMarket(
+  input: SignalReconciliationInput,
+  knownLivePrice?: number | null
+): Promise<SignalReconciliationResult> {
+  const sym = String(input.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const now = Date.now();
+  const isLong = input.direction === 'LONG';
+  const entry = Number(input.entryPrice);
+  const sl = Number(input.stopLoss);
+  const tp1 = Number(input.tp1);
+  const tp2 = Number(input.tp2) || 0;
+  const tp3 = Number(input.tp3) || 0;
+  const leverage = Number(input.recommendedLeverage) || 10;
+  const slTrailed = Boolean(input.slTrailedToBreakeven);
+  const createdAt = Number(input.createdAt) || now - 15 * 60_000;
+
+  let livePrice =
+    typeof knownLivePrice === 'number' && Number.isFinite(knownLivePrice) && knownLivePrice > 0
+      ? knownLivePrice
+      : await fetchLiveSymbolPrice(sym);
+
+  if (!Number.isFinite(entry) || entry <= 0 || !isValidUsdtPair(sym)) {
+    return {
+      id: input.id,
+      symbol: sym,
+      signalStatus: 'ACTIVE',
+      livePrice,
+      tpLevelsHit: [],
+      checkedCandles: 0,
+    };
+  }
+
+  const ageMinutes = Math.max(1, (now - createdAt) / 60_000);
+  const interval: '5m' | '15m' | '1h' =
+    ageMinutes <= 750 ? '5m' : ageMinutes <= 2400 ? '15m' : '1h';
+  const intervalMs = interval === '5m' ? 300_000 : interval === '15m' ? 900_000 : 3_600_000;
+
+  const candles = await fetchCandles(sym, interval, 180);
+  if (!livePrice && candles.length > 0) {
+    livePrice = candles[candles.length - 1].close;
+  }
+
+  const tpLevelsHit = new Set<number>();
+  let status: 'ACTIVE' | 'TP HIT' | 'SL HIT' = 'ACTIVE';
+  let hitPrice: number | undefined;
+  let hitAt: number | undefined;
+  let checkedCandles = 0;
+
+  for (const bar of candles) {
+    if (!bar || bar.time + intervalMs < createdAt) continue;
+    checkedCandles += 1;
+
+    const barMaxRoi =
+      ((isLong ? bar.high - entry : entry - bar.low) / entry) * leverage * 100;
+    const hitTp1Bar =
+      (Number.isFinite(tp1) && tp1 > 0 && (isLong ? bar.high >= tp1 : bar.low <= tp1)) ||
+      barMaxRoi >= 10;
+    const hitTp2Bar =
+      tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2);
+    const hitTp3Bar =
+      tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3);
+    const hitSlBar =
+      !slTrailed &&
+      status === 'ACTIVE' &&
+      Number.isFinite(sl) &&
+      sl > 0 &&
+      (isLong ? bar.low <= sl : bar.high >= sl);
+
+    if (status === 'ACTIVE' && hitTp1Bar && hitSlBar) {
+      const distTp = Math.abs(bar.open - (tp1 || entry));
+      const distSl = Math.abs(bar.open - sl);
+      if (distTp <= distSl) {
+        status = 'TP HIT';
+        tpLevelsHit.add(1);
+        if (hitTp2Bar) tpLevelsHit.add(2);
+        if (hitTp3Bar) tpLevelsHit.add(3);
+        hitPrice = tp1 || bar.high;
+        hitAt = bar.time;
+      } else {
+        status = 'SL HIT';
+        hitPrice = sl;
+        hitAt = bar.time;
+        break;
+      }
+    } else if (hitTp1Bar) {
+      if (status === 'ACTIVE') {
+        status = 'TP HIT';
+        hitPrice = tp1 || (isLong ? bar.high : bar.low);
+        hitAt = bar.time;
+      }
+      tpLevelsHit.add(1);
+      if (hitTp2Bar) tpLevelsHit.add(2);
+      if (hitTp3Bar) tpLevelsHit.add(3);
+    } else if (status === 'TP HIT') {
+      if (hitTp2Bar) tpLevelsHit.add(2);
+      if (hitTp3Bar) tpLevelsHit.add(3);
+    } else if (hitSlBar) {
+      status = 'SL HIT';
+      hitPrice = sl;
+      hitAt = bar.time;
+      break;
+    }
+  }
+
+  // Final instant live ticker price check
+  if (livePrice && Number.isFinite(livePrice) && livePrice > 0) {
+    const liveRoi = ((isLong ? livePrice - entry : entry - livePrice) / entry) * leverage * 100;
+    const hitTp1Now =
+      (Number.isFinite(tp1) && tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) ||
+      liveRoi >= 10;
+    const hitTp2Now = tp2 > 0 && (isLong ? livePrice >= tp2 : livePrice <= tp2);
+    const hitTp3Now = tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3);
+    const hitSlNow =
+      !slTrailed &&
+      status === 'ACTIVE' &&
+      Number.isFinite(sl) &&
+      sl > 0 &&
+      (isLong ? livePrice <= sl : livePrice >= sl);
+
+    if (hitTp1Now) {
+      if (status === 'ACTIVE') {
+        status = 'TP HIT';
+        hitPrice = livePrice;
+        hitAt = now;
+      }
+      tpLevelsHit.add(1);
+      if (hitTp2Now) tpLevelsHit.add(2);
+      if (hitTp3Now) tpLevelsHit.add(3);
+    } else if (status === 'TP HIT') {
+      if (hitTp2Now) tpLevelsHit.add(2);
+      if (hitTp3Now) tpLevelsHit.add(3);
+    } else if (hitSlNow) {
+      status = 'SL HIT';
+      hitPrice = livePrice;
+      hitAt = now;
+    }
+  }
+
+  return {
+    id: input.id,
+    symbol: sym,
+    signalStatus: status,
+    livePrice,
+    hitPrice,
+    hitAt,
+    tpLevelsHit: Array.from(tpLevelsHit).sort((a, b) => a - b),
+    checkedCandles,
+  };
+}
+
+const PERSISTED_SCANNER_STATE_PATH = path.join(
+  os.tmpdir(),
+  'asraful_247_scanner_state_v2.json'
+);
+const MONITOR_INTERVAL_MS = 15_000;
 
 async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
   fundingRatePct: number | null;
@@ -594,7 +817,9 @@ export class Server247ScannerWorker {
   private signals = new Map<string, ServerDiscoveredSignal>();
   private startupTimeoutHandle: NodeJS.Timeout | null = null;
   private intervalHandle: NodeJS.Timeout | null = null;
+  private monitorHandle: NodeJS.Timeout | null = null;
   private isScanning = false;
+  private isMonitoring = false;
   private scansCompleted = 0;
   private pairsAnalyzed = 0;
   private qualifiedCount = 0;
@@ -602,20 +827,78 @@ export class Server247ScannerWorker {
   private successfulBroadcasts = 0;
   private failedBroadcasts = 0;
   private lastSuccessfulScan = Date.now();
-  private nextScanAt = Date.now() + 15000;
+  private nextScanAt = Date.now() + 10000;
   private lastBroadcastTimestamp = 0;
   private exchangeConnectivity = 'BINANCE FUTURES & BYBIT V5 ONLINE';
 
+  constructor() {
+    this.loadPersistedState();
+  }
+
+  private loadPersistedState(): void {
+    try {
+      if (!fs.existsSync(PERSISTED_SCANNER_STATE_PATH)) return;
+      const raw = fs.readFileSync(PERSISTED_SCANNER_STATE_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.signals)) {
+        for (const s of parsed.signals) {
+          if (
+            s &&
+            typeof s.id === 'string' &&
+            typeof s.symbol === 'string' &&
+            isValidUsdtPair(s.symbol) &&
+            Number.isFinite(Number(s.entryPrice)) &&
+            Number(s.entryPrice) > 0
+          ) {
+            this.signals.set(s.id, s as ServerDiscoveredSignal);
+          }
+        }
+      }
+      if (Number.isFinite(Number(parsed?.scansCompleted))) this.scansCompleted = Number(parsed.scansCompleted);
+      if (Number.isFinite(Number(parsed?.qualifiedCount))) this.qualifiedCount = Number(parsed.qualifiedCount);
+      if (Number.isFinite(Number(parsed?.rejectedCount))) this.rejectedCount = Number(parsed.rejectedCount);
+      if (Number.isFinite(Number(parsed?.successfulBroadcasts))) this.successfulBroadcasts = Number(parsed.successfulBroadcasts);
+      if (Number.isFinite(Number(parsed?.failedBroadcasts))) this.failedBroadcasts = Number(parsed.failedBroadcasts);
+      if (Number.isFinite(Number(parsed?.lastBroadcastTimestamp))) this.lastBroadcastTimestamp = Number(parsed.lastBroadcastTimestamp);
+    } catch {
+      // Ignore corrupt/missing temp state; starts clean from live market data
+    }
+  }
+
+  private persistState(): void {
+    try {
+      const payload = {
+        savedAt: Date.now(),
+        scansCompleted: this.scansCompleted,
+        qualifiedCount: this.qualifiedCount,
+        rejectedCount: this.rejectedCount,
+        successfulBroadcasts: this.successfulBroadcasts,
+        failedBroadcasts: this.failedBroadcasts,
+        lastBroadcastTimestamp: this.lastBroadcastTimestamp,
+        signals: this.getSignals().slice(0, MAX_STORED_SIGNALS),
+      };
+      const tmpPath = `${PERSISTED_SCANNER_STATE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, PERSISTED_SCANNER_STATE_PATH);
+    } catch {
+      // Non-fatal on ephemeral/read-only filesystems
+    }
+  }
+
   public start(): void {
     if (this.intervalHandle || this.startupTimeoutHandle) return;
-    // Defer first scan by 15s so Express binds PORT and passes Cloud Run startup checks cleanly
+    // Defer first scan by 8s so Express binds PORT and passes Cloud Run startup checks cleanly
     this.startupTimeoutHandle = setTimeout(() => {
       this.startupTimeoutHandle = null;
+      void this.monitorActiveSignals();
       void this.runCycle();
-    }, 15000);
+    }, 8000);
     this.intervalHandle = setInterval(() => {
       void this.runCycle();
     }, SCAN_INTERVAL_MS);
+    this.monitorHandle = setInterval(() => {
+      void this.monitorActiveSignals();
+    }, MONITOR_INTERVAL_MS);
   }
 
   public stop(): void {
@@ -627,10 +910,186 @@ export class Server247ScannerWorker {
       clearInterval(this.intervalHandle);
       this.intervalHandle = null;
     }
+    if (this.monitorHandle) {
+      clearInterval(this.monitorHandle);
+      this.monitorHandle = null;
+    }
+    this.persistState();
   }
 
   public getSignals(): ServerDiscoveredSignal[] {
     return Array.from(this.signals.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public trackSignal(raw: Partial<ServerDiscoveredSignal>): ServerDiscoveredSignal | null {
+    const id = String(raw.id || '').trim().slice(0, 128);
+    const symbol = String(raw.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const entryPrice = Number(raw.entryPrice);
+    const stopLoss = Number(raw.stopLoss);
+    const tp1 = Number(raw.tp1);
+    if (!id || !isValidUsdtPair(symbol) || !Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(stopLoss) || stopLoss <= 0) {
+      return null;
+    }
+
+    const existing = this.signals.get(id);
+    const now = Date.now();
+    const direction: 'LONG' | 'SHORT' = raw.direction === 'SHORT' ? 'SHORT' : 'LONG';
+    const leverage = Math.min(50, Math.max(1, Math.round(Number(raw.recommendedLeverage) || 10)));
+    const safeTp1 = Number.isFinite(tp1) && tp1 > 0 ? tp1 : roundPrice(direction === 'LONG' ? entryPrice * (1 + 0.1 / leverage) : entryPrice * (1 - 0.1 / leverage));
+    const safeTp2 = Number.isFinite(Number(raw.tp2)) && Number(raw.tp2) > 0 ? Number(raw.tp2) : safeTp1;
+    const safeTp3 = Number.isFinite(Number(raw.tp3)) && Number(raw.tp3) > 0 ? Number(raw.tp3) : safeTp2;
+    const slDistPct = Number(((Math.abs(entryPrice - stopLoss) / entryPrice) * 100).toFixed(2));
+    const tp1RoiPct = Number((((Math.abs(safeTp1 - entryPrice) / entryPrice) * 100) * leverage).toFixed(1));
+
+    const merged: ServerDiscoveredSignal = existing
+      ? {
+          ...existing,
+          signalStatus:
+            existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT'
+              ? existing.signalStatus
+              : raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+              ? raw.signalStatus
+              : 'ACTIVE',
+          slTrailedToBreakeven: existing.slTrailedToBreakeven || Boolean(raw.slTrailedToBreakeven),
+          stopLoss: existing.slTrailedToBreakeven ? existing.stopLoss : stopLoss,
+          updatedAt: now,
+        }
+      : {
+          id,
+          symbol,
+          exchange: String(raw.exchange || 'Binance Futures').slice(0, 64),
+          direction,
+          confidence: Math.min(100, Math.max(0, Math.round(Number(raw.confidence) || 75))),
+          entryPrice,
+          recommendedLeverage: leverage,
+          marginMode: raw.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+          stopLoss,
+          originalStopLoss: Number(raw.originalStopLoss) || stopLoss,
+          slTrailedToBreakeven: Boolean(raw.slTrailedToBreakeven),
+          tp1: safeTp1,
+          tp2: safeTp2,
+          tp3: safeTp3,
+          slDistancePct: slDistPct,
+          tp1RoiPct,
+          riskRewardRatio: String(raw.riskRewardRatio || '1:2.0').slice(0, 32),
+          signalTier: raw.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+          signalStatus:
+            raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+              ? raw.signalStatus
+              : 'ACTIVE',
+          telegramStatus:
+            raw.telegramStatus === 'SENT' || raw.telegramStatus === 'FAILED'
+              ? raw.telegramStatus
+              : 'PENDING',
+          source:
+            raw.source === 'LIVE_SCANNER' || raw.source === 'CLOUD_SCANNER'
+              ? raw.source
+              : 'AUTO_SCANNER',
+          timeframe: String(raw.timeframe || '15M').slice(0, 12),
+          smcReason: String(raw.smcReason || 'Live Multi-Indicator Confluence').slice(0, 250),
+          formattedDhakaTime: String(raw.formattedDhakaTime || formatDhakaTime(Number(raw.createdAt) || now)).slice(0, 96),
+          createdAt: Number(raw.createdAt) || now,
+          updatedAt: now,
+          slHitAt: typeof raw.slHitAt === 'number' ? raw.slHitAt : undefined,
+          slHitPrice: typeof raw.slHitPrice === 'number' ? raw.slHitPrice : undefined,
+        };
+
+    this.signals.set(id, merged);
+    if (this.signals.size > MAX_STORED_SIGNALS) {
+      const sorted = this.getSignals().slice(0, MAX_STORED_SIGNALS);
+      this.signals = new Map(sorted.map((s) => [s.id, s]));
+    }
+    this.persistState();
+    return merged;
+  }
+
+  public removeSignal(id: string): boolean {
+    const existed = this.signals.delete(id);
+    if (existed) this.persistState();
+    return existed;
+  }
+
+  public async monitorActiveSignals(knownPriceMap?: Map<string, number>): Promise<number> {
+    if (this.isMonitoring) return 0;
+    const activeList = Array.from(this.signals.values()).filter((s) => s.signalStatus === 'ACTIVE');
+    if (activeList.length === 0) return 0;
+
+    this.isMonitoring = true;
+    let updatedCount = 0;
+    try {
+      const BATCH = 6;
+      for (let i = 0; i < activeList.length; i += BATCH) {
+        const chunk = activeList.slice(i, i + BATCH);
+        await Promise.all(
+          chunk.map(async (sig) => {
+            const evalRes = await evaluateSignalAgainstLiveMarket(
+              {
+                id: sig.id,
+                symbol: sig.symbol,
+                direction: sig.direction,
+                entryPrice: sig.entryPrice,
+                stopLoss: sig.stopLoss,
+                tp1: sig.tp1,
+                tp2: sig.tp2,
+                tp3: sig.tp3,
+                recommendedLeverage: sig.recommendedLeverage,
+                slTrailedToBreakeven: sig.slTrailedToBreakeven,
+                createdAt: sig.createdAt,
+              },
+              knownPriceMap?.get(sig.symbol) ?? null
+            );
+
+            sig.lastCheckedAt = Date.now();
+            if (evalRes.livePrice && Number.isFinite(evalRes.livePrice)) {
+              sig.lastLivePrice = evalRes.livePrice;
+            }
+
+            if (evalRes.signalStatus === 'TP HIT') {
+              sig.signalStatus = 'TP HIT';
+              sig.slTrailedToBreakeven = true;
+              sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
+              sig.stopLoss = sig.entryPrice;
+              sig.tp1HitAt = evalRes.hitAt || Date.now();
+              sig.updatedAt = Date.now();
+              updatedCount += 1;
+            } else if (evalRes.signalStatus === 'SL HIT') {
+              sig.signalStatus = 'SL HIT';
+              sig.slHitAt = evalRes.hitAt || Date.now();
+              sig.slHitPrice = evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
+              sig.updatedAt = Date.now();
+              updatedCount += 1;
+            }
+          })
+        );
+      }
+
+      if (updatedCount > 0) {
+        this.persistState();
+      }
+      return updatedCount;
+    } catch {
+      return updatedCount;
+    } finally {
+      this.isMonitoring = false;
+    }
+  }
+
+  public async reconcileClientSignals(inputs: SignalReconciliationInput[]): Promise<SignalReconciliationResult[]> {
+    const safeInputs = inputs
+      .filter((s) => s && typeof s.id === 'string' && isValidUsdtPair(String(s.symbol || '').toUpperCase()))
+      .slice(0, 60);
+    if (safeInputs.length === 0) return [];
+
+    const results: SignalReconciliationResult[] = [];
+    const BATCH = 6;
+    for (let i = 0; i < safeInputs.length; i += BATCH) {
+      const chunk = safeInputs.slice(i, i + BATCH);
+      const chunkRes = await Promise.all(
+        chunk.map((item) => evaluateSignalAgainstLiveMarket(item))
+      );
+      results.push(...chunkRes);
+    }
+    return results;
   }
 
   public getStats(pendingMessagesCount = 0, retryQueueSize = 0): ServerScannerStats {
@@ -682,27 +1141,8 @@ export class Server247ScannerWorker {
       this.exchangeConnectivity = `${pairs[0].source.toUpperCase()} LIVE 24/7`;
       const livePriceMap = new Map(pairs.map((p) => [p.symbol, p.lastPrice]));
 
-      // 1. Update live TP1 (+10% ROI) / SL hit status on open server-tracked signals
-      for (const sig of this.signals.values()) {
-        if (sig.signalStatus !== 'ACTIVE') continue;
-        const livePx = livePriceMap.get(sig.symbol);
-        if (!livePx || !Number.isFinite(livePx) || livePx <= 0) continue;
-        const isLong = sig.direction === 'LONG';
-        const roiPct = ((isLong ? livePx - sig.entryPrice : sig.entryPrice - livePx) / sig.entryPrice) * sig.recommendedLeverage * 100;
-        const hitTp1 = (isLong ? livePx >= sig.tp1 : livePx <= sig.tp1) || roiPct >= 10;
-        const hitSl = !sig.slTrailedToBreakeven && (isLong ? livePx <= sig.stopLoss : livePx >= sig.stopLoss);
-
-        if (hitTp1) {
-          sig.signalStatus = 'TP HIT';
-          sig.slTrailedToBreakeven = true;
-          sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
-          sig.stopLoss = sig.entryPrice;
-          sig.updatedAt = Date.now();
-        } else if (hitSl) {
-          sig.signalStatus = 'SL HIT';
-          sig.updatedAt = Date.now();
-        }
-      }
+      // 1. Update live TP1 (+10% ROI) / SL hit status on ALL open server-tracked signals (including candle-wick check)
+      await this.monitorActiveSignals(livePriceMap);
 
       // 2. Evaluate Live BTC Market Regime (blocks counter-trend altcoin LONGs during BTC dumps & SHORTs during BTC pumps)
       let btcBlocksAltLong = false;
@@ -933,6 +1373,7 @@ export class Server247ScannerWorker {
       this.rejectedCount += rejectedThisCycle;
       this.scansCompleted += 1;
       this.lastSuccessfulScan = Date.now();
+      this.persistState();
       return { scanned: evaluatedCount, newSignals: newSignalsCount };
     } catch (err) {
       console.error('24/7 Server scanner cycle error:', err instanceof Error ? err.message : err);

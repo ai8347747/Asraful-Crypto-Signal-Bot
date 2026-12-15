@@ -525,24 +525,24 @@ export function computeAdvancedAiSuite(ctx: AdvancedAiContext): AdvancedAiSuiteR
     atrPct = trSum / 14 / Math.max(1e-9, lastPrice);
   }
   const combinedVol = gkVolPct * 0.55 + atrPct * 100 * 0.45;
-  let recommendedLeverage = 20;
+  let recommendedLeverage = 5;
   let trailingAtrMult = 1.4;
   let volRegime: 'LOW VOL' | 'MODERATE' | 'HIGH VOL' = 'LOW VOL';
 
   if (combinedVol >= 3.2) {
-    recommendedLeverage = 5;
+    recommendedLeverage = 2;
     trailingAtrMult = 2.3;
     volRegime = 'HIGH VOL';
   } else if (combinedVol >= 2.2) {
-    recommendedLeverage = 10;
+    recommendedLeverage = 3;
     trailingAtrMult = 1.9;
     volRegime = 'MODERATE';
   } else if (combinedVol >= 1.4) {
-    recommendedLeverage = 15;
+    recommendedLeverage = 4;
     trailingAtrMult = 1.6;
     volRegime = 'MODERATE';
   } else {
-    recommendedLeverage = 20;
+    recommendedLeverage = 5;
     trailingAtrMult = 1.3;
     volRegime = 'LOW VOL';
   }

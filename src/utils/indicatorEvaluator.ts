@@ -260,11 +260,13 @@ export function buildEvaluatedIndicatorItems(params: {
     });
   }
 
-  // 2. Oscillators & Volatility (Bidirectional: momentum + oversold bounce / overbought rejection)
-  const rsiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
-    (rsiVal >= 51 && rsiVal <= 74) || (rsiVal <= 38 && (report.direction === 'LONG' || report.macdRising))
+  // 2. Oscillators & Volatility (Bidirectional + anti-chase climax exhaustion guard)
+  const rsiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
+    (rsiVal <= 30 && report.direction === 'SHORT') || (rsiVal >= 70 && report.direction === 'LONG')
+      ? 'BLOCKED'
+      : (rsiVal >= 51 && rsiVal <= 68) || (rsiVal <= 34 && report.macdRising)
       ? 'BULLISH'
-      : (rsiVal <= 49 && rsiVal >= 24) || (rsiVal >= 62 && (report.direction === 'SHORT' || report.macdFalling))
+      : (rsiVal <= 49 && rsiVal >= 34) || (rsiVal >= 66 && report.macdFalling)
       ? 'BEARISH'
       : 'NEUTRAL';
   items.push({
@@ -272,13 +274,22 @@ export function buildEvaluatedIndicatorItems(params: {
     name: 'Relative Strength Index (RSI 14)',
     category: 'Oscillators & Volatility',
     signal: rsiSignal,
-    badge: `RSI ${rsiVal.toFixed(1)}`,
+    badge:
+      rsiVal <= 30
+        ? `RSI ${rsiVal.toFixed(1)} · OVERSOLD`
+        : rsiVal >= 70
+        ? `RSI ${rsiVal.toFixed(1)} · OVERBOUGHT`
+        : `RSI ${rsiVal.toFixed(1)}`,
     reading: report.momentumLine || `RSI(14) ${rsiVal.toFixed(1)}`,
     detail:
-      rsiVal >= 62
-        ? 'Overbought resistance rejection zone.'
+      rsiVal >= 70
+        ? 'Overbought exhaustion zone — blocks chasing late longs.'
+        : rsiVal <= 30
+        ? 'Oversold exhaustion zone — blocks chasing late shorts.'
+        : rsiVal >= 62
+        ? 'Approaching overbought resistance.'
         : rsiVal <= 38
-        ? 'Oversold support bounce zone.'
+        ? 'Approaching oversold support — watch for snapback.'
         : 'Balanced directional momentum.',
   });
 
@@ -298,19 +309,35 @@ export function buildEvaluatedIndicatorItems(params: {
   });
 
   if (institutionalData) {
+    const mfi = institutionalData.mfi14;
+    const mfiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
+      (mfi <= 25 && report.direction === 'SHORT') || (mfi >= 75 && report.direction === 'LONG')
+        ? 'BLOCKED'
+        : mfi >= 55 && mfi < 75
+        ? 'BULLISH'
+        : mfi <= 45 && mfi > 25
+        ? 'BEARISH'
+        : 'NEUTRAL';
     items.push({
       id: 'mfi_14',
       name: 'Money Flow Index (MFI 14)',
       category: 'Oscillators & Volatility',
-      signal:
-        institutionalData.mfi14 >= 55
-          ? 'BULLISH'
-          : institutionalData.mfi14 <= 45
-          ? 'BEARISH'
-          : 'NEUTRAL',
-      badge: `MFI ${institutionalData.mfi14.toFixed(1)}`,
-      reading: `Volume-weighted RSI ${institutionalData.mfi14.toFixed(1)} / 100`,
-      detail: institutionalData.mfi14 > 50 ? 'Net positive money inflow.' : 'Net negative capital outflow.',
+      signal: mfiSignal,
+      badge:
+        mfi <= 25
+          ? `MFI ${mfi.toFixed(1)} · OVERSOLD`
+          : mfi >= 75
+          ? `MFI ${mfi.toFixed(1)} · OVERBOUGHT`
+          : `MFI ${mfi.toFixed(1)}`,
+      reading: `Volume-weighted RSI ${mfi.toFixed(1)} / 100`,
+      detail:
+        mfi <= 25
+          ? 'Oversold selling-climax exhaustion — high bounce risk against late shorts.'
+          : mfi >= 75
+          ? 'Overbought buying-climax exhaustion — high pullback risk against late longs.'
+          : mfi > 50
+          ? 'Net positive money inflow.'
+          : 'Net negative capital outflow.',
     });
   }
 
@@ -384,9 +411,13 @@ export function buildEvaluatedIndicatorItems(params: {
       signal: proIndicators.cciBias,
       badge: `CCI ${proIndicators.cci20 >= 0 ? '+' : ''}${proIndicators.cci20.toFixed(0)}`,
       reading: `CCI(20) ${proIndicators.cci20.toFixed(1)} (${
-        Math.abs(proIndicators.cci20) > 220 ? 'Climax Exhaustion' : 'Healthy Impulse'
+        Math.abs(proIndicators.cci20) >= 165
+          ? 'Climax Exhaustion'
+          : Math.abs(proIndicators.cci20) >= 115
+          ? 'Stretched / Mean-Reversion Risk'
+          : 'Healthy Impulse'
       })`,
-      detail: 'Identifies institutional momentum breakouts while blocking >±220 climax traps.',
+      detail: 'Identifies institutional momentum breakouts while blocking >=±165 climax traps and cautioning on stretched >±115 moves.',
     });
 
     items.push({

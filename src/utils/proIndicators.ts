@@ -153,11 +153,11 @@ export function computeProIndicators(
     cci20 = meanDev > 1e-12 ? (tps[tps.length - 1] - smaTp) / (0.015 * meanDev) : 0;
   }
   const cciBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-    Math.abs(cci20) > 220
+    Math.abs(cci20) >= 165
       ? 'BLOCKED'
-      : cci20 >= 30 && cci20 <= 185
+      : cci20 >= 30 && cci20 <= 120
       ? 'BULLISH'
-      : cci20 <= -30 && cci20 >= -185
+      : cci20 <= -30 && cci20 >= -120
       ? 'BEARISH'
       : 'NEUTRAL';
 

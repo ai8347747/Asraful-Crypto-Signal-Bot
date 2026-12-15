@@ -193,7 +193,9 @@ function classifyAndExplainIndicator(params: {
     } else if (id === 'rsi_14' || id === 'stoch_rsi' || id === 'cci_20' || id === 'williams_r' || id === 'mfi_14') {
       verdict = flipped ? 'Momentum Exhaustion / Flip' : 'False Momentum Continuation';
       reason = flipped
-        ? `Momentum looked supportive (${entryItem.badge}) at Entry before collapsing to ${slItem.badge} by SL Hit.`
+        ? direction === 'SHORT'
+          ? `Oscillator backed SHORT (${entryItem.badge}) near stretched levels before squeezing higher to ${slItem.badge} by SL Hit.`
+          : `Momentum looked supportive (${entryItem.badge}) at Entry before collapsing to ${slItem.badge} by SL Hit.`
         : `Oscillator failed to warn of reversal (${entryItem.badge} -> ${slItem.badge}) while price broke structure.`;
     } else if (id === 'rsi_macd_div' || id === 'macd_12_26_9') {
       verdict = 'False Momentum Confirmation';
@@ -307,7 +309,7 @@ export async function analyzeSlPostMortem(params: {
   const entryPrice = signal.entryPrice || signal.entry || 1;
   const stopLoss = signal.originalStopLoss ?? signal.stopLoss;
   const isLong = signal.direction === 'LONG';
-  const leverage = signal.recommendedLeverage || 10;
+  const leverage = signal.recommendedLeverage || 5;
   const createdAt = signal.createdAt || Date.now();
 
   const [symKlineRes, btcKlineRes] = await Promise.all([
@@ -555,6 +557,51 @@ export async function analyzeSlPostMortem(params: {
   const failureDrivers: SlFailureDriver[] = [];
   const candlesToSl = Math.max(1, windowEnd - windowStart + 1);
   const durationMs = Math.max(0, slHitAt - createdAt);
+
+  // Detect Oversold Short-Chasing / Overbought Long-Chasing Climax Trap at Entry
+  const entryRsiVal = entryEval?.report.rsi14;
+  const entryAdxVal = entryEval?.report.adx14;
+  const entryCciVal = entryEval?.proIndicators?.cci20;
+  const entryMfiItem = activeAuditItems.find((a) => a.id === 'mfi_14');
+  const entryMfiMatch = entryMfiItem?.entryBadge.match(/MFI\s+([\d.]+)/i);
+  const entryMfiVal = entryMfiMatch ? parseFloat(entryMfiMatch[1]) : null;
+  const entryVpvrItem = activeAuditItems.find((a) => a.id === 'vpvr_profile');
+  const entryVolItem = activeAuditItems.find((a) => a.id === 'vwap_vol');
+  const entryVolMatch = entryVolItem?.entryBadge.match(/([\d.]+)x/i);
+  const entryVolRatio = entryVolMatch ? parseFloat(entryVolMatch[1]) : 1;
+
+  const climaxFlags: string[] = [];
+  if (!isLong) {
+    if (typeof entryMfiVal === 'number' && entryMfiVal <= 28) climaxFlags.push(`MFI ${entryMfiVal.toFixed(1)} (oversold)`);
+    if (typeof entryCciVal === 'number' && entryCciVal <= -115) climaxFlags.push(`CCI ${entryCciVal.toFixed(0)} (stretched)`);
+    if (typeof entryRsiVal === 'number' && entryRsiVal <= 37) climaxFlags.push(`RSI ${entryRsiVal.toFixed(1)}`);
+    if (typeof entryAdxVal === 'number' && entryAdxVal >= 38) climaxFlags.push(`ADX ${entryAdxVal.toFixed(1)} (late trend)`);
+    if (entryVpvrItem && /BELOW VAL/i.test(entryVpvrItem.entryBadge) && entryVolRatio >= 1.75) {
+      climaxFlags.push(`BELOW VAL on ${entryVolRatio.toFixed(2)}x climax vol`);
+    }
+  } else {
+    if (typeof entryMfiVal === 'number' && entryMfiVal >= 72) climaxFlags.push(`MFI ${entryMfiVal.toFixed(1)} (overbought)`);
+    if (typeof entryCciVal === 'number' && entryCciVal >= 115) climaxFlags.push(`CCI +${entryCciVal.toFixed(0)} (stretched)`);
+    if (typeof entryRsiVal === 'number' && entryRsiVal >= 65) climaxFlags.push(`RSI ${entryRsiVal.toFixed(1)}`);
+    if (typeof entryAdxVal === 'number' && entryAdxVal >= 38) climaxFlags.push(`ADX ${entryAdxVal.toFixed(1)} (late trend)`);
+    if (entryVpvrItem && /ABOVE VAH/i.test(entryVpvrItem.entryBadge) && entryVolRatio >= 1.75) {
+      climaxFlags.push(`ABOVE VAH on ${entryVolRatio.toFixed(2)}x climax vol`);
+    }
+  }
+
+  if (climaxFlags.length >= 2) {
+    failureDrivers.push({
+      id: 'climax_exhaustion_chase',
+      title: isLong
+        ? 'Overbought Buying-Climax Trap (Late Long Chase)'
+        : 'Oversold Selling-Climax Trap (Late Short Chase)',
+      severity: 'HIGH',
+      metricLabel: `${climaxFlags.length} Exhaustion Signals`,
+      explanation: isLong
+        ? `LONG entered into stretched overbought exhaustion (${climaxFlags.join(', ')}), triggering a sharp mean-reversion pullback into SL.`
+        : `SHORT entered into stretched oversold selling climax (${climaxFlags.join(', ')}), triggering a sharp mean-reversion short squeeze back into Value Area and SL.`,
+    });
+  }
 
   const sweptLiquidity =
     (breachCandleWickRatio >= 0.42 && !closedBeyondSl) ||
