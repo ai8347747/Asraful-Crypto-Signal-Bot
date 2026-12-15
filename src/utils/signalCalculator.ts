@@ -13,6 +13,8 @@ import {
 } from '../services/freeNewsEngine';
 import type { OrderflowFootprintReport } from './orderflowFootprintEngine';
 import { analyzeSMC } from './smcEngine';
+import { runMonteCarloSlWickStressTest } from './advancedMathCore';
+import { getPerCoinRequiredConfluence } from './perCoinPerformanceStore';
 
 export interface CalculatorCandle {
   time: number;
@@ -640,20 +642,46 @@ export function validateAntiSlippageAndEntryRisk(params: {
   entryPrice: number;
   stopLoss: number;
   tp1Price?: number;
-  setupStatus?: 'CONFIRMED BREAKDOWN' | 'CONFIRMED BREAKOUT' | 'CONFIRMED RETEST' | 'WAIT FOR RETEST / CLOSE' | string;
+  setupStatus?: 'CONFIRMED BREAKDOWN' | 'CONFIRMED BREAKOUT' | 'CONFIRMED RETEST' | 'WAIT FOR RETEST / CLOSE' | 'PENDING CONFIRMATION' | string;
   atr14?: number;
+  fundingRatePct?: number;
+  obiPct?: number;
 }): { allowed: boolean; reason?: string } {
-  const { direction, livePrice, entryStart, entryEnd, entryPrice, stopLoss, tp1Price, setupStatus, atr14 } = params;
+  const { direction, livePrice, entryStart, entryEnd, entryPrice, stopLoss, tp1Price, setupStatus, atr14, fundingRatePct, obiPct } = params;
   if (!Number.isFinite(livePrice) || livePrice <= 0 || !Number.isFinite(stopLoss) || stopLoss <= 0) {
     return { allowed: false, reason: 'Anti-Slippage Aborted: invalid live price or stop loss' };
   }
 
-  // Strict Dispatch Hold Gate: Never fire a signal card or Telegram alert while Setup Status is WAIT FOR RETEST / CLOSE
+  // 1. Two-Step Signal Confirmation Gate
+  if (setupStatus === 'PENDING CONFIRMATION') {
+    return {
+      allowed: false,
+      reason: 'Pending Confirmation Hold: Setup is in 1-bar confirmation window — waiting for next bar close to promote to Active / Confirmed',
+    };
+  }
+
+  // 2. Strict Dispatch Hold Gate: Never fire a signal card or Telegram alert while Setup Status is WAIT FOR RETEST / CLOSE
   if (setupStatus === 'WAIT FOR RETEST / CLOSE') {
     return {
       allowed: false,
       reason: `Hold Signal Dispatch: Setup Status is WAIT FOR RETEST / CLOSE (Live ${formatCalcPrice(livePrice)} has not confirmed entry zone) — waiting for 15m candle close inside confirmed zone`,
     };
+  }
+
+  // 3. Live Binance Orderbook & Funding Rate Crowded Trade Guard
+  if (typeof fundingRatePct === 'number' && Number.isFinite(fundingRatePct)) {
+    if (direction === 'SHORT' && fundingRatePct <= -0.015 && (typeof obiPct !== 'number' || obiPct < -5)) {
+      return {
+        allowed: false,
+        reason: `Crowded Trade Blocked SHORT: Deeply negative funding (${fundingRatePct.toFixed(4)}%) + negative orderbook imbalance indicates overcrowded short trap`,
+      };
+    }
+    if (direction === 'LONG' && fundingRatePct >= 0.02 && (typeof obiPct !== 'number' || obiPct > 5)) {
+      return {
+        allowed: false,
+        reason: `Crowded Trade Blocked LONG: Deeply positive funding (${fundingRatePct.toFixed(4)}%) + positive orderbook imbalance indicates overcrowded long trap`,
+      };
+    }
   }
 
   const entryHigh = Math.max(entryStart ?? entryPrice, entryEnd ?? entryPrice);
@@ -914,7 +942,19 @@ export function calculateVipSignalPackage(params: {
   }
 
   telemetry.slBasisLabel = slBasisLabel;
-  const stopLoss = roundCalcPrice(Math.max(0.00001, rawSl));
+  const initialStopLoss = roundCalcPrice(Math.max(0.00001, rawSl));
+  const mcStress = runMonteCarloSlWickStressTest({
+    candles: closedCandles.length >= 10 ? closedCandles : candles,
+    entryPrice,
+    proposedSl: initialStopLoss,
+    direction,
+    atr14: effectiveAtr,
+  });
+  const stopLoss = roundCalcPrice(Math.max(0.00001, mcStress.recommendedSl));
+  if (!mcStress.isPassed) {
+    slBasisLabel = `${slBasisLabel} (MC Widened)`;
+    telemetry.slBasisLabel = slBasisLabel;
+  }
   const actualSlMovePct = Math.max(0.15, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
 
   // High-Win-Rate Leverage Calibration:

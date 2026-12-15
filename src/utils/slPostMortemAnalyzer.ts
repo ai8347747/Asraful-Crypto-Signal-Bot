@@ -14,6 +14,7 @@ import {
   buildEvaluatedIndicatorItems,
 } from './indicatorEvaluator';
 import { isIndicatorEnabled } from './indicatorRegistry';
+import { loadAllIndicatorConfigs } from './indicatorConfigStore';
 import {
   CentralSignalRecord,
   formatDhakaTimestamp,
@@ -753,4 +754,54 @@ export async function analyzeSlPostMortem(params: {
     dataNote,
     pricePath,
   };
+}
+
+/**
+ * Automatically adjusts indicator vote weights based on SL Post-Mortem audit results:
+ * - Reduces voting weight (-0.2x, min 0.5x) for indicators that gave false/misleading signals.
+ * - Boosts voting weight (+0.2x, max 5.0x) for indicators that warned against it or were correct.
+ */
+export function applySlPostMortemSelfLearningWeights(report: SlPostMortemReport): void {
+  try {
+    const allConfigs = loadAllIndicatorConfigs();
+    let updatedCount = 0;
+
+    // 1. Reduce weight for misleading indicators (false signals)
+    for (const item of report.misleadingIndicators) {
+      if (!item.id) continue;
+      const existing = allConfigs[item.id] || { params: {}, voteWeight: 1, updatedAt: 0 };
+      const currentWeight = typeof existing.voteWeight === 'number' && Number.isFinite(existing.voteWeight) ? existing.voteWeight : 1.0;
+      const nextWeight = Math.max(0.5, Number((currentWeight - 0.2).toFixed(2)));
+      if (nextWeight !== currentWeight) {
+        allConfigs[item.id] = {
+          ...existing,
+          voteWeight: nextWeight,
+          updatedAt: Date.now(),
+        };
+        updatedCount++;
+      }
+    }
+
+    // 2. Boost weight for warned / correct opposing indicators
+    for (const item of report.warnedIndicators) {
+      if (!item.id) continue;
+      const existing = allConfigs[item.id] || { params: {}, voteWeight: 1, updatedAt: 0 };
+      const currentWeight = typeof existing.voteWeight === 'number' && Number.isFinite(existing.voteWeight) ? existing.voteWeight : 1.0;
+      const nextWeight = Math.min(5.0, Number((currentWeight + 0.2).toFixed(2)));
+      if (nextWeight !== currentWeight) {
+        allConfigs[item.id] = {
+          ...existing,
+          voteWeight: nextWeight,
+          updatedAt: Date.now(),
+        };
+        updatedCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      localStorage.setItem('asraful_indicator_params_v1', JSON.stringify(allConfigs));
+    }
+  } catch {
+    // ignore storage errors
+  }
 }

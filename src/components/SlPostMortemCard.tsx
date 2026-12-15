@@ -16,6 +16,7 @@ import {
   SlPostMortemReport,
   SlPricePathPoint,
   analyzeSlPostMortem,
+  applySlPostMortemSelfLearningWeights,
 } from '../utils/slPostMortemAnalyzer';
 
 export interface SlPostMortemCardProps {
@@ -267,6 +268,7 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
       .then((res) => {
         if (cancelled) return;
         setReport(res);
+        applySlPostMortemSelfLearningWeights(res);
         if (res.misleadingIndicators.length > 0) setAuditTab('MISLEADING');
         else if (res.warnedIndicators.length > 0) setAuditTab('WARNED');
         else setAuditTab('ALL');

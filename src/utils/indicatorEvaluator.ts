@@ -30,6 +30,10 @@ import {
   detectHighBetaProfile,
   getDynamicIndicatorWeightMultiplier,
 } from './highBetaWeighting';
+import {
+  applyCorrelationClusterDeduplication,
+  computeBayesianAdaptiveMultiplier,
+} from './advancedMathCore';
 
 export type IndicatorCategoryName =
   | 'Trend & Moving Averages'
@@ -732,29 +736,28 @@ export function aggregateIndicatorsWithEnabledMap(
     const w = savedConfigs[id]?.voteWeight;
     const baseWeight = typeof w === 'number' && Number.isFinite(w) ? Math.max(1, Math.min(5, Math.round(w))) : 1;
     const dynMult = getDynamicIndicatorWeightMultiplier(id, highBetaProfile);
-    return baseWeight * dynMult;
+    const bayesMult = computeBayesianAdaptiveMultiplier({
+      indicatorId: id,
+      historicalWinRate: 0.68,
+      volatilityRegimeFactor: resolvedAtrPct ? Math.max(0.7, resolvedAtrPct / 1.1) : 1.0,
+    });
+    return Number((baseWeight * dynMult * bayesMult).toFixed(2));
   };
+
+  const deduplicated = applyCorrelationClusterDeduplication(enabledIndicators, weightOf);
+  const weightedBull = deduplicated.adjustedBullVotes;
+  const weightedBear = deduplicated.adjustedBearVotes;
 
   let bullVotes = 0;
   let bearVotes = 0;
-  let weightedBull = 0;
-  let weightedBear = 0;
   let blockedVotes = 0;
   let neutralVotes = 0;
 
   for (const ind of enabledIndicators) {
-    const w = weightOf(ind.id);
-    if (ind.signal === 'BULLISH') {
-      bullVotes += 1;
-      weightedBull += w;
-    } else if (ind.signal === 'BEARISH') {
-      bearVotes += 1;
-      weightedBear += w;
-    } else if (ind.signal === 'BLOCKED') {
-      blockedVotes += 1;
-    } else {
-      neutralVotes += 1;
-    }
+    if (ind.signal === 'BULLISH') bullVotes += 1;
+    else if (ind.signal === 'BEARISH') bearVotes += 1;
+    else if (ind.signal === 'BLOCKED') blockedVotes += 1;
+    else neutralVotes += 1;
   }
 
   const directionalTotal = bullVotes + bearVotes;
