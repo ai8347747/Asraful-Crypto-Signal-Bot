@@ -17,7 +17,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebaseClient';
-import { CentralSignalRecord } from '../utils/signalCenterStore';
+import { CentralSignalRecord, normalizeSignalRecord } from '../utils/signalCenterStore';
 
 const ADMIN_EMAIL = 'ai8347747@gmail.com';
 const SIGNALS_COLLECTION = 'signals';
@@ -35,7 +35,8 @@ export interface FirestoreSignalsSnapshot {
 
 export function sanitizeSignalDocId(rawId: string): string {
   const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-  return cleaned || `sig_${Date.now()}`;
+  if (cleaned.length >= 2) return cleaned;
+  return `sig_${cleaned || Date.now()}`;
 }
 
 function readPendingSyncStore(): PendingSyncStore {
@@ -146,7 +147,7 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
       ? rawTs.toMillis()
       : Date.now();
 
-  return {
+  const rawRecord: CentralSignalRecord = {
     id: typeof data.id === 'string' && data.id ? data.id : docId,
     symbol: String(data.symbol || 'BTCUSDT'),
     exchange: String(data.exchange || 'Binance Futures'),
@@ -178,12 +179,20 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
       typeof data.smcReason === 'string'
         ? data.smcReason
         : '24/7 Cloud Scanner +10% ROI Setup',
-    timeframe: typeof data.timeframe === 'string' ? data.timeframe : '15M',
+    timeframe: typeof data.timeframe === 'string' && data.timeframe ? data.timeframe : '15m',
     source:
       (data.source as CentralSignalRecord['source']) || 'CLOUD_SCANNER',
     signalTier:
       data.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
     slTrailedToBreakeven: Boolean(data.slTrailedToBreakeven),
+  };
+
+  const hydrated = normalizeSignalRecord(rawRecord);
+  return {
+    ...hydrated,
+    entryPrice: entryPrice > 0 ? entryPrice : hydrated.entryPrice,
+    entry: entryPrice > 0 ? entryPrice : hydrated.entry,
+    stopLoss: stopLoss > 0 ? stopLoss : hydrated.stopLoss,
   };
 }
 
@@ -249,19 +258,18 @@ export async function syncSignalToFirestore(
   const tp1Price = signal.tpTargets?.[0]?.price ?? signal.tp1 ?? signal.entryPrice;
   const tp2Price = signal.tpTargets?.[1]?.price ?? signal.tp2 ?? tp1Price;
   const tp3Price = signal.tpTargets?.[2]?.price ?? signal.tp3 ?? tp2Price;
-  const slDistPct = Number(
-    (
-      (Math.abs(signal.entryPrice - signal.stopLoss) / Math.max(signal.entryPrice, 1e-9)) *
-      100
-    ).toFixed(2)
-  );
-  const tp1RoiPct = Number(
-    (
-      (Math.abs(tp1Price - signal.entryPrice) / Math.max(signal.entryPrice, 1e-9)) *
-      100 *
-      (signal.recommendedLeverage || 10)
-    ).toFixed(1)
-  );
+  const rawSlDistPct =
+    (Math.abs(signal.entryPrice - signal.stopLoss) / Math.max(signal.entryPrice, 1e-9)) * 100;
+  const slDistPct = Math.min(100, Math.max(0, Number(rawSlDistPct.toFixed(2))));
+  const rawTp1RoiPct =
+    (Math.abs(tp1Price - signal.entryPrice) / Math.max(signal.entryPrice, 1e-9)) *
+    100 *
+    (signal.recommendedLeverage || 10);
+  const tp1RoiPct = Math.min(500, Math.max(0, Number(rawTp1RoiPct.toFixed(1))));
+  const normalizedSymbol = signal.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!/^[A-Z0-9]{2,20}USDT$/.test(normalizedSymbol)) {
+    return { synced: false, queued: false };
+  }
 
   const allowedSource =
     signal.source === 'LIVE_SCANNER' ||
@@ -322,7 +330,7 @@ export async function syncSignalToFirestore(
 
     await setDoc(sigRef, {
       id: docId,
-      symbol: signal.symbol,
+      symbol: normalizedSymbol,
       direction: signal.direction,
       timeframe: (signal.timeframe || '15m').slice(0, 12),
       exchange: (signal.exchange || 'Binance Futures').slice(0, 64),

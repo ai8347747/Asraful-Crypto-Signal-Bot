@@ -20,7 +20,11 @@ import {
   Sparkles,
   CheckCircle2,
   XCircle,
+  Info,
+  ShieldAlert,
+  X,
 } from 'lucide-react';
+import { FreeAgentCouncilVerdict } from '../utils/freeCryptoAgentCouncil';
 import { TechnicalCandle } from '../utils/technicalEngine';
 import { formatSignalPrice } from '../utils/signalCenterStore';
 import {
@@ -48,6 +52,7 @@ export interface Top100MarketScannerPanelProps {
   btcCandles15m?: TechnicalCandle[];
   btcCandles1h?: TechnicalCandle[];
   activeSignalSymbols?: string[];
+  activeSignalKeys?: string[];
   onSelectTimeframe: (tf: string) => void;
   onInspectInAnalytics: (symbol: string) => void;
   onOpenIndicatorsTab: () => void;
@@ -116,6 +121,7 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
   btcCandles15m,
   btcCandles1h,
   activeSignalSymbols = EMPTY_STRING_LIST,
+  activeSignalKeys = EMPTY_STRING_LIST,
   onSelectTimeframe,
   onInspectInAnalytics,
   onOpenIndicatorsTab,
@@ -147,15 +153,32 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
   const [analyzingSingle, setAnalyzingSingle] = useState<string | null>(null);
   const [extraCatalogPairs, setExtraCatalogPairs] = useState<DiscoveredPair[]>([]);
 
-  // Signal dispatch feedback
+  // Signal dispatch feedback (keyed by SYMBOL_TIMEFRAME)
   const [generatingSymbol, setGeneratingSymbol] = useState<string | null>(null);
   const [dispatchedSymbols, setDispatchedSymbols] = useState<Record<string, boolean>>({});
   const [dispatchToast, setDispatchToast] = useState<string | null>(null);
+  const [vetoInspectRow, setVetoInspectRow] = useState<{
+    pairLabel: string;
+    symbol: string;
+    direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+    confidence: number;
+    livePrice: number;
+    agentVerdict: FreeAgentCouncilVerdict;
+    blockedIndicators: EvaluatedIndicatorItem[];
+  } | null>(null);
 
-  const activeSignalSet = useMemo(
-    () => new Set(activeSignalSymbols.map((s) => s.toUpperCase())),
-    [activeSignalSymbols]
-  );
+  const activeSignalKeySet = useMemo(() => {
+    const set = new Set<string>();
+    for (const k of activeSignalKeys) set.add(k.toUpperCase());
+    if (activeSignalKeys.length === 0) {
+      for (const s of activeSignalSymbols) {
+        set.add(`${s.toUpperCase()}_${timeframe.toUpperCase()}`);
+      }
+    }
+    return set;
+  }, [activeSignalKeys, activeSignalSymbols, timeframe]);
+
+
 
   // If App's discoveredPairs hasn't hydrated beyond seed list yet, trigger live discovery directly so 100+ coins always load
   useEffect(() => {
@@ -223,6 +246,15 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
     [targetPairs]
   );
 
+  // 24/7 periodic background refresh every 75s when scanning is active
+  useEffect(() => {
+    if (!isScanning) return;
+    const timer = window.setInterval(() => {
+      setScanTriggerVersion((v) => v + 1);
+    }, 75_000);
+    return () => window.clearInterval(timer);
+  }, [isScanning]);
+
   // High-speed continuous scan for Top 100+ coins via load-balanced 20-coin server batches
   useEffect(() => {
     const targetSymbols = targetSymbolsKey ? targetSymbolsKey.split(',').filter(Boolean) : [];
@@ -231,7 +263,7 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
     let cancelled = false;
     const total = targetSymbols.length;
     const now = Date.now();
-    const freshMs = 3 * 60 * 1000;
+    const freshMs = 90 * 1000;
 
     const queue = targetSymbols.filter((sym) => {
       const cached = sharedMarketScanCache.get(`${sym}_${timeframe}`);
@@ -373,6 +405,156 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
 
     return rows;
   }, [cacheRevision, targetPairs, timeframe, enabledMap]);
+
+  const [skipReasons, setSkipReasons] = useState<Record<string, string>>({});
+  const autoTriggeredRef = useRef<Record<string, boolean>>({});
+  const seenActiveKeysRef = useRef<Record<string, boolean>>({});
+
+  // Automatically unlock symbol+timeframe once an active signal closes (hits TP or SL)
+  useEffect(() => {
+    for (const k of activeSignalKeySet) {
+      seenActiveKeysRef.current[k] = true;
+    }
+    const closedKeys: string[] = [];
+    for (const k of Object.keys(seenActiveKeysRef.current)) {
+      if (!activeSignalKeySet.has(k)) {
+        delete seenActiveKeysRef.current[k];
+        delete autoTriggeredRef.current[k];
+        closedKeys.push(k);
+      }
+    }
+    if (closedKeys.length > 0) {
+      setDispatchedSymbols((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of closedKeys) {
+          if (next[k]) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [activeSignalKeySet]);
+
+  useEffect(() => {
+    if (reportRows.length === 0) return;
+
+    const reasonUpdates: Record<string, string | null> = {};
+
+    for (const row of reportRows) {
+      if (row.aggregate.confidence < SIGNAL_CONFIDENCE_THRESHOLD || row.aggregate.direction === 'NEUTRAL') {
+        continue;
+      }
+      const sym = row.symbol;
+      const key = `${sym.toUpperCase()}_${timeframe.toUpperCase()}`;
+      const alreadyActive = Boolean(dispatchedSymbols[key] || activeSignalKeySet.has(key));
+      if (alreadyActive) {
+        reasonUpdates[key] = null;
+        continue;
+      }
+      if (autoTriggeredRef.current[key]) {
+        continue;
+      }
+
+      // Check volume minimum ($25K)
+      if (row.quoteVolume24h > 0 && row.quoteVolume24h < 25000) {
+        reasonUpdates[key] = 'Skipped: Low Volume';
+        continue;
+      }
+
+      // Enforce 6/6 Agents & 0 Veto before auto-triggering
+      const agentV = row.bundle.agentVerdict;
+      if (agentV && agentV.vetoes > 0) {
+        reasonUpdates[key] = `Vetoed (${agentV.vetoes})`;
+        continue;
+      }
+      if (!agentV || agentV.approvals < agentV.totalAgents) {
+        const countStr = agentV ? `${agentV.approvals}/${agentV.totalAgents}` : '0/6';
+        reasonUpdates[key] = `Waiting: ${countStr} Agents`;
+        continue;
+      }
+
+      // Check max active signals limit
+      if (activeSignalKeySet.size >= 60) {
+        reasonUpdates[key] = 'Skipped: Max Active Limit';
+        continue;
+      }
+
+      const dir = row.aggregate.direction;
+      if (dir !== 'LONG' && dir !== 'SHORT') continue;
+
+      // Mark as auto-triggered in progress
+      autoTriggeredRef.current[key] = true;
+      reasonUpdates[key] = null;
+
+      // Execute auto generation immediately
+      (async () => {
+        setGeneratingSymbol(sym);
+        try {
+          const res = await onGenerateSignal({
+            symbol: sym,
+            timeframe,
+            direction: dir,
+            confidence: row.aggregate.confidence,
+            enabledCount: row.aggregate.enabledCount,
+            bullVotes: row.aggregate.bullVotes,
+            bearVotes: row.aggregate.bearVotes,
+            blockedVotes: row.aggregate.blockedVotes,
+            agentVerdict: agentV,
+            autoTriggered: true,
+            candles: row.bundle.candles,
+            technicalReport: row.bundle.report,
+            orderflowReport: row.bundle.orderflowReport,
+          });
+          if (res.generated) {
+            setDispatchedSymbols((prev) => ({ ...prev, [key]: true }));
+            setDispatchToast(`Auto-generated signal for ${sym.replace(/USDT$/, '/USDT')} (${timeframe} · ${row.aggregate.confidence}% · 6/6 Agents)`);
+          } else {
+            delete autoTriggeredRef.current[key];
+            const msg = res.message || '';
+            const reason = /Active|Exists/i.test(msg)
+              ? 'Skipped: Active Trade Exists'
+              : /Volume/i.test(msg)
+              ? 'Skipped: Low Volume'
+              : /Veto|Agent/i.test(msg)
+              ? 'Skipped: Agent Check'
+              : /Slippage|Retest|Candle/i.test(msg)
+              ? 'Skipped: Entry Guard'
+              : 'Skipped: Guard Filter';
+            setSkipReasons((prev) => (prev[key] === reason ? prev : { ...prev, [key]: reason }));
+          }
+        } catch {
+          delete autoTriggeredRef.current[key];
+          setSkipReasons((prev) => ({ ...prev, [key]: 'Skipped: Execution Error' }));
+        } finally {
+          setGeneratingSymbol((cur) => (cur === sym ? null : cur));
+        }
+      })();
+    }
+
+    const keysToApply = Object.keys(reasonUpdates);
+    if (keysToApply.length > 0) {
+      setSkipReasons((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of keysToApply) {
+          const val = reasonUpdates[k];
+          if (val === null) {
+            if (k in next) {
+              delete next[k];
+              changed = true;
+            }
+          } else if (next[k] !== val) {
+            next[k] = val;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [reportRows, timeframe, activeSignalKeySet, dispatchedSymbols, onGenerateSignal]);
 
   // Executive Percentage Summary KPIs across Top 100+ Market
   const summaryStats = useMemo(() => {
@@ -518,6 +700,7 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
   const handleGenerateForRow = useCallback(
     async (row: ScannerPercentageRow) => {
       if (!row.aggregate.qualifiesOver65 || row.aggregate.direction === 'NEUTRAL') return;
+      const key = `${row.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
       setGeneratingSymbol(row.symbol);
       try {
         const res = await onGenerateSignal({
@@ -528,13 +711,26 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
           enabledCount: row.aggregate.enabledCount,
           bullVotes: row.aggregate.bullVotes,
           bearVotes: row.aggregate.bearVotes,
+          blockedVotes: row.aggregate.blockedVotes,
+          agentVerdict: row.bundle.agentVerdict,
           autoTriggered: false,
           candles: row.bundle.candles,
           technicalReport: row.bundle.report,
           orderflowReport: row.bundle.orderflowReport,
         });
         if (res.generated) {
-          setDispatchedSymbols((prev) => ({ ...prev, [row.symbol]: true }));
+          setDispatchedSymbols((prev) => ({ ...prev, [key]: true }));
+          setSkipReasons((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        } else {
+          setSkipReasons((prev) => ({
+            ...prev,
+            [key]: /Active|Exists/i.test(res.message) ? 'Skipped: Active Trade Exists' : 'Skipped: Guard Filter',
+          }));
         }
         setDispatchToast(res.message);
       } finally {
@@ -888,8 +1084,9 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
           {summaryStats.top3.map((row, idx) => {
             const isLong = row.aggregate.direction === 'LONG';
             const isShort = row.aggregate.direction === 'SHORT';
+            const rowKey = `${row.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
             const alreadySent =
-              dispatchedSymbols[row.symbol] || activeSignalSet.has(row.symbol.toUpperCase());
+              Boolean(dispatchedSymbols[rowKey] || activeSignalKeySet.has(rowKey));
 
             return (
               <div
@@ -1013,10 +1210,15 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                         {generatingSymbol === row.symbol
                           ? 'Sending...'
                           : alreadySent
-                          ? 'In Signals ✓'
+                          ? 'Signal Active ✓'
                           : 'Generate Signal'}
                       </span>
                     </button>
+                  )}
+                  {skipReasons[rowKey] && !alreadySent && (
+                    <span className="text-[9px] font-mono text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-1 rounded-lg">
+                      {skipReasons[rowKey]}
+                    </span>
                   )}
                 </div>
               </div>
@@ -1171,8 +1373,9 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                   const isLong = row.aggregate.direction === 'LONG';
                   const isShort = row.aggregate.direction === 'SHORT';
                   const isExpanded = expandedSymbol === row.symbol;
+                  const rowKey = `${row.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
                   const alreadySent =
-                    dispatchedSymbols[row.symbol] || activeSignalSet.has(row.symbol.toUpperCase());
+                    Boolean(dispatchedSymbols[rowKey] || activeSignalKeySet.has(rowKey));
 
                   return (
                     <React.Fragment key={row.symbol}>
@@ -1312,6 +1515,41 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                             >
                               Analytics
                             </button>
+                            {row.bundle.agentVerdict && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVetoInspectRow({
+                                    pairLabel: row.pairLabel,
+                                    symbol: row.symbol,
+                                    direction: row.aggregate.direction,
+                                    confidence: row.aggregate.confidence,
+                                    livePrice: row.livePrice,
+                                    agentVerdict: row.bundle.agentVerdict!,
+                                    blockedIndicators: row.enabledIndicators.filter((i) => i.signal === 'BLOCKED'),
+                                  })
+                                }
+                                className={`px-2 py-1 rounded-lg text-[9px] font-mono font-extrabold border inline-flex items-center gap-1 cursor-pointer ${
+                                  row.bundle.agentVerdict.vetoes > 0
+                                    ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/45 text-rose-200 underline decoration-rose-400/60 underline-offset-2'
+                                    : row.bundle.agentVerdict.approved
+                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                                }`}
+                              >
+                                <span>
+                                  {row.bundle.agentVerdict.vetoes > 0
+                                    ? `${row.bundle.agentVerdict.vetoes} VETO`
+                                    : `${row.bundle.agentVerdict.approvals}/6`}
+                                </span>
+                                <Info className="w-2.5 h-2.5" />
+                              </button>
+                            )}
+                            {skipReasons[rowKey] && !alreadySent && (
+                              <span className="text-[9px] font-mono text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                                {skipReasons[rowKey]}
+                              </span>
+                            )}
                             {row.aggregate.qualifiesOver65 && (
                               <button
                                 type="button"
@@ -1330,8 +1568,8 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                                   {generatingSymbol === row.symbol
                                     ? '...'
                                     : alreadySent
-                                    ? 'Sent ✓'
-                                    : 'Signal'}
+                                    ? 'Signal Active ✓'
+                                    : 'Generate Signal'}
                                 </span>
                               </button>
                             )}
@@ -1432,8 +1670,9 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
             {filteredRows.slice(0, visibleCount).map((row, idx) => {
               const isLong = row.aggregate.direction === 'LONG';
               const isShort = row.aggregate.direction === 'SHORT';
+              const rowKey = `${row.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
               const alreadySent =
-                dispatchedSymbols[row.symbol] || activeSignalSet.has(row.symbol.toUpperCase());
+                Boolean(dispatchedSymbols[rowKey] || activeSignalKeySet.has(rowKey));
 
               return (
                 <div
@@ -1534,31 +1773,68 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                       <span>Full Analytics</span>
                     </button>
 
-                    {row.aggregate.qualifiesOver65 ? (
-                      <button
-                        type="button"
-                        disabled={generatingSymbol === row.symbol}
-                        onClick={() => handleGenerateForRow(row)}
-                        className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
-                          alreadySent
-                            ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
-                            : isLong
-                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                            : 'bg-rose-600 hover:bg-rose-500 text-white'
-                        }`}
-                      >
-                        <Zap className="w-3 h-3" />
-                        <span>
-                          {generatingSymbol === row.symbol
-                            ? 'Sending...'
-                            : alreadySent
-                            ? 'In Signals ✓'
-                            : 'Generate Signal'}
+                    <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                      {row.bundle.agentVerdict && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVetoInspectRow({
+                              pairLabel: row.pairLabel,
+                              symbol: row.symbol,
+                              direction: row.aggregate.direction,
+                              confidence: row.aggregate.confidence,
+                              livePrice: row.livePrice,
+                              agentVerdict: row.bundle.agentVerdict!,
+                              blockedIndicators: row.enabledIndicators.filter((i) => i.signal === 'BLOCKED'),
+                            })
+                          }
+                          className={`px-2 py-1 rounded-lg text-[9px] font-mono font-extrabold border inline-flex items-center gap-1 cursor-pointer ${
+                            row.bundle.agentVerdict.vetoes > 0
+                              ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/45 text-rose-200 underline decoration-rose-400/60 underline-offset-2'
+                              : row.bundle.agentVerdict.approved
+                              ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                              : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <span>
+                            {row.bundle.agentVerdict.vetoes > 0
+                              ? `${row.bundle.agentVerdict.vetoes} VETO`
+                              : `${row.bundle.agentVerdict.approvals}/6`}
+                          </span>
+                          <Info className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                      {skipReasons[rowKey] && !alreadySent && (
+                        <span className="text-[9px] font-mono text-amber-300 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-md">
+                          {skipReasons[rowKey]}
                         </span>
-                      </button>
-                    ) : (
-                      <span className="text-[10px] font-mono text-slate-500">Need ≥{SIGNAL_CONFIDENCE_THRESHOLD}%</span>
-                    )}
+                      )}
+                      {row.aggregate.qualifiesOver65 ? (
+                        <button
+                          type="button"
+                          disabled={generatingSymbol === row.symbol}
+                          onClick={() => handleGenerateForRow(row)}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                            alreadySent
+                              ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
+                              : isLong
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                              : 'bg-rose-600 hover:bg-rose-500 text-white'
+                          }`}
+                        >
+                          <Zap className="w-3 h-3" />
+                          <span>
+                            {generatingSymbol === row.symbol
+                              ? 'Sending...'
+                              : alreadySent
+                              ? 'Signal Active ✓'
+                              : 'Generate Signal'}
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="text-[10px] font-mono text-slate-500">Need ≥{SIGNAL_CONFIDENCE_THRESHOLD}%</span>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -1579,6 +1855,124 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
           </div>
         )}
       </div>
+
+      {/* Clickable Veto / Agent Breakdown Modal */}
+      {vetoInspectRow && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setVetoInspectRow(null)}
+        >
+          <div
+            className="w-full max-w-xl max-h-[85vh] overflow-y-auto rounded-[24px] bg-[#0B1222] border border-slate-700/80 shadow-2xl p-4 sm:p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-800">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldAlert
+                    className={`w-4 h-4 ${
+                      vetoInspectRow.agentVerdict.vetoes > 0 ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  />
+                  <h3 className="text-base font-extrabold text-white">
+                    {vetoInspectRow.pairLabel} — Agent Veto &amp; Confluence
+                  </h3>
+                </div>
+                <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                  {vetoInspectRow.direction} · {vetoInspectRow.confidence}% · $
+                  {formatSignalPrice(vetoInspectRow.livePrice)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVetoInspectRow(null)}
+                className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {[...vetoInspectRow.agentVerdict.agents]
+                .sort((a, b) => {
+                  const rank = (v: string) => (v === 'VETO' ? 0 : v === 'NEUTRAL' ? 1 : 2);
+                  return rank(a.verdict) - rank(b.verdict);
+                })
+                .map((ag) => (
+                  <div
+                    key={ag.id}
+                    className={`rounded-xl p-3 border text-xs space-y-1 ${
+                      ag.verdict === 'VETO'
+                        ? 'bg-rose-950/35 border-rose-500/45'
+                        : ag.verdict === 'NEUTRAL'
+                        ? 'bg-amber-950/20 border-amber-500/35'
+                        : 'bg-emerald-950/20 border-emerald-500/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-white">{ag.name}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold ${
+                          ag.verdict === 'VETO'
+                            ? 'bg-rose-500/25 text-rose-200'
+                            : ag.verdict === 'NEUTRAL'
+                            ? 'bg-amber-500/20 text-amber-200'
+                            : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {ag.verdict} · {ag.score}%
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-300">{ag.reason}</div>
+                  </div>
+                ))}
+            </div>
+
+            {vetoInspectRow.blockedIndicators.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold text-rose-300 uppercase">
+                  Blocked Indicators ({vetoInspectRow.blockedIndicators.length})
+                </div>
+                <div className="space-y-1.5">
+                  {vetoInspectRow.blockedIndicators.map((ind) => (
+                    <div
+                      key={ind.id}
+                      className="rounded-xl bg-rose-950/20 border border-rose-500/35 p-2 text-[11px]"
+                    >
+                      <div className="flex justify-between font-bold text-white">
+                        <span>{ind.name}</span>
+                        <span className="text-rose-300 font-mono">{ind.badge}</span>
+                      </div>
+                      <div className="text-slate-400 font-mono text-[10px]">{ind.reading}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  const s = vetoInspectRow.symbol;
+                  setVetoInspectRow(null);
+                  onInspectInAnalytics(s);
+                }}
+                className="px-3.5 py-2 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-xs font-bold text-sky-300 cursor-pointer"
+              >
+                Open in Analytics
+              </button>
+              <button
+                type="button"
+                onClick={() => setVetoInspectRow(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 };

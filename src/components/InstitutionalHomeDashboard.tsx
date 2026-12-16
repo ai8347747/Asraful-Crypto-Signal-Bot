@@ -36,6 +36,7 @@ export interface InstitutionalHomeDashboardProps {
   discoveredPairs: DiscoveredPair[];
   newsSentinel: NewsSentinelSnapshot | null;
   signalCount: number;
+  unreadSignalCount?: number;
   winRate: number;
   top20AltBreadthPct: number | null;
   onSelectTab: (tab: string) => void;
@@ -68,6 +69,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
   discoveredPairs,
   newsSentinel,
   signalCount,
+  unreadSignalCount = 0,
   winRate,
   top20AltBreadthPct,
   onSelectTab,
@@ -155,7 +157,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
         label: 'Signals',
         icon: Zap,
         tileBg: 'bg-gradient-to-br from-amber-400 to-amber-500 shadow-amber-500/25',
-        badge: signalCount > 0 ? String(signalCount) : undefined,
+        badge: unreadSignalCount > 0 ? String(unreadSignalCount) : undefined,
         onClick: () => onSelectTab('signal-center'),
       },
       {
@@ -212,7 +214,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
         label: 'History',
         icon: History,
         tileBg: 'bg-gradient-to-br from-cyan-400 to-blue-600 shadow-cyan-500/25 animate-pulse',
-        onClick: () => onSelectTab('terminal'),
+        onClick: () => onSelectTab('history'),
       },
       {
         id: 'rankings',
@@ -236,7 +238,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
         onClick: () => onSelectTab('settings'),
       },
     ],
-    [signalCount, onSelectTab]
+    [unreadSignalCount, onSelectTab]
   );
 
   // Build discoveredPairs price lookup map (matches PortfolioSignalsChartPanel)

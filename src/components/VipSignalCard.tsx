@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Copy, Check, ExternalLink, Send, ShieldAlert, ArrowUpRight } from 'lucide-react';
+import { Copy, Check, ExternalLink, Send, ShieldAlert, ArrowUpRight, Trophy } from 'lucide-react';
 import {
   CentralSignalRecord,
   formatSignalPrice,
@@ -18,6 +18,7 @@ interface VipSignalCardProps {
   onSelect?: (signal: CentralSignalRecord) => void;
   onResendTelegram?: (signal: CentralSignalRecord) => void;
   onOpenSlFailureAnalysis?: (signal: CentralSignalRecord) => void;
+  onOpenTpWinAnalysis?: (signal: CentralSignalRecord) => void;
 }
 
 export const VipSignalCard: React.FC<VipSignalCardProps> = ({
@@ -27,6 +28,7 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   onSelect,
   onResendTelegram,
   onOpenSlFailureAnalysis,
+  onOpenTpWinAnalysis,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -596,6 +598,23 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
             </button>
           </div>
         </div>
+
+        {(sig.signalStatus === 'TP HIT' || (sig.tpTargets || []).some((t) => t.hit)) && onOpenTpWinAnalysis && (
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenTpWinAnalysis(sig);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/12 to-teal-500/12 hover:from-emerald-500/22 hover:to-teal-500/22 border border-emerald-500/35 hover:border-emerald-400/50 text-emerald-200 hover:text-white text-[11px] font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Trophy className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>TP Win Analysis</span>
+              <ArrowUpRight className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+            </button>
+          </div>
+        )}
 
         {sig.signalStatus === 'SL HIT' && onOpenSlFailureAnalysis && (
           <div className="flex justify-end pt-1">

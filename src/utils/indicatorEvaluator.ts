@@ -248,9 +248,7 @@ export function buildEvaluatedIndicatorItems(params: {
     });
 
     const kerSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-      proIndicators.ker14 < 0.22
-        ? 'BLOCKED'
-        : proIndicators.ker14 >= 0.34
+      proIndicators.ker14 >= 0.28
         ? report.direction === 'SHORT'
           ? 'BEARISH'
           : report.direction === 'LONG'
@@ -264,19 +262,19 @@ export function buildEvaluatedIndicatorItems(params: {
       signal: kerSignal,
       badge: `KER ${proIndicators.ker14.toFixed(2)}`,
       reading: `Trend Purity ${(proIndicators.ker14 * 100).toFixed(0)}% (${
-        proIndicators.ker14 >= 0.35 ? 'Clean Trend' : proIndicators.ker14 < 0.22 ? 'Noisy Chop' : 'Developing'
+        proIndicators.ker14 >= 0.32 ? 'Clean Trend' : proIndicators.ker14 < 0.2 ? 'Noisy Range' : 'Developing'
       })`,
-      detail: 'Measures net directional travel vs total candle noise to filter out choppy whipsaws.',
+      detail: 'Measures net directional travel vs total candle noise to gauge trend efficiency.',
     });
   }
 
   // 2. Oscillators & Volatility (Bidirectional + anti-chase climax exhaustion guard)
   const rsiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-    (rsiVal <= 30 && report.direction === 'SHORT') || (rsiVal >= 70 && report.direction === 'LONG')
+    (rsiVal <= 22 && report.direction === 'SHORT') || (rsiVal >= 78 && report.direction === 'LONG')
       ? 'BLOCKED'
-      : (rsiVal >= 51 && rsiVal <= 68) || (rsiVal <= 34 && report.macdRising)
+      : (rsiVal >= 51 && rsiVal <= 76) || (rsiVal <= 30 && report.macdRising)
       ? 'BULLISH'
-      : (rsiVal <= 49 && rsiVal >= 34) || (rsiVal >= 66 && report.macdFalling)
+      : (rsiVal <= 49 && rsiVal >= 24) || (rsiVal >= 70 && report.macdFalling)
       ? 'BEARISH'
       : 'NEUTRAL';
   items.push({
@@ -292,14 +290,14 @@ export function buildEvaluatedIndicatorItems(params: {
         : `RSI ${rsiVal.toFixed(1)}`,
     reading: report.momentumLine || `RSI(14) ${rsiVal.toFixed(1)}`,
     detail:
-      rsiVal >= 70
-        ? 'Overbought exhaustion zone — blocks chasing late longs.'
-        : rsiVal <= 30
-        ? 'Oversold exhaustion zone — blocks chasing late shorts.'
-        : rsiVal >= 62
-        ? 'Approaching overbought resistance.'
-        : rsiVal <= 38
-        ? 'Approaching oversold support — watch for snapback.'
+      rsiVal >= 78
+        ? 'Extreme climax overbought zone — blocks late long entries.'
+        : rsiVal <= 22
+        ? 'Extreme climax oversold zone — blocks late short entries.'
+        : rsiVal >= 65
+        ? 'Strong bullish momentum approaching overbought territory.'
+        : rsiVal <= 35
+        ? 'Strong bearish momentum approaching oversold support.'
         : 'Balanced directional momentum.',
   });
 
@@ -321,11 +319,11 @@ export function buildEvaluatedIndicatorItems(params: {
   if (institutionalData) {
     const mfi = institutionalData.mfi14;
     const mfiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-      (mfi <= 25 && report.direction === 'SHORT') || (mfi >= 75 && report.direction === 'LONG')
+      (mfi <= 18 && report.direction === 'SHORT') || (mfi >= 82 && report.direction === 'LONG')
         ? 'BLOCKED'
-        : mfi >= 55 && mfi < 75
+        : mfi >= 53 && mfi < 82
         ? 'BULLISH'
-        : mfi <= 45 && mfi > 25
+        : mfi <= 47 && mfi > 18
         ? 'BEARISH'
         : 'NEUTRAL';
     items.push({
@@ -334,17 +332,17 @@ export function buildEvaluatedIndicatorItems(params: {
       category: 'Oscillators & Volatility',
       signal: mfiSignal,
       badge:
-        mfi <= 25
+        mfi <= 22
           ? `MFI ${mfi.toFixed(1)} · OVERSOLD`
-          : mfi >= 75
+          : mfi >= 78
           ? `MFI ${mfi.toFixed(1)} · OVERBOUGHT`
           : `MFI ${mfi.toFixed(1)}`,
       reading: `Volume-weighted RSI ${mfi.toFixed(1)} / 100`,
       detail:
-        mfi <= 25
-          ? 'Oversold selling-climax exhaustion — high bounce risk against late shorts.'
-          : mfi >= 75
-          ? 'Overbought buying-climax exhaustion — high pullback risk against late longs.'
+        mfi <= 18
+          ? 'Extreme oversold climax — elevated snapback risk.'
+          : mfi >= 82
+          ? 'Extreme overbought climax — elevated pullback risk.'
           : mfi > 50
           ? 'Net positive money inflow.'
           : 'Net negative capital outflow.',
@@ -421,13 +419,13 @@ export function buildEvaluatedIndicatorItems(params: {
       signal: proIndicators.cciBias,
       badge: `CCI ${proIndicators.cci20 >= 0 ? '+' : ''}${proIndicators.cci20.toFixed(0)}`,
       reading: `CCI(20) ${proIndicators.cci20.toFixed(1)} (${
-        Math.abs(proIndicators.cci20) >= 165
-          ? 'Climax Exhaustion'
-          : Math.abs(proIndicators.cci20) >= 115
-          ? 'Stretched / Mean-Reversion Risk'
-          : 'Healthy Impulse'
+        Math.abs(proIndicators.cci20) >= 245
+          ? 'Extreme Climax'
+          : Math.abs(proIndicators.cci20) >= 100
+          ? 'Strong Breakout'
+          : 'Balanced Momentum'
       })`,
-      detail: 'Identifies institutional momentum breakouts while blocking >=±165 climax traps and cautioning on stretched >±115 moves.',
+      detail: 'Identifies institutional momentum breakouts (±100) while cautioning on extreme >=±245 climax moves.',
     });
 
     items.push({
@@ -440,24 +438,25 @@ export function buildEvaluatedIndicatorItems(params: {
       detail: 'Measures close location inside 14-bar range to catch high-probability continuations.',
     });
 
+    const severeChopBlock = proIndicators.choppiness14 >= 62.5 && proIndicators.ker14 < 0.24;
     items.push({
       id: 'choppiness_14',
       name: 'Choppiness Index (CHOP 14) Chop Guard',
       category: 'Oscillators & Volatility',
-      signal: proIndicators.isChoppyMarket
+      signal: severeChopBlock
         ? 'BLOCKED'
-        : proIndicators.choppiness14 <= 50
+        : proIndicators.choppiness14 <= 54
         ? report.direction === 'SHORT'
           ? 'BEARISH'
           : report.direction === 'LONG'
           ? 'BULLISH'
           : 'NEUTRAL'
         : 'NEUTRAL',
-      badge: proIndicators.isChoppyMarket ? `CHOP ${proIndicators.choppiness14} TRAP` : `CHOP ${proIndicators.choppiness14}`,
+      badge: severeChopBlock ? `CHOP ${proIndicators.choppiness14} TRAP` : `CHOP ${proIndicators.choppiness14}`,
       reading: `CHOP(14) ${proIndicators.choppiness14.toFixed(1)} · ${
-        proIndicators.isChoppyMarket ? 'Sideways Range Veto' : 'Trending Regime Confirmed'
+        severeChopBlock ? 'Sideways Range Veto' : proIndicators.choppiness14 <= 54 ? 'Trending Regime Confirmed' : 'Moderate Consolidation'
       }`,
-      detail: 'Hard regime filter that blocks sideways chop markets (>58.5) where stop-losses get swept.',
+      detail: 'Fibonacci regime filter (≥61.8 consolidation, ≥62.5 low-KER blocks sideways chop traps).',
     });
 
     items.push({
@@ -466,16 +465,16 @@ export function buildEvaluatedIndicatorItems(params: {
       category: 'Oscillators & Volatility',
       signal: proIndicators.isOverextendedChase
         ? 'BLOCKED'
-        : proIndicators.zScore20 > 0.35 && proIndicators.zScore20 < 1.85
+        : proIndicators.zScore20 > 0.25 && proIndicators.zScore20 < 2.35
         ? 'BULLISH'
-        : proIndicators.zScore20 < -0.35 && proIndicators.zScore20 > -1.85
+        : proIndicators.zScore20 < -0.25 && proIndicators.zScore20 > -2.35
         ? 'BEARISH'
         : 'NEUTRAL',
       badge: `Z ${proIndicators.zScore20 >= 0 ? '+' : ''}${proIndicators.zScore20.toFixed(2)}σ`,
       reading: `${proIndicators.zScore20.toFixed(2)}σ from 20-bar mean (${
-        proIndicators.isOverextendedChase ? 'Overextended Chase Block' : 'Optimal Entry Band'
+        proIndicators.isOverextendedChase ? 'Extreme Climax Block' : 'Healthy Trend Band'
       })`,
-      detail: 'Prevents entering parabolic pumps/dumps (>±2.15σ) that immediately snap back into SL.',
+      detail: 'Prevents entering extreme parabolic climax spikes (>±2.60σ) that snap back into SL.',
     });
   }
 
@@ -484,10 +483,17 @@ export function buildEvaluatedIndicatorItems(params: {
     id: 'vwap_vol',
     name: 'Volume vs 20-SMA & Session VWAP',
     category: 'Volume, VPVR & Orderflow',
-    signal: volRatio < 0.85 ? 'BLOCKED' : report.aboveVwap ? 'BULLISH' : 'BEARISH',
+    signal:
+      volRatio < 0.45
+        ? 'BLOCKED'
+        : volRatio < 0.65
+        ? 'NEUTRAL'
+        : report.aboveVwap
+        ? 'BULLISH'
+        : 'BEARISH',
     badge: `${volRatio.toFixed(2)}x · ${report.aboveVwap ? 'ABOVE VWAP' : 'BELOW VWAP'}`,
     reading: vwapVolPillar?.reading || `VWAP $${formatSignalPrice(report.vwap)} · Vol ${volRatio.toFixed(2)}x Avg`,
-    detail: 'Institutional fair value VWAP bias with minimum 0.85x volume confirmation gate.',
+    detail: 'Institutional fair value VWAP bias with volume participation check.',
   });
 
   if (institutionalData) {
@@ -1024,7 +1030,7 @@ export function analyzeCoinWithAllIndicators(params: {
       : undefined;
   const proIndicators = computeProIndicators(candles, btcRef);
 
-  // Derive live BTC regime bias from 1H or 15m BTC candles
+  // Derive live BTC regime bias from 1H or 15m BTC candles (±0.9% meaningful trend swing)
   let btcTrendBias: 'BULL' | 'BEAR' | 'NEUTRAL' = 'NEUTRAL';
   const btcTrendSrc = btcCandles1h && btcCandles1h.length >= 25 ? btcCandles1h : btcCandles15m;
   if (btcTrendSrc && btcTrendSrc.length >= 22) {
@@ -1033,8 +1039,8 @@ export function analyzeCoinWithAllIndicators(params: {
     const bPrev = bClosed[bClosed.length - 15] || bClosed[0];
     if (bLast && bPrev && bPrev.close > 0) {
       const chg = ((bLast.close - bPrev.close) / bPrev.close) * 100;
-      if (chg >= 0.4) btcTrendBias = 'BULL';
-      else if (chg <= -0.4) btcTrendBias = 'BEAR';
+      if (chg >= 0.9) btcTrendBias = 'BULL';
+      else if (chg <= -0.9) btcTrendBias = 'BEAR';
     }
   }
 

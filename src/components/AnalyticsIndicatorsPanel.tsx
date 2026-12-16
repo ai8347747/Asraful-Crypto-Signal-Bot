@@ -25,6 +25,10 @@ import {
   Users,
   Globe,
   Briefcase,
+  Trophy,
+  ShieldAlert,
+  Info,
+  X,
 } from 'lucide-react';
 import {
   HIGH_PROB_VOLUME_SPIKE_RATIO,
@@ -37,6 +41,7 @@ import { SMCAnalysisResult } from '../utils/smcEngine';
 import { OrderflowFootprintReport } from '../utils/orderflowFootprintEngine';
 import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
 import { SlPostMortemCard } from './SlPostMortemCard';
+import { TpPostMortemCard } from './TpPostMortemCard';
 import {
   DiscoveredPair,
   discoverAllActiveUsdtPairs,
@@ -73,6 +78,8 @@ export interface GenerateAnalyticsSignalParams {
   bullVotes: number;
   bearVotes: number;
   autoTriggered: boolean;
+  blockedVotes?: number;
+  agentVerdict?: FreeAgentCouncilVerdict;
   candles?: TechnicalCandle[];
   technicalReport?: TechnicalConfluenceReport;
   orderflowReport?: OrderflowFootprintReport;
@@ -93,9 +100,13 @@ export interface AnalyticsIndicatorsPanelProps {
   candles?: TechnicalCandle[];
   newsSentinel?: NewsSentinelSnapshot | null;
   activeSignalSymbols?: string[];
+  activeSignalKeys?: string[];
   slHitSignals?: CentralSignalRecord[];
   selectedSlSignalId?: string | null;
   onSelectSlSignalId?: (id: string | null) => void;
+  tpHitSignals?: CentralSignalRecord[];
+  selectedTpSignalId?: string | null;
+  onSelectTpSignalId?: (id: string | null) => void;
   livePrices?: Record<string, number>;
   onSelectSymbol: (symbol: string) => void;
   onSelectTimeframe: (tf: string) => void;
@@ -134,6 +145,17 @@ interface RankedMarketCoin {
   aggregate: IndicatorAggregateResult;
 }
 
+interface VetoInspectData {
+  symbol: string;
+  pairLabel: string;
+  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
+  confidence: number;
+  livePrice: number;
+  agentVerdict: FreeAgentCouncilVerdict;
+  blockedIndicators: EvaluatedIndicatorItem[];
+  opposingIndicators: EvaluatedIndicatorItem[];
+}
+
 const EMPTY_STRING_LIST: string[] = [];
 
 export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> = ({
@@ -151,9 +173,13 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   candles,
   newsSentinel,
   activeSignalSymbols = EMPTY_STRING_LIST,
+  activeSignalKeys = EMPTY_STRING_LIST,
   slHitSignals = [],
   selectedSlSignalId = null,
   onSelectSlSignalId,
+  tpHitSignals = [],
+  selectedTpSignalId = null,
+  onSelectTpSignalId,
   livePrices,
   onSelectSymbol,
   onSelectTimeframe,
@@ -167,6 +193,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [signalBiasFilter, setSignalBiasFilter] = useState<'ALL' | 'BULLISH' | 'BEARISH' | 'NEUTRAL'>('ALL');
   const slPostMortemRef = useRef<HTMLDivElement | null>(null);
+  const tpPostMortemRef = useRef<HTMLDivElement | null>(null);
 
   // All-market scan state
   const [scanScope, setScanScope] = useState<'TOP50' | 'TOP150' | 'ALL'>('ALL');
@@ -195,12 +222,26 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   const [generatingSymbol, setGeneratingSymbol] = useState<string | null>(null);
   const [lastDispatchNote, setLastDispatchNote] = useState<string | null>(null);
   const [dispatchedSymbols, setDispatchedSymbols] = useState<Record<string, boolean>>({});
+  const [skipReasons, setSkipReasons] = useState<Record<string, string>>({});
+  const [autoRetryTick, setAutoRetryTick] = useState<number>(0);
+  const [vetoInspectData, setVetoInspectData] = useState<VetoInspectData | null>(null);
   const autoTriggerCooldownRef = useRef<Map<string, number>>(new Map());
+  const seenActiveKeysRef = useRef<Record<string, boolean>>({});
   const inspectorRef = useRef<HTMLDivElement | null>(null);
   const [inspectedProIntel, setInspectedProIntel] = useState<FreeCryptoProIntel | null>(() =>
     getCachedFreeProIntel(symbol)
   );
   const [loadingProIntel, setLoadingProIntel] = useState<boolean>(false);
+
+  // Close VETO modal cleanly on Escape key
+  useEffect(() => {
+    if (!vetoInspectData) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setVetoInspectData(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [vetoInspectData]);
 
   // Keep inspected symbol synced if user picks a new coin globally
   useEffect(() => {
@@ -215,6 +256,15 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     }, 80);
     return () => window.clearTimeout(timer);
   }, [selectedSlSignalId]);
+
+  // Smoothly scroll TP Post-Mortem card into view when opened from Portfolio/Signals
+  useEffect(() => {
+    if (!selectedTpSignalId) return;
+    const timer = window.setTimeout(() => {
+      tpPostMortemRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [selectedTpSignalId]);
 
   // Fetch live Free Crypto Pro Intelligence APIs (Binance Whale/Taker/OI/OBI + Bybit/OKX Funding) for inspected coin
   useEffect(() => {
@@ -237,10 +287,45 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     };
   }, [inspectedSymbol]);
 
-  const activeSignalSet = useMemo(
-    () => new Set(activeSignalSymbols.map((s) => s.toUpperCase())),
-    [activeSignalSymbols]
-  );
+  const activeSignalKeySet = useMemo(() => {
+    const set = new Set<string>();
+    for (const k of activeSignalKeys) set.add(k.toUpperCase());
+    if (activeSignalKeys.length === 0) {
+      for (const s of activeSignalSymbols) {
+        set.add(`${s.toUpperCase()}_${timeframe.toUpperCase()}`);
+      }
+    }
+    return set;
+  }, [activeSignalKeys, activeSignalSymbols, timeframe]);
+
+  // Auto-unlock symbol+timeframe when its active trade closes (TP or SL hit)
+  useEffect(() => {
+    for (const k of activeSignalKeySet) {
+      seenActiveKeysRef.current[k] = true;
+    }
+    const closedKeys: string[] = [];
+    for (const k of Object.keys(seenActiveKeysRef.current)) {
+      if (!activeSignalKeySet.has(k)) {
+        delete seenActiveKeysRef.current[k];
+        autoTriggerCooldownRef.current.delete(`${k}_LONG`);
+        autoTriggerCooldownRef.current.delete(`${k}_SHORT`);
+        closedKeys.push(k);
+      }
+    }
+    if (closedKeys.length > 0) {
+      setDispatchedSymbols((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of closedKeys) {
+          if (next[k]) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [activeSignalKeySet]);
 
   const [extraCatalogPairs, setExtraCatalogPairs] = useState<DiscoveredPair[]>([]);
 
@@ -328,6 +413,21 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     [report, institutionalData, aiSuite, smcResult, orderflowReport, activeProIndicators]
   );
 
+  // True 24/7 continuous periodic market re-scan & auto-trigger retry pulse
+  useEffect(() => {
+    if (!isScanning) return;
+    const scanTimer = window.setInterval(() => {
+      setScanTriggerVersion((v) => v + 1);
+    }, 75_000);
+    const retryTimer = window.setInterval(() => {
+      setAutoRetryTick((t) => t + 1);
+    }, 30_000);
+    return () => {
+      window.clearInterval(scanTimer);
+      window.clearInterval(retryTimer);
+    };
+  }, [isScanning]);
+
   // Continuously scan ALL target crypto coins in fast 20-coin server batches (never aborted by live price ticks)
   useEffect(() => {
     const targetSymbols = targetSymbolsKey ? targetSymbolsKey.split(',').filter(Boolean) : [];
@@ -337,7 +437,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     const total = targetSymbols.length;
 
     const now = Date.now();
-    const freshThresholdMs = 3 * 60 * 1000;
+    const freshThresholdMs = 90 * 1000;
     const queue = targetSymbols.filter((sym) => {
       const existing = globalMarketScanCache.get(`${sym}_${timeframe}`);
       return !existing || now - existing.scannedAt > freshThresholdMs;
@@ -556,66 +656,85 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     };
   }, [rankedCoins]);
 
-  // Auto-generate VIP signal ONLY when ALL Pro Indicators (>=74%) + Free 6-Agent Consensus Council (>=5/6, 0 Vetoes)
-  // + Live Free Crypto Intelligence APIs (Whale/Taker/Funding/OBI) confirm the setup, then push straight to Signals -> Portfolio.
+  // Auto-generate live signal immediately whenever score >= 74% AND 6/6 Agents / 0 Veto pass
   useEffect(() => {
     if (!autoSignalEnabled) return;
-    const topQualifying = rankedCoins
+    void autoRetryTick;
+    const reasonUpdates: Record<string, string | null> = {};
+
+    const candidates = rankedCoins
       .filter((c) => {
         if (!c.aggregate.qualifiesOver65 || c.aggregate.direction === 'NEUTRAL') {
           return false;
         }
-        const rep = c.bundle?.report;
-        if (!rep || !rep.hasMinimumCandles || !rep.qualified || rep.direction !== c.aggregate.direction) {
+        const key = `${c.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
+        const alreadyActive = Boolean(dispatchedSymbols[key] || activeSignalKeySet.has(key));
+        if (alreadyActive) {
+          reasonUpdates[key] = null;
+          return false;
+        }
+        if (c.quoteVolume24h > 0 && c.quoteVolume24h < 25000) {
+          reasonUpdates[key] = 'Skipped: Low Volume';
           return false;
         }
         const council = c.bundle?.agentVerdict;
-        if (council && (!council.approved || council.vetoes > 0)) {
+        if (council && council.vetoes > 0) {
+          reasonUpdates[key] = `Vetoed (${council.vetoes})`;
           return false;
         }
-        const coreCnt = rep.corePillarsPassed ?? rep.passedCount;
-        const repScore = rep.weightedProScore ?? rep.confidence;
-        const vol = rep.volumeRatio ?? 0;
-        const isSniper = rep.signalTier === 'SNIPER' || (repScore >= 80 && coreCnt >= 5);
-        const isHighProb = repScore >= SIGNAL_CONFIDENCE_THRESHOLD && coreCnt >= 4 && vol > HIGH_PROB_VOLUME_SPIKE_RATIO;
-        if (!isSniper && !isHighProb) return false;
-        if (rep.setupStatus === 'WAIT FOR RETEST / CLOSE') return false;
-        return Boolean(c.bundle?.candles && c.bundle.candles.length >= 201);
+        if (!council || council.approvals < council.totalAgents) {
+          const countStr = council ? `${council.approvals}/${council.totalAgents}` : '0/6';
+          reasonUpdates[key] = `Waiting: ${countStr} Agents`;
+          return false;
+        }
+        if (!c.bundle?.candles || c.bundle.candles.length < 201) {
+          reasonUpdates[key] = 'Waiting: <201 Candles';
+          return false;
+        }
+        if (activeSignalKeySet.size >= 60) {
+          reasonUpdates[key] = 'Skipped: Max Active Limit (60)';
+          return false;
+        }
+        reasonUpdates[key] = null;
+        return true;
       })
-      .sort((a, b) => (b.bundle?.agentVerdict?.consensusScore || b.aggregate.confidence) - (a.bundle?.agentVerdict?.consensusScore || a.aggregate.confidence))
-      .slice(0, 3);
+      .sort(
+        (a, b) =>
+          (b.bundle?.agentVerdict?.consensusScore || b.aggregate.confidence) -
+          (a.bundle?.agentVerdict?.consensusScore || a.aggregate.confidence)
+      )
+      .slice(0, 8);
 
-    if (topQualifying.length === 0) return;
+    if (Object.keys(reasonUpdates).length > 0) {
+      setSkipReasons((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [k, val] of Object.entries(reasonUpdates)) {
+          if (val === null) {
+            if (k in next) {
+              delete next[k];
+              changed = true;
+            }
+          } else if (next[k] !== val) {
+            next[k] = val;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    if (candidates.length === 0) return;
 
     let cancelled = false;
     (async () => {
-      for (const coin of topQualifying) {
+      for (const coin of candidates) {
         if (cancelled) break;
-        const dedupeKey = `${coin.symbol}_${timeframe}_${coin.aggregate.direction}`;
+        const key = `${coin.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
+        const dedupeKey = `${key}_${coin.aggregate.direction}`;
         const lastTriggered = autoTriggerCooldownRef.current.get(dedupeKey) || 0;
         const now = Date.now();
-        if (now - lastTriggered < 5 * 60 * 1000) continue;
-
-        // Live Free Crypto API + 6-Agent Re-verification before dispatching to Signals Tab
-        const liveIntel = await fetchFreeCryptoProIntel(coin.symbol).catch(() => null);
-        if (cancelled) break;
-        if (coin.bundle?.proIndicators && coin.bundle?.report) {
-          const liveVerdict = evaluateFreeCryptoAgentCouncil({
-            symbol: coin.symbol,
-            direction: coin.aggregate.direction,
-            indicatorConfidence: coin.aggregate.confidence,
-            bullVotes: coin.aggregate.bullVotes,
-            bearVotes: coin.aggregate.bearVotes,
-            blockedVotes: coin.aggregate.blockedVotes,
-            report: coin.bundle.report,
-            proIndicators: coin.bundle.proIndicators,
-            orderflowReport: coin.bundle.orderflowReport,
-            proIntel: liveIntel,
-            newsSentinel,
-            btcTrendBias: coin.bundle.btcTrendBias,
-          });
-          if (!liveVerdict.approved) continue;
-        }
+        if (now - lastTriggered < 45 * 1000) continue;
 
         autoTriggerCooldownRef.current.set(dedupeKey, now);
         try {
@@ -627,14 +746,28 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
             enabledCount: coin.aggregate.enabledCount,
             bullVotes: coin.aggregate.bullVotes,
             bearVotes: coin.aggregate.bearVotes,
+            blockedVotes: coin.aggregate.blockedVotes,
+            agentVerdict: coin.bundle?.agentVerdict,
             autoTriggered: true,
             candles: coin.bundle?.candles,
             technicalReport: coin.bundle?.report,
             orderflowReport: coin.bundle?.orderflowReport,
           });
           if (!cancelled && res.generated) {
-            setDispatchedSymbols((prev) => ({ ...prev, [coin.symbol]: true }));
+            setDispatchedSymbols((prev) => ({ ...prev, [key]: true }));
             setLastDispatchNote(res.message);
+          } else if (!cancelled) {
+            const msg = res.message || 'Skipped: Guard Filter';
+            const reason = /Active|Exists/i.test(msg)
+              ? 'Skipped: Active Trade Exists'
+              : /Volume/i.test(msg)
+              ? 'Skipped: Low Volume'
+              : /Veto|Agent/i.test(msg)
+              ? `Skipped: ${msg.replace(/^Skipped:\s*/i, '').slice(0, 32)}`
+              : /Slippage|Retest|Candle/i.test(msg)
+              ? 'Skipped: Entry Risk Guard'
+              : 'Skipped: Guard Filter';
+            setSkipReasons((prev) => (prev[key] === reason ? prev : { ...prev, [key]: reason }));
           }
         } catch {
           // ignore individual auto-trigger error
@@ -645,11 +778,12 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     return () => {
       cancelled = true;
     };
-  }, [autoSignalEnabled, rankedCoins, timeframe, newsSentinel, onGenerateAnalyticsSignal]);
+  }, [autoSignalEnabled, autoRetryTick, rankedCoins, timeframe, activeSignalKeySet, dispatchedSymbols, onGenerateAnalyticsSignal]);
 
   const handleGenerateForCoin = useCallback(
     async (coin: RankedMarketCoin) => {
       if (!coin.aggregate.qualifiesOver65 || coin.aggregate.direction === 'NEUTRAL') return;
+      const key = `${coin.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
       setGeneratingSymbol(coin.symbol);
       try {
         const res = await onGenerateAnalyticsSignal({
@@ -660,13 +794,30 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
           enabledCount: coin.aggregate.enabledCount,
           bullVotes: coin.aggregate.bullVotes,
           bearVotes: coin.aggregate.bearVotes,
+          blockedVotes: coin.aggregate.blockedVotes,
+          agentVerdict: coin.bundle?.agentVerdict,
           autoTriggered: false,
           candles: coin.bundle?.candles,
           technicalReport: coin.bundle?.report,
           orderflowReport: coin.bundle?.orderflowReport,
         });
         if (res.generated) {
-          setDispatchedSymbols((prev) => ({ ...prev, [coin.symbol]: true }));
+          setDispatchedSymbols((prev) => ({ ...prev, [key]: true }));
+          setSkipReasons((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        } else {
+          setSkipReasons((prev) => ({
+            ...prev,
+            [key]: /Active|Exists/i.test(res.message)
+              ? 'Skipped: Active Trade Exists'
+              : /Veto/i.test(res.message)
+              ? `Vetoed`
+              : 'Skipped: Guard Filter',
+          }));
         }
         setLastDispatchNote(res.message);
       } finally {
@@ -674,6 +825,32 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
       }
     },
     [timeframe, onGenerateAnalyticsSignal]
+  );
+
+  const openVetoModalForCoin = useCallback(
+    (coin: RankedMarketCoin, overrideVerdict?: FreeAgentCouncilVerdict | null) => {
+      const verdict = overrideVerdict ?? coin.bundle?.agentVerdict;
+      if (!verdict) return;
+      const oppSig =
+        coin.aggregate.direction === 'LONG'
+          ? 'BEARISH'
+          : coin.aggregate.direction === 'SHORT'
+          ? 'BULLISH'
+          : null;
+      setVetoInspectData({
+        symbol: coin.symbol,
+        pairLabel: coin.pairLabel,
+        direction: coin.aggregate.direction,
+        confidence: coin.aggregate.confidence,
+        livePrice: coin.livePrice,
+        agentVerdict: verdict,
+        blockedIndicators: coin.enabledIndicators.filter((ind) => ind.signal === 'BLOCKED'),
+        opposingIndicators: oppSig
+          ? coin.enabledIndicators.filter((ind) => ind.signal === oppSig)
+          : [],
+      });
+    },
+    []
   );
 
   // Filtered & sorted market list
@@ -828,6 +1005,16 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {tpHitSignals.length > 0 && onSelectTpSignalId && !selectedTpSignalId && (
+              <button
+                type="button"
+                onClick={() => onSelectTpSignalId(tpHitSignals[0].id)}
+                className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-xs font-bold text-emerald-200 flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap"
+              >
+                <Trophy className="w-3.5 h-3.5 text-emerald-400" />
+                <span>TP Post-Mortem ({tpHitSignals.length})</span>
+              </button>
+            )}
             {slHitSignals.length > 0 && onSelectSlSignalId && !selectedSlSignalId && (
               <button
                 type="button"
@@ -1004,8 +1191,22 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
       </div>
 
       {/* ===================================================================== */}
-      {/* 1B. DEDICATED SL POST-MORTEM ANALYSIS CARD (WHEN OPENED)             */}
+      {/* 1B. DEDICATED SL & TP POST-MORTEM ANALYSIS CARDS (WHEN OPENED)        */}
       {/* ===================================================================== */}
+      {selectedTpSignalId && tpHitSignals.length > 0 && (
+        <div ref={tpPostMortemRef} className="scroll-mt-4">
+          <TpPostMortemCard
+            tpHitSignals={tpHitSignals}
+            selectedSignalId={selectedTpSignalId}
+            enabledMap={enabledMap}
+            livePrices={livePrices}
+            onSelectSignalId={(id) => onSelectTpSignalId?.(id)}
+            onClose={() => onSelectTpSignalId?.(null)}
+            onOpenIndicatorsTab={onOpenIndicatorsTab}
+          />
+        </div>
+      )}
+
       {selectedSlSignalId && slHitSignals.length > 0 && (
         <div ref={slPostMortemRef} className="scroll-mt-4">
           <SlPostMortemCard
@@ -1284,8 +1485,9 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                   const isShort = coin.aggregate.direction === 'SHORT';
                   const over65 = coin.aggregate.qualifiesOver65;
                   const isInspected = coin.symbol === inspectedCoin?.symbol;
+                  const coinKey = `${coin.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
                   const alreadyInSignals =
-                    dispatchedSymbols[coin.symbol] || activeSignalSet.has(coin.symbol.toUpperCase());
+                    Boolean(dispatchedSymbols[coinKey] || activeSignalKeySet.has(coinKey));
 
                   return (
                     <div
@@ -1324,21 +1526,34 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                               </span>
                             )}
                             {coin.bundle?.agentVerdict && (
-                              <span
-                                className={`px-1.5 py-0.5 rounded-md text-[9px] font-mono font-extrabold border ${
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openVetoModalForCoin(coin);
+                                }}
+                                title={
+                                  coin.bundle.agentVerdict.vetoes > 0
+                                    ? 'Click to see exactly which Agent / Rule gave VETO and why'
+                                    : 'Click to inspect all 6 Agents verdict breakdown'
+                                }
+                                className={`px-1.5 py-0.5 rounded-md text-[9px] font-mono font-extrabold border inline-flex items-center gap-1 transition-all cursor-pointer ${
                                   coin.bundle.agentVerdict.approved
-                                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/40 text-emerald-300'
                                     : coin.bundle.agentVerdict.vetoes > 0
-                                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                                    : 'bg-slate-800/80 border-slate-700 text-slate-400'
+                                    ? 'bg-rose-500/15 hover:bg-rose-500/30 border-rose-500/50 text-rose-200 underline decoration-rose-400/60 underline-offset-2'
+                                    : 'bg-slate-800/80 hover:bg-slate-700/80 border-slate-700 text-slate-300'
                                 }`}
                               >
-                                {coin.bundle.agentVerdict.approved
-                                  ? `${coin.bundle.agentVerdict.approvals}/6 AGENTS ✓`
-                                  : coin.bundle.agentVerdict.vetoes > 0
-                                  ? `${coin.bundle.agentVerdict.vetoes} VETO`
-                                  : `${coin.bundle.agentVerdict.approvals}/6 AGENTS`}
-                              </span>
+                                <span>
+                                  {coin.bundle.agentVerdict.approved
+                                    ? `${coin.bundle.agentVerdict.approvals}/6 AGENTS ✓`
+                                    : coin.bundle.agentVerdict.vetoes > 0
+                                    ? `${coin.bundle.agentVerdict.vetoes} VETO`
+                                    : `${coin.bundle.agentVerdict.approvals}/6 AGENTS`}
+                                </span>
+                                <Info className="w-2.5 h-2.5 opacity-80" />
+                              </button>
                             )}
                           </div>
                           <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
@@ -1444,33 +1659,45 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                           <span>{isInspected ? 'Inspecting Below' : `All ${coin.aggregate.enabledCount} Indicators`}</span>
                         </button>
 
-                        {over65 ? (
-                          <button
-                            type="button"
-                            disabled={generatingSymbol === coin.symbol}
-                            onClick={() => handleGenerateForCoin(coin)}
-                            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer disabled:opacity-50 ${
-                              alreadyInSignals
-                                ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
-                                : isLong
-                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                                : 'bg-rose-600 hover:bg-rose-500 text-white'
-                            }`}
-                          >
-                            <Zap className="w-3 h-3" />
-                            <span>
-                              {generatingSymbol === coin.symbol
-                                ? 'Sending...'
-                                : alreadyInSignals
-                                ? 'In Signals ✓'
-                                : 'Generate Signal'}
+                        <div className="flex items-center gap-1.5">
+                          {skipReasons[coinKey] && !alreadyInSignals && (
+                            <button
+                              type="button"
+                              onClick={() => openVetoModalForCoin(coin)}
+                              className="text-[9px] font-mono text-amber-300 hover:text-amber-200 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 px-2 py-0.5 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <span>{skipReasons[coinKey]}</span>
+                              {coin.bundle?.agentVerdict && <Info className="w-2.5 h-2.5" />}
+                            </button>
+                          )}
+                          {over65 ? (
+                            <button
+                              type="button"
+                              disabled={generatingSymbol === coin.symbol}
+                              onClick={() => handleGenerateForCoin(coin)}
+                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer disabled:opacity-50 ${
+                                alreadyInSignals
+                                  ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
+                                  : isLong
+                                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                  : 'bg-rose-600 hover:bg-rose-500 text-white'
+                              }`}
+                            >
+                              <Zap className="w-3 h-3" />
+                              <span>
+                                {generatingSymbol === coin.symbol
+                                  ? 'Sending...'
+                                  : alreadyInSignals
+                                  ? 'Signal Active ✓'
+                                  : 'Generate Signal'}
+                              </span>
+                            </button>
+                          ) : (
+                            <span className="text-[10px] font-mono text-slate-500">
+                              Need ≥{SIGNAL_CONFIDENCE_THRESHOLD}%
                             </span>
-                          </button>
-                        ) : (
-                          <span className="text-[10px] font-mono text-slate-500">
-                            Need ≥{SIGNAL_CONFIDENCE_THRESHOLD}%
-                          </span>
-                        )}
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1565,28 +1792,38 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  disabled={
-                    !inspectedCoin.aggregate.qualifiesOver65 ||
-                    generatingSymbol === inspectedCoin.symbol
-                  }
-                  onClick={() => handleGenerateForCoin(inspectedCoin)}
-                  className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                    inspectedCoin.aggregate.qualifiesOver65
-                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/25'
-                      : 'bg-[#141E33] text-slate-400 border border-slate-700'
-                  }`}
-                >
-                  <Zap className="w-4 h-4" />
-                  <span>
-                    {generatingSymbol === inspectedCoin.symbol
-                      ? 'Generating Signal...'
-                      : inspectedCoin.aggregate.qualifiesOver65
-                      ? `Generate ${inspectedCoin.pairLabel} ${inspectedCoin.aggregate.direction} Signal (${inspectedCoin.aggregate.confidence}%)`
-                      : `Needs ≥${SIGNAL_CONFIDENCE_THRESHOLD}% Confidence`}
-                  </span>
-                </button>
+                {(() => {
+                  const inspKey = `${inspectedCoin.symbol.toUpperCase()}_${timeframe.toUpperCase()}`;
+                  const inspActive = Boolean(dispatchedSymbols[inspKey] || activeSignalKeySet.has(inspKey));
+                  return (
+                    <button
+                      type="button"
+                      disabled={
+                        !inspectedCoin.aggregate.qualifiesOver65 ||
+                        generatingSymbol === inspectedCoin.symbol
+                      }
+                      onClick={() => handleGenerateForCoin(inspectedCoin)}
+                      className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                        inspActive
+                          ? 'bg-emerald-950/60 border border-emerald-500/40 text-emerald-300'
+                          : inspectedCoin.aggregate.qualifiesOver65
+                          ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/25'
+                          : 'bg-[#141E33] text-slate-400 border border-slate-700'
+                      }`}
+                    >
+                      <Zap className="w-4 h-4" />
+                      <span>
+                        {generatingSymbol === inspectedCoin.symbol
+                          ? 'Generating Signal...'
+                          : inspActive
+                          ? 'Signal Active ✓'
+                          : inspectedCoin.aggregate.qualifiesOver65
+                          ? `Generate ${inspectedCoin.pairLabel} ${inspectedCoin.aggregate.direction} Signal (${inspectedCoin.aggregate.confidence}%)`
+                          : `Needs ≥${SIGNAL_CONFIDENCE_THRESHOLD}% Confidence`}
+                      </span>
+                    </button>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1643,17 +1880,20 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                     <span className="text-xs font-extrabold text-white tracking-tight">
                       Free 6-Agent Quantitative Council
                     </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-extrabold border ${
+                    <button
+                      type="button"
+                      onClick={() => openVetoModalForCoin(inspectedCoin, inspectedAgentVerdict)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-extrabold border inline-flex items-center gap-1 cursor-pointer transition-all ${
                         inspectedAgentVerdict.approved
-                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
                           : inspectedAgentVerdict.vetoes > 0
-                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                          : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-300'
+                          : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300'
                       }`}
                     >
-                      {inspectedAgentVerdict.summary}
-                    </span>
+                      <span>{inspectedAgentVerdict.summary}</span>
+                      <Info className="w-3 h-3" />
+                    </button>
                   </div>
                   <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
                     <Globe className="w-3.5 h-3.5 text-sky-400" />
@@ -1906,6 +2146,219 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 5. CLICKABLE VETO & 6-AGENT COUNCIL DETAILS MODAL                     */}
+      {/* ===================================================================== */}
+      {vetoInspectData && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setVetoInspectData(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-[24px] bg-[#0B1222] border border-slate-700/80 shadow-2xl p-4 sm:p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <ShieldAlert
+                    className={`w-5 h-5 ${
+                      vetoInspectData.agentVerdict.vetoes > 0 ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  />
+                  <h3 className="text-base sm:text-lg font-extrabold text-white tracking-tight">
+                    {vetoInspectData.pairLabel} — Veto &amp; Agent Verdict Breakdown
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-extrabold border ${
+                      vetoInspectData.direction === 'LONG'
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : vetoInspectData.direction === 'SHORT'
+                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {vetoInspectData.direction} · {vetoInspectData.confidence}%
+                  </span>
+                </div>
+                <p className="text-xs font-mono text-slate-400">
+                  {timeframe.toUpperCase()} · Live ${formatSignalPrice(vetoInspectData.livePrice)} ·{' '}
+                  {vetoInspectData.agentVerdict.approvals}/6 Approved ·{' '}
+                  {vetoInspectData.agentVerdict.vetoes} Vetoed
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVetoInspectData(null)}
+                className="p-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                aria-label="Close veto breakdown"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Who Triggered Veto & Exact Reasons */}
+            {vetoInspectData.agentVerdict.vetoes > 0 ? (
+              <div className="rounded-2xl bg-rose-950/35 border border-rose-500/45 p-3.5 space-y-2">
+                <div className="text-xs font-extrabold text-rose-300 uppercase tracking-wide flex items-center gap-1.5">
+                  <XCircle className="w-4 h-4 text-rose-400" />
+                  <span>
+                    Blocking Veto Agents ({vetoInspectData.agentVerdict.vetoes})
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {vetoInspectData.agentVerdict.agents
+                    .filter((a) => a.verdict === 'VETO')
+                    .map((ag) => (
+                      <div
+                        key={ag.id}
+                        className="rounded-xl bg-[#120A14] border border-rose-500/40 px-3 py-2.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-extrabold text-white">{ag.name}</span>
+                            <span className="text-[10px] font-mono text-rose-300/80 ml-2">
+                              ({ag.role})
+                            </span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded bg-rose-500/25 text-rose-200 text-[10px] font-mono font-extrabold">
+                            VETO · {ag.score}%
+                          </span>
+                        </div>
+                        <div className="text-xs text-rose-100/90 leading-relaxed">{ag.reason}</div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl bg-emerald-950/30 border border-emerald-500/40 p-3 text-xs font-mono text-emerald-200">
+                ✓ Zero hard VETO blocks active ({vetoInspectData.agentVerdict.summary})
+              </div>
+            )}
+
+            {/* Blocked / Hard Safety Indicator Triggers */}
+            {vetoInspectData.blockedIndicators.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-xs font-extrabold text-amber-300 uppercase tracking-wide">
+                  Blocked Indicators ({vetoInspectData.blockedIndicators.length})
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {vetoInspectData.blockedIndicators.map((ind) => (
+                    <div
+                      key={ind.id}
+                      className="rounded-xl bg-rose-950/20 border border-rose-500/35 p-2.5 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-white truncate">{ind.name}</span>
+                        <span className="text-[10px] font-mono font-extrabold text-rose-300 shrink-0">
+                          {ind.badge}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-sky-300">{ind.reading}</div>
+                      <div className="text-[11px] text-slate-400 leading-snug">{ind.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* All 6 Council Agents Status */}
+            <div className="space-y-2">
+              <div className="text-xs font-extrabold text-slate-300 uppercase tracking-wide">
+                Full 6-Agent Council Votes
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {[...vetoInspectData.agentVerdict.agents]
+                  .sort((a, b) => {
+                    const rank = (v: string) => (v === 'VETO' ? 0 : v === 'NEUTRAL' ? 1 : 2);
+                    return rank(a.verdict) - rank(b.verdict);
+                  })
+                  .map((ag) => (
+                    <div
+                      key={ag.id}
+                      className={`rounded-xl p-2.5 border text-xs space-y-1 ${
+                        ag.verdict === 'VETO'
+                          ? 'bg-rose-950/30 border-rose-500/45'
+                          : ag.verdict === 'NEUTRAL'
+                          ? 'bg-amber-950/20 border-amber-500/35'
+                          : 'bg-emerald-950/20 border-emerald-500/30'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white truncate">{ag.name}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold shrink-0 ${
+                            ag.verdict === 'VETO'
+                              ? 'bg-rose-500/25 text-rose-200'
+                              : ag.verdict === 'NEUTRAL'
+                              ? 'bg-amber-500/20 text-amber-200'
+                              : 'bg-emerald-500/20 text-emerald-300'
+                          }`}
+                        >
+                          {ag.verdict} · {ag.score}%
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-300 leading-snug">{ag.reason}</div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+
+            {/* Opposing Indicators Summary */}
+            {vetoInspectData.opposingIndicators.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-400 uppercase tracking-wide">
+                  Opposing Indicators vs {vetoInspectData.direction} ({vetoInspectData.opposingIndicators.length})
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {vetoInspectData.opposingIndicators.slice(0, 10).map((ind) => (
+                    <span
+                      key={ind.id}
+                      className="px-2 py-1 rounded-lg bg-[#070C18] border border-slate-800 text-[10px] font-mono text-slate-300"
+                    >
+                      {ind.name.split('(')[0].trim()}: <strong className="text-rose-300">{ind.badge}</strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Footer Actions */}
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  const sym = vetoInspectData.symbol;
+                  setVetoInspectData(null);
+                  handleInspectCoin(sym);
+                }}
+                className="px-3.5 py-2 rounded-xl bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-xs font-bold text-sky-300 cursor-pointer"
+              >
+                Inspect All Indicators
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setVetoInspectData(null);
+                  onOpenIndicatorsTab();
+                }}
+                className="px-3.5 py-2 rounded-xl bg-[#141E33] hover:bg-[#1B2844] border border-slate-700 text-xs font-bold text-amber-300 cursor-pointer"
+              >
+                Open Indicators Settings
+              </button>
+              <button
+                type="button"
+                onClick={() => setVetoInspectData(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

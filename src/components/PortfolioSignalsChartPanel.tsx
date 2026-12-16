@@ -12,6 +12,7 @@ import {
   Crosshair,
   ShieldAlert,
   TrendingUp,
+  Trophy,
 } from 'lucide-react';
 import { CentralSignalRecord, formatDhakaTimestamp, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
@@ -31,6 +32,7 @@ export interface PortfolioSignalsChartPanelProps {
   onOpenSignalsTab: () => void;
   onOpenAnalyticsTab: () => void;
   onOpenSlFailureAnalysis?: (sig: CentralSignalRecord) => void;
+  onOpenTpWinAnalysis?: (sig: CentralSignalRecord) => void;
   getRelativeTime: (ts: number) => string;
 }
 
@@ -94,8 +96,9 @@ const PortfolioLevelsChart: React.FC<{
   series: MiniCandlePoint[];
   entry: number;
   stopLoss: number;
+  isBreakeven?: boolean;
   tpLevels: { level: number; price: number }[];
-}> = React.memo(({ chartId, series, entry, stopLoss, tpLevels }) => {
+}> = React.memo(({ chartId, series, entry, stopLoss, isBreakeven, tpLevels }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (series.length === 0) {
@@ -106,6 +109,9 @@ const PortfolioLevelsChart: React.FC<{
     );
   }
 
+  const entryNum = Number(entry);
+  const stopLossNum = Number(stopLoss);
+
   const width = 560;
   const height = 220;
   const padLeft = 10;
@@ -115,24 +121,24 @@ const PortfolioLevelsChart: React.FC<{
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
-  const prices = series.map((p) => p.price).filter((v) => Number.isFinite(v) && v > 0);
-  const refValues = [entry, stopLoss, ...tpLevels.map((t) => t.price)].filter(
+  const prices = series.map((p) => Number(p.price)).filter((v) => Number.isFinite(v) && v > 0);
+  const refValues = [entryNum, stopLossNum, ...tpLevels.map((t) => Number(t.price))].filter(
     (v) => Number.isFinite(v) && v > 0
   );
   const allVals = [...prices, ...refValues];
-  let minP = Math.min(...allVals);
-  let maxP = Math.max(...allVals);
-  if (!Number.isFinite(minP) || !Number.isFinite(maxP) || minP === maxP) {
-    minP = entry * 0.99 || 1;
-    maxP = entry * 1.01 || 2;
+  let rawMin = allVals.length > 0 ? Math.min(...allVals) : entryNum * 0.99;
+  let rawMax = allVals.length > 0 ? Math.max(...allVals) : entryNum * 1.01;
+  if (!Number.isFinite(rawMin) || !Number.isFinite(rawMax) || rawMin === rawMax) {
+    rawMin = entryNum * 0.99 || 1;
+    rawMax = entryNum * 1.01 || 2;
   }
-  const span = maxP - minP;
-  minP -= span * 0.08;
-  maxP += span * 0.08;
+  const span = rawMax - rawMin;
+  const minP = Math.min(rawMin * 0.998, rawMin - span * 0.08);
+  const maxP = Math.max(rawMax * 1.002, rawMax + span * 0.08);
 
   const toX = (i: number) =>
     series.length <= 1 ? padLeft + plotW / 2 : padLeft + (i / (series.length - 1)) * plotW;
-  const toY = (price: number) => padTop + ((maxP - price) / (maxP - minP)) * plotH;
+  const toY = (price: number) => padTop + ((maxP - Number(price)) / (maxP - minP)) * plotH;
 
   const linePoints = series.map((pt, i) => `${toX(i).toFixed(1)},${toY(pt.price).toFixed(1)}`).join(' ');
   const firstX = toX(0).toFixed(1);
@@ -211,9 +217,15 @@ const PortfolioLevelsChart: React.FC<{
           );
         })}
 
-        {renderLevel(stopLoss, 'SL', '#fb7185', true)}
-        {renderLevel(entry, 'EP', '#38bdf8', false)}
-        {tpLevels.map((tp) => renderLevel(tp.price, `TP${tp.level}`, '#34d399', true))}
+        {Boolean(isBreakeven) || (entryNum > 0 && Math.abs(stopLossNum - entryNum) / entryNum < 1e-6) ? (
+          renderLevel(entryNum, 'EP / SL (BE)', '#38bdf8', false)
+        ) : (
+          <>
+            {renderLevel(stopLossNum, 'SL', '#fb7185', true)}
+            {renderLevel(entryNum, 'EP', '#38bdf8', false)}
+          </>
+        )}
+        {tpLevels.map((tp) => renderLevel(Number(tp.price), `TP${tp.level}`, '#34d399', true))}
 
         <path d={areaPath} fill={`url(#${safeGradId})`} />
         <polyline fill="none" stroke="#10b981" strokeWidth="2" points={linePoints} />
@@ -262,12 +274,14 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   onOpenSignalsTab,
   onOpenAnalyticsTab,
   onOpenSlFailureAnalysis,
+  onOpenTpWinAnalysis,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [wsPrices, setWsPrices] = useState<Record<string, number>>({});
   const [extremesMap, setExtremesMap] = useState<Record<string, { high: number; low: number }>>({});
+  const [signalExtremesMap, setSignalExtremesMap] = useState<Record<string, { high: number; low: number }>>({});
   const [entryHitMap, setEntryHitMap] = useState<Record<string, EntryHitRecord>>(() => readStoredEntryHits());
   const [chartSignalId, setChartSignalId] = useState<string | null>(null);
   const [chartSeries, setChartSeries] = useState<MiniCandlePoint[]>([]);
@@ -561,47 +575,163 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   useEffect(() => {
     if (!chartSignal) {
       setChartSeries([]);
+      setChartLoading(false);
       return;
     }
     let cancelled = false;
     setChartLoading(true);
+    const sigId = chartSignal.id;
+    const sym = chartSignal.symbol.toUpperCase();
+    const startTime = Number(chartSignal.createdAt) || (Date.now() - 86400000);
+    const endTime = Date.now();
+    const tf = (chartSignal.timeframe || '15m').toLowerCase();
+    const entryPx = Number(chartSignal.entryPrice) || 0;
+    let chartWs: WebSocket | null = null;
+
+    const formatPtTime = (ms: number) => {
+      const d = new Date(ms);
+      return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
+
+    const applyCandlesAndExtremes = (pts: MiniCandlePoint[], histHigh: number, histLow: number) => {
+      if (cancelled) return;
+      if (Number.isFinite(histHigh) && Number.isFinite(histLow) && histHigh > 0 && histLow > 0) {
+        setSignalExtremesMap((prev) => ({
+          ...prev,
+          [sigId]: { high: histHigh, low: histLow },
+        }));
+      }
+      setChartSeries(pts);
+    };
+
     (async () => {
+      let loadedPts: MiniCandlePoint[] = [];
+      let histHigh = entryPx;
+      let histLow = entryPx > 0 ? entryPx : Number.POSITIVE_INFINITY;
+
       try {
-        const tf = chartSignal.timeframe || '15m';
-        const res = await fetch(
-          `/api/market/klines?symbol=${encodeURIComponent(chartSignal.symbol)}&interval=${encodeURIComponent(tf)}&limit=40`
+        let res = await fetch(
+          `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(tf)}&startTime=${startTime}&endTime=${endTime}&limit=500`
         );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        const raw: any[] = Array.isArray(json?.candles) ? json.candles : [];
-        if (!cancelled && raw.length > 0) {
-          setChartSeries(
-            raw.map((c) => {
-              const d = new Date(c.time);
-              return {
-                timeLabel: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`,
-                price: Number(c.close),
-              };
-            })
+        let raw = res.ok ? await res.json() : [];
+        if (!Array.isArray(raw) || raw.length < 2) {
+          const fallbackRes = await fetch(
+            `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(sym)}&interval=1m&startTime=${startTime}&endTime=${endTime}&limit=500`
           );
+          if (fallbackRes.ok) {
+            const raw1m = await fallbackRes.json();
+            if (Array.isArray(raw1m) && raw1m.length > 0) {
+              raw = raw1m;
+            }
+          }
+        }
+        if (Array.isArray(raw) && raw.length > 0) {
+          loadedPts = raw.map((c: any) => {
+            const timeMs = Number(c[0]);
+            const high = Number(c[2]);
+            const low = Number(c[3]);
+            const close = Number(c[4]);
+            if (Number.isFinite(high) && high > histHigh) histHigh = high;
+            if (Number.isFinite(low) && low > 0 && low < histLow) histLow = low;
+            return {
+              timeLabel: formatPtTime(timeMs),
+              price: close,
+            };
+          });
         }
       } catch {
-        if (!cancelled) {
-          const sym = chartSignal.symbol.toUpperCase();
-          const live = wsPrices[sym] || livePrices[sym] || discoveredPriceMap[sym] || chartSignal.entryPrice;
-          setChartSeries([
-            { timeLabel: 'Entry', price: chartSignal.entryPrice },
-            { timeLabel: 'Live', price: live },
-          ]);
+        try {
+          const res2 = await fetch(
+            `/api/market/klines?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(tf)}&limit=100`
+          );
+          if (res2.ok) {
+            const json2 = await res2.json();
+            const raw2 = Array.isArray(json2?.candles) ? json2.candles : [];
+            const filtered2 = raw2.filter((c: any) => Number(c.time) >= startTime - 900000);
+            const src2 = filtered2.length > 0 ? filtered2 : raw2;
+            loadedPts = src2.map((c: any) => {
+              const high = Number(c.high);
+              const low = Number(c.low);
+              const close = Number(c.close);
+              if (Number.isFinite(high) && high > histHigh) histHigh = high;
+              if (Number.isFinite(low) && low > 0 && low < histLow) histLow = low;
+              return {
+                timeLabel: formatPtTime(Number(c.time)),
+                price: close,
+              };
+            });
+          }
+        } catch {
+          // fallback below
         }
-      } finally {
-        if (!cancelled) setChartLoading(false);
+      }
+
+      if (!cancelled) {
+        const live = Number(wsPrices[sym] || livePrices[sym] || discoveredPriceMap[sym] || entryPx);
+        if (loadedPts.length === 0) {
+          loadedPts = [
+            { timeLabel: formatPtTime(startTime), price: entryPx > 0 ? entryPx : live },
+            { timeLabel: 'Now', price: live },
+          ];
+          histHigh = Math.max(entryPx, live);
+          histLow = Math.min(entryPx > 0 ? entryPx : live, live);
+        } else if (loadedPts.length === 1) {
+          loadedPts.push({ timeLabel: 'Now', price: live });
+        }
+        applyCandlesAndExtremes(loadedPts, histHigh, histLow);
+        setChartLoading(false);
+      }
+
+      if (cancelled) return;
+
+      try {
+        chartWs = new WebSocket(`wss://fstream.binance.com/ws/${sym.toLowerCase()}@markPrice@1s`);
+        chartWs.onmessage = (event) => {
+          if (cancelled) return;
+          try {
+            const data = JSON.parse(event.data);
+            const p = Number(data?.p);
+            if (Number.isFinite(p) && p > 0) {
+              setSignalExtremesMap((prev) => {
+                const cur = prev[sigId];
+                const nextHigh = cur ? Math.max(cur.high, p) : Math.max(entryPx, p);
+                const nextLow = cur ? Math.min(cur.low, p) : Math.min(entryPx > 0 ? entryPx : p, p);
+                if (cur && cur.high === nextHigh && cur.low === nextLow) return prev;
+                return { ...prev, [sigId]: { high: nextHigh, low: nextLow } };
+              });
+              setChartSeries((prev) => {
+                if (prev.length === 0) return [{ timeLabel: 'Now', price: p }];
+                const next = [...prev];
+                const nowD = new Date();
+                const timeLabel = `${String(nowD.getHours()).padStart(2, '0')}:${String(nowD.getMinutes()).padStart(2, '0')}:${String(nowD.getSeconds()).padStart(2, '0')}`;
+                if (next.length === 1) {
+                  next.push({ timeLabel, price: p });
+                } else {
+                  next[next.length - 1] = { timeLabel, price: p };
+                }
+                return next;
+              });
+            }
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        // ignore
       }
     })();
+
     return () => {
       cancelled = true;
+      if (chartWs) {
+        try {
+          chartWs.close();
+        } catch {
+          // ignore
+        }
+      }
     };
-  }, [chartSignal?.id, chartSignal?.symbol, chartSignal?.timeframe]);
+  }, [chartSignal?.id, chartSignal?.symbol, chartSignal?.timeframe, chartSignal?.createdAt, chartSignal?.entryPrice]);
 
   return (
     <section className="space-y-5 pb-28 sm:pb-24">
@@ -774,26 +904,27 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const sym = sig.symbol.toUpperCase();
             const pairLabel = sym.replace(/USDT$/, '/USDT');
             const isLong = sig.direction === 'LONG';
-            const leverage = sig.recommendedLeverage || 10;
-            const entry = sig.entryPrice;
-            const stopLoss = sig.stopLoss;
-            const livePrice =
+            const leverage = Number(sig.recommendedLeverage || 10);
+            const entry = Number(sig.entryPrice);
+            const stopLoss = Number(sig.stopLoss);
+            const livePrice = Number(
               wsPrices[sym] ||
               livePrices[sym] ||
               discoveredPriceMap[sym] ||
               sig.livePriceAtSignal ||
-              entry;
+              entry
+            );
 
-            const trackedExtreme = extremesMap[sym];
+            const trackedExtreme = signalExtremesMap[sig.id] ?? extremesMap[sym];
             const highSinceSignal = Math.max(
               entry,
-              sig.livePriceAtSignal || entry,
+              Number(sig.livePriceAtSignal) || entry,
               livePrice,
               trackedExtreme?.high || livePrice
             );
             const lowSinceSignal = Math.min(
               entry,
-              sig.livePriceAtSignal || entry,
+              Number(sig.livePriceAtSignal) || entry,
               livePrice,
               trackedExtreme?.low || livePrice
             );
@@ -803,22 +934,24 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
             const roiPct = spotDeltaRatio * leverage * 100;
             const marginUsd =
-              sig.sizing?.margin && sig.sizing.margin > 0 ? sig.sizing.margin : 50;
+              sig.sizing?.margin && Number(sig.sizing.margin) > 0 ? Number(sig.sizing.margin) : 50;
             const positionSizeUsd = marginUsd * leverage;
             const pnlUsd = (marginUsd * roiPct) / 100;
 
             // Evaluate TP1-TP8 and SL Hit States
             const tpList = (sig.tpTargets || []).slice(0, 8).map((tp, idx) => {
+              const tpPrice = Number(tp.price);
               const targetRoiPct =
-                entry > 0 ? (Math.abs(tp.price - entry) / entry) * leverage * 100 : 0;
+                entry > 0 ? (Math.abs(tpPrice - entry) / entry) * leverage * 100 : 0;
               const hit =
                 Boolean(tp.hit) ||
                 (sig.signalStatus === 'TP HIT' && idx === 0) ||
                 (sig.signalStatus !== 'SL HIT' &&
-                  (isLong ? highSinceSignal >= tp.price : lowSinceSignal <= tp.price));
+                  tpPrice > 0 &&
+                  (isLong ? highSinceSignal >= tpPrice : lowSinceSignal <= tpPrice));
               return {
                 level: tp.level || idx + 1,
-                price: tp.price,
+                price: tpPrice,
                 roiPct: targetRoiPct,
                 hit,
               };
@@ -1264,7 +1397,8 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                           series={chartSeries}
                           entry={entry}
                           stopLoss={stopLoss}
-                          tpLevels={tpList.slice(0, 3)}
+                          isBreakeven={Boolean(sig.slTrailedToBreakeven)}
+                          tpLevels={tpList}
                         />
                       )}
                     </div>
@@ -1304,6 +1438,20 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                       </button>
                     </div>
                   </div>
+
+                  {(highestTpHit > 0 || sig.signalStatus === 'TP HIT') && onOpenTpWinAnalysis && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => onOpenTpWinAnalysis(sig)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500/12 to-teal-500/12 hover:from-emerald-500/22 hover:to-teal-500/22 border border-emerald-500/35 hover:border-emerald-400/50 text-emerald-200 hover:text-white text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Trophy className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span>TP Win Analysis</span>
+                        <ArrowUpRight className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                      </button>
+                    </div>
+                  )}
 
                   {(slHit || sig.signalStatus === 'SL HIT') && onOpenSlFailureAnalysis && (
                     <div className="flex justify-end">

@@ -136,15 +136,17 @@ export function computeProIndicators(
   const stochRsiK = Number((kArr[n - 1] ?? 50).toFixed(1));
   const stochRsiD = Number((dArr[n - 1] ?? 50).toFixed(1));
   const stochRsiBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-    stochRsiK >= 92 || stochRsiK <= 8
+    stochRsiK >= 96 && stochRsiK < stochRsiD
       ? 'BLOCKED'
-      : stochRsiK > stochRsiD && stochRsiK >= 22 && stochRsiK <= 82
+      : stochRsiK <= 4 && stochRsiK > stochRsiD
+      ? 'BLOCKED'
+      : stochRsiK > stochRsiD || (stochRsiK > 52 && stochRsiK <= 88)
       ? 'BULLISH'
-      : stochRsiK < stochRsiD && stochRsiK <= 78 && stochRsiK >= 18
+      : stochRsiK < stochRsiD || (stochRsiK < 48 && stochRsiK >= 12)
       ? 'BEARISH'
       : 'NEUTRAL';
 
-  // 3. CCI (20)
+  // 3. CCI (20) — Standard Lambert momentum rules (±100 breakout, ±245 extreme climax)
   let cci20 = 0;
   if (n >= 20) {
     const tps = closed.slice(-20).map((c) => (c.high + c.low + c.close) / 3);
@@ -153,15 +155,15 @@ export function computeProIndicators(
     cci20 = meanDev > 1e-12 ? (tps[tps.length - 1] - smaTp) / (0.015 * meanDev) : 0;
   }
   const cciBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-    Math.abs(cci20) >= 165
+    Math.abs(cci20) >= 245
       ? 'BLOCKED'
-      : cci20 >= 30 && cci20 <= 120
+      : cci20 >= 25
       ? 'BULLISH'
-      : cci20 <= -30 && cci20 >= -120
+      : cci20 <= -25
       ? 'BEARISH'
       : 'NEUTRAL';
 
-  // 4. Williams %R (14)
+  // 4. Williams %R (14) — Standard midpoint (-50) momentum rules
   let williamsR14 = -50;
   if (n >= 14) {
     const win14 = closed.slice(-14);
@@ -170,9 +172,9 @@ export function computeProIndicators(
     williamsR14 = hh > ll ? ((hh - last.close) / (hh - ll)) * -100 : -50;
   }
   const williamsBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
-    williamsR14 > -48 && williamsR14 < -12
+    williamsR14 > -48 && williamsR14 <= -4
       ? 'BULLISH'
-      : williamsR14 < -52 && williamsR14 > -88
+      : williamsR14 < -52 && williamsR14 >= -96
       ? 'BEARISH'
       : 'NEUTRAL';
 
@@ -194,7 +196,7 @@ export function computeProIndicators(
     const span = Math.max(1e-9, hh - ll);
     choppiness14 = Math.min(88, Math.max(12, (100 * Math.log10(Math.max(1.01, trSum / span))) / Math.log10(len)));
   }
-  const isChoppyMarket = choppiness14 >= 58.5;
+  const isChoppyMarket = choppiness14 >= 61.8;
 
   // 6. Kaufman Efficiency Ratio (KER 14)
   let ker14 = 0.45;
@@ -207,7 +209,7 @@ export function computeProIndicators(
     ker14 = volSum > 1e-12 ? Math.min(1, Math.max(0, net / volSum)) : 0;
   }
 
-  // 7. Mean-Reversion Z-Score (20) — prevents buying parabolic top or shorting capitulation wick
+  // 7. Mean-Reversion Z-Score (20) — prevents buying parabolic climax or shorting capitulation wick
   let zScore20 = 0;
   if (n >= 20) {
     const slice = closes.slice(-20);
@@ -216,7 +218,7 @@ export function computeProIndicators(
     const std = Math.sqrt(Math.max(1e-12, variance));
     zScore20 = (last.close - mean) / std;
   }
-  const isOverextendedChase = Math.abs(zScore20) >= 2.15;
+  const isOverextendedChase = Math.abs(zScore20) >= 2.6;
 
   // 8. Relative Strength vs BTC (20-bar Alpha)
   let rsVsBtcPct: number | null = null;
@@ -253,7 +255,7 @@ export function computeProIndicators(
   const bullConviction = isGreen && candleBodyRatio >= 0.42 && upperWickRatio <= 0.38;
   const bearConviction = isRed && candleBodyRatio >= 0.42 && lowerWickRatio <= 0.38;
   const extremeRejectionTrap =
-    (isGreen && upperWickRatio >= 0.58) || (isRed && lowerWickRatio >= 0.58);
+    (isGreen && upperWickRatio >= 0.68) || (isRed && lowerWickRatio >= 0.68);
 
   let priceActionBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' = 'NEUTRAL';
   let priceActionLabel = 'Indecision Bar';

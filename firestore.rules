@@ -122,7 +122,7 @@ service cloud.firestore {
 
     // FCM Device Tokens Collection
     match /device_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && isVerifiedUser() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(tokenId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid || isAdmin());
       allow list: if isVerifiedUser() && (existing().ownerId == request.auth.uid || isAdmin());
       allow create: if isVerifiedUser()
         && isValidId(tokenId)
@@ -143,7 +143,7 @@ service cloud.firestore {
 
     // 24/7 Cloud & Terminal Signals Collection
     match /signals/{signalId} {
-      allow get: if isValidId(signalId) && (existing().sharedFeed == true || (isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid)));
+      allow get: if isValidId(signalId) && (resource == null || existing().sharedFeed == true || (isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid)));
       allow list: if existing().sharedFeed == true || (isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid));
       allow create: if isVerifiedUser()
         && isValidId(signalId)
@@ -168,7 +168,7 @@ service cloud.firestore {
 
     // Shared Global Portfolio Summary Collection (Real-Time Sync Across Web & Android APK)
     match /global_portfolio/{summaryId} {
-      allow get: if isValidId(summaryId) && (existing().sharedFeed == true || isAdmin());
+      allow get: if isValidId(summaryId) && (resource == null || existing().sharedFeed == true || isAdmin());
       allow list: if existing().sharedFeed == true || isAdmin();
       allow create: if isVerifiedUser()
         && isValidId(summaryId)
