@@ -315,6 +315,98 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "IndicatorWeight": {
+      "title": "IndicatorWeight",
+      "description": "Self-learning hybrid indicator accuracy, false-veto calibration, and regime weight metrics updated after closed trades.",
+      "type": "object",
+      "properties": {
+        "indicatorId": {
+          "type": "string",
+          "description": "Canonical indicator identifier.",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "wins": {
+          "type": "number",
+          "description": "Total confirmed TP winning calls."
+        },
+        "losses": {
+          "type": "number",
+          "description": "Total misleading SL losing calls."
+        },
+        "falseVetoes": {
+          "type": "number",
+          "description": "Count of opposing/blocked calls on winning TP trades."
+        },
+        "correctVetoes": {
+          "type": "number",
+          "description": "Count of opposing/blocked warnings on losing SL trades."
+        },
+        "historicalWinRatePct": {
+          "type": "number",
+          "description": "Empirical Bayesian win-rate accuracy percentage (0-100)."
+        },
+        "regimeFitPct": {
+          "type": "number",
+          "description": "Current market regime suitability score (0-100)."
+        },
+        "hybridWeightScore": {
+          "type": "number",
+          "description": "Hybrid Weight = 0.6 * Historical_WinRate + 0.4 * Regime_Fit."
+        },
+        "falseVetoRatePct": {
+          "type": "number",
+          "description": "Percentage of vetoes that turned out false."
+        },
+        "needsCalibration": {
+          "type": "boolean",
+          "description": "True when falseVetoRatePct exceeds 40%, downgrading hard vetoes to soft warnings."
+        },
+        "voteWeight": {
+          "type": "number",
+          "description": "Adaptive evaluator vote weight multiplier (0.5-5.0)."
+        },
+        "sharedFeed": {
+          "type": "boolean",
+          "description": "Marks document as part of the shared quantitative weight feed."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the verified user updating the weight record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when weight document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when weight document was last updated."
+        }
+      },
+      "required": [
+        "indicatorId",
+        "wins",
+        "losses",
+        "falseVetoes",
+        "correctVetoes",
+        "historicalWinRatePct",
+        "regimeFitPct",
+        "hybridWeightScore",
+        "falseVetoRatePct",
+        "needsCalibration",
+        "voteWeight",
+        "sharedFeed",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -335,6 +427,12 @@
         "$ref": "#/entities/GlobalPortfolioSummary"
       },
       "description": "Shared global real-time portfolio summary (Total Coins, 10%+ ROI, Loss Coins) subscribed via onSnapshot across web and Android APK."
+    },
+    "/indicator_weights/{indicatorId}": {
+      "schema": {
+        "$ref": "#/entities/IndicatorWeight"
+      },
+      "description": "Per-indicator historical accuracy, false-veto rate, and hybrid adaptive weights updated after closed trades."
     }
   }
 }

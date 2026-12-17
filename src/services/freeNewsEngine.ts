@@ -202,7 +202,7 @@ export function formatDhakaMacroTime(timestampMs: number): string {
       minute: '2-digit',
       hour12: true,
     });
-    return `${fmt.format(d)} BDT`;
+    return `${fmt.format(d)} (Asia/Dhaka)`;
   } catch {
     return new Date(timestampMs).toUTCString();
   }
@@ -780,13 +780,13 @@ function reevaluateMacroLockWindow(snap: NewsSentinelSnapshot): NewsSentinelSnap
 
   let macroStatusShort = 'Clear';
   if (macroLockActive && macroLockEvent) {
-    macroStatusShort = `NEWS LOCK (${macroLockEvent.title})`;
+    macroStatusShort = `NEWS LOCK (${macroLockEvent.title} • ${macroLockEvent.dhakaTime || formatDhakaMacroTime(macroLockEvent.timestampMs)})`;
   } else if (nextHighImpactEvent) {
     const minsAway = Math.round((nextHighImpactEvent.timestampMs - nowMs) / 60000);
     if (minsAway > 0 && minsAway <= 180) {
-      macroStatusShort = `Caution (${nextHighImpactEvent.title} in ${minsAway}m)`;
+      macroStatusShort = `Caution (${nextHighImpactEvent.title} @ ${nextHighImpactEvent.dhakaTime || formatDhakaMacroTime(nextHighImpactEvent.timestampMs)})`;
     } else {
-      macroStatusShort = `Clear (Next: ${nextHighImpactEvent.title})`;
+      macroStatusShort = `Clear (Next: ${nextHighImpactEvent.title} @ ${nextHighImpactEvent.dhakaTime || formatDhakaMacroTime(nextHighImpactEvent.timestampMs)})`;
     }
   }
 
@@ -867,9 +867,9 @@ export function evaluateNewsMacroGate(params: {
 
   const macroLockActive = Boolean(snap?.macroLockActive);
   const macroStatus = macroLockActive
-    ? `NEWS LOCK (${snap?.macroLockEvent?.title || 'USD High-Impact'})`
+    ? `NEWS LOCK (${snap?.macroLockEvent?.title || 'USD High-Impact'} @ ${snap?.macroLockEvent?.dhakaTime || formatDhakaMacroTime(snap?.macroLockEvent?.timestampMs || 0)})`
     : snap?.nextHighImpactEvent && snap.nextHighImpactEvent.timestampMs - Date.now() <= 3 * 60 * 60 * 1000 && snap.nextHighImpactEvent.timestampMs > Date.now()
-    ? `Caution (${snap.nextHighImpactEvent.title} ${formatMacroCountdown(snap.nextHighImpactEvent.timestampMs)})`
+    ? `Caution (${snap.nextHighImpactEvent.title} @ ${snap.nextHighImpactEvent.dhakaTime || formatDhakaMacroTime(snap.nextHighImpactEvent.timestampMs)})`
     : 'Clear';
 
   const securityItem = snap?.securityBlockedCoins?.[baseCoin];

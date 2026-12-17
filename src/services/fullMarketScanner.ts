@@ -729,6 +729,9 @@ export async function scanMarketPoolForCandidates(params: {
             direction: tech.direction,
             symbol: pair.symbol,
             atrPct: tech.atrPct,
+            candles: item.candles,
+            volumeRatio: tech.volumeRatio,
+            marketBreadthBullPct: computedAltBreadth,
           });
           if (toggleGate.allowed) {
             qualifiedCandidates.push(item);

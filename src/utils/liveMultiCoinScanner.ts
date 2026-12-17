@@ -309,6 +309,9 @@ export function evaluatePairCandles(
     direction: tech.direction,
     symbol,
     atrPct: tech.atrPct,
+    candles,
+    volumeRatio: tech.volumeRatio,
+    marketBreadthBullPct: options.altBreadthPct,
   });
   if (!toggleGate.allowed) {
     return {

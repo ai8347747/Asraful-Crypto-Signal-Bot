@@ -76,6 +76,10 @@ export interface CentralSignalRecord {
   slHitAt?: number;
   slHitPrice?: number;
   slHitReasonSummary?: string;
+  maxFavorableExcursionPct?: number;
+  timeStopTriggered?: boolean;
+  timeStopAlertAt?: number;
+  earlyExitReason?: string;
   enabledIndicatorIdsAtEntry?: string[];
   entryIndicatorSnapshot?: EntryIndicatorSnapshotItem[];
 }

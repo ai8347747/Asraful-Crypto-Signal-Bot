@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { callPythonAnalyze, callPythonPostMortem } from './serverPythonBridge.ts';
 
 export interface ServerDiscoveredSignal {
   id: string;
@@ -29,7 +30,7 @@ export interface ServerDiscoveredSignal {
   tp1RoiPct: number;
   riskRewardRatio: string;
   signalTier: 'SNIPER' | 'HIGH_PROBABILITY';
-  signalStatus: 'ACTIVE' | 'TP HIT' | 'SL HIT';
+  signalStatus: 'ACTIVE' | 'TP HIT' | 'SL HIT' | 'COMPLETED';
   telegramStatus: 'SENT' | 'PENDING' | 'FAILED';
   source: 'AUTO_SCANNER' | 'LIVE_SCANNER' | 'CLOUD_SCANNER';
   timeframe: string;
@@ -40,6 +41,11 @@ export interface ServerDiscoveredSignal {
   tp1HitAt?: number;
   slHitAt?: number;
   slHitPrice?: number;
+  slBasisLabel?: string;
+  maxFavorableExcursionPct?: number;
+  timeStopTriggered?: boolean;
+  timeStopAlertAt?: number;
+  earlyExitReason?: string;
   lastCheckedAt?: number;
   lastLivePrice?: number;
 }
@@ -55,18 +61,27 @@ export interface SignalReconciliationInput {
   tp3?: number;
   recommendedLeverage?: number;
   slTrailedToBreakeven?: boolean;
+  timeframe?: string;
+  maxFavorableExcursionPct?: number;
+  timeStopTriggered?: boolean;
   createdAt: number;
 }
 
 export interface SignalReconciliationResult {
   id: string;
   symbol: string;
-  signalStatus: 'ACTIVE' | 'TP HIT' | 'SL HIT';
+  signalStatus: 'ACTIVE' | 'TP HIT' | 'SL HIT' | 'COMPLETED';
   livePrice: number | null;
   hitPrice?: number;
   hitAt?: number;
   tpLevelsHit: number[];
   checkedCandles: number;
+  maxFavorableExcursionPct?: number;
+  slTrailedToBreakeven?: boolean;
+  updatedStopLoss?: number;
+  slBasisLabel?: string;
+  timeStopTriggered?: boolean;
+  earlyExitReason?: string;
 }
 
 export interface ServerScannerStats {
@@ -198,8 +213,10 @@ function calcEma(values: number[], period: number): number[] {
   return out;
 }
 
-function calcWilderRsi(closes: number[], period = 14): number {
-  if (closes.length <= period) return 50;
+function calcWilderRsiSeries(closes: number[], period = 14): number[] {
+  const n = closes.length;
+  const out = new Array<number>(n).fill(50);
+  if (n <= period) return out;
   let gainSum = 0;
   let lossSum = 0;
   for (let i = 1; i <= period; i++) {
@@ -209,14 +226,73 @@ function calcWilderRsi(closes: number[], period = 14): number {
   }
   let avgGain = gainSum / period;
   let avgLoss = lossSum / period;
-  for (let i = period + 1; i < closes.length; i++) {
+  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  for (let i = period + 1; i < n; i++) {
     const diff = closes[i] - closes[i - 1];
     avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
     avgLoss = (avgLoss * (period - 1) + (diff < 0 ? Math.abs(diff) : 0)) / period;
+    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
   }
-  if (avgLoss === 0) return 100;
-  const rs = avgGain / avgLoss;
-  return 100 - 100 / (1 + rs);
+  return out;
+}
+
+function calcWilderRsi(closes: number[], period = 14): number {
+  const series = calcWilderRsiSeries(closes, period);
+  return series[series.length - 1] ?? 50;
+}
+
+function calcSupertrendServer(candles: RawCandle[], period = 10, mult = 3.0): 'BULLISH' | 'BEARISH' {
+  const n = candles.length;
+  if (n < period + 2) return 'BULLISH';
+  const tr: number[] = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    const c = candles[i];
+    const p = candles[i - 1];
+    tr[i] = Math.max(c.high - c.low, Math.abs(c.high - p.close), Math.abs(c.low - p.close));
+  }
+  let atr = 0;
+  for (let i = 1; i <= period; i++) atr += tr[i];
+  atr /= period;
+
+  let finalUpper = (candles[period].high + candles[period].low) / 2 + mult * atr;
+  let finalLower = (candles[period].high + candles[period].low) / 2 - mult * atr;
+  let dir: 'BULLISH' | 'BEARISH' = candles[period].close >= finalUpper ? 'BULLISH' : 'BEARISH';
+
+  for (let i = period + 1; i < n; i++) {
+    atr = (atr * (period - 1) + tr[i]) / period;
+    const hl2 = (candles[i].high + candles[i].low) / 2;
+    const basicUpper = hl2 + mult * atr;
+    const basicLower = hl2 - mult * atr;
+    const prevClose = candles[i - 1].close;
+
+    finalUpper = basicUpper < finalUpper || prevClose > finalUpper ? basicUpper : finalUpper;
+    finalLower = basicLower > finalLower || prevClose < finalLower ? basicLower : finalLower;
+
+    if (dir === 'BULLISH' && candles[i].close < finalLower) {
+      dir = 'BEARISH';
+    } else if (dir === 'BEARISH' && candles[i].close > finalUpper) {
+      dir = 'BULLISH';
+    }
+  }
+  return dir;
+}
+
+function calcMfi14Server(candles: RawCandle[], period = 14): number {
+  const n = candles.length;
+  if (n <= period) return 50;
+  let pos = 0;
+  let neg = 0;
+  for (let i = n - period; i < n; i++) {
+    const c = candles[i];
+    const p = candles[i - 1];
+    const tp = (c.high + c.low + c.close) / 3;
+    const prevTp = (p.high + p.low + p.close) / 3;
+    const rmf = tp * (c.volume || 0);
+    if (tp > prevTp) pos += rmf;
+    else if (tp < prevTp) neg += rmf;
+  }
+  if (neg === 0) return pos === 0 ? 50 : 100;
+  return 100 - 100 / (1 + pos / neg);
 }
 
 function calcAtrAndAdx(candles: RawCandle[], period = 14) {
@@ -439,9 +515,62 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   const hma21Prev = 2 * calcWmaVal(closes, 10, n - 2) - calcWmaVal(closes, 21, n - 2);
   const hmaSlopeAligned = direction === 'LONG' ? hma21Cur > hma21Prev && last.close > hma21Cur : hma21Cur < hma21Prev && last.close < hma21Cur;
 
+  // Rule 1 & Rule 3: Supertrend(10,3) + Stochastic RSI %K + CCI(20) + Williams %R(14) + MFI(14) Climax Exhaustion Veto
+  const supertrendDir = calcSupertrendServer(closed, 10, 3.0);
+  const supertrendAligned =
+    (direction === 'LONG' && supertrendDir === 'BULLISH') ||
+    (direction === 'SHORT' && supertrendDir === 'BEARISH');
+
+  const rsiSeries14 = calcWilderRsiSeries(closes, 14);
+  const stochRaw = new Array<number>(n).fill(50);
+  for (let i = 14; i < n; i++) {
+    const win = rsiSeries14.slice(Math.max(0, i - 13), i + 1);
+    const lo = Math.min(...win);
+    const hi = Math.max(...win);
+    stochRaw[i] = hi > lo ? ((rsiSeries14[i] - lo) / (hi - lo)) * 100 : 50;
+  }
+  const stochRsiK =
+    n >= 3 ? (stochRaw[n - 1] + stochRaw[n - 2] + stochRaw[n - 3]) / 3 : stochRaw[n - 1] ?? 50;
+
+  let cci20 = 0;
+  if (n >= 20) {
+    const tps = closed.slice(-20).map((c) => (c.high + c.low + c.close) / 3);
+    const smaTp = tps.reduce((a, b) => a + b, 0) / tps.length;
+    const meanDev = tps.reduce((a, v) => a + Math.abs(v - smaTp), 0) / tps.length;
+    cci20 = meanDev > 1e-12 ? (tps[tps.length - 1] - smaTp) / (0.015 * meanDev) : 0;
+  }
+
+  let williamsR14 = -50;
+  if (n >= 14) {
+    const win14 = closed.slice(-14);
+    const hh = Math.max(...win14.map((c) => c.high));
+    const ll = Math.min(...win14.map((c) => c.low));
+    williamsR14 = hh > ll ? ((hh - last.close) / (hh - ll)) * -100 : -50;
+  }
+
+  const mfi14 = calcMfi14Server(closed, 14);
+
+  const climaxFlags: string[] = [];
+  if (direction === 'SHORT') {
+    if (rsi14 < 32) climaxFlags.push('RSI<32');
+    if (williamsR14 < -80) climaxFlags.push('WR<-80');
+    if (cci20 < -120) climaxFlags.push('CCI<-120');
+    if (mfi14 < 32) climaxFlags.push('MFI<32');
+    if (stochRsiK < 15) climaxFlags.push('StochRSI_K<15');
+  } else {
+    if (rsi14 > 68) climaxFlags.push('RSI>68');
+    if (williamsR14 > -20) climaxFlags.push('WR>-20');
+    if (cci20 > 120) climaxFlags.push('CCI>120');
+    if (mfi14 > 68) climaxFlags.push('MFI>68');
+    if (stochRsiK > 85) climaxFlags.push('StochRSI_K>85');
+  }
+  const climaxExhaustionBlocked = climaxFlags.length >= 2 && volumeRatio >= 2.0;
+
   // Calibrated Anti-Chop, Anti-Chase & Institutional Entry Quality Flags
   const notChoppy = choppiness14 < 61.5;
-  const notZChase = Math.abs(zScore20) < 2.55;
+  const isZPumpExhaustion = zScore20 > 2.0 && volumeRatio > 5.0;
+  const isZDumpExhaustion = zScore20 < -2.0 && volumeRatio > 5.0;
+  const notZChase = Math.abs(zScore20) < 2.55 && !isZPumpExhaustion && !isZDumpExhaustion;
   const notOverextended = distFromEma20Atr <= 2.2 && notZChase;
   const candleQualityOk = direction === 'LONG' ? bullCandleConfirmed : bearCandleConfirmed;
   const rsiHealthy =
@@ -464,11 +593,17 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
     volumeRatio,
     choppiness14,
     zScore20,
+    supertrendDir,
+    supertrendAligned,
+    climaxExhaustionBlocked,
+    climaxFlags,
     htfTrendAligned:
       direction === 'LONG'
         ? last.close > e20 && e20 > e50
         : last.close < e20 && e20 < e50,
     entryQualityPassed:
+      !climaxExhaustionBlocked &&
+      supertrendAligned &&
       notChoppy &&
       notOverextended &&
       hmaSlopeAligned &&
@@ -637,13 +772,14 @@ export async function evaluateSignalAgainstLiveMarket(
   const now = Date.now();
   const isLong = input.direction === 'LONG';
   const entry = Number(input.entryPrice);
-  const sl = Number(input.stopLoss);
+  const initialSl = Number(input.stopLoss);
   const tp1 = Number(input.tp1);
   const tp2 = Number(input.tp2) || 0;
   const tp3 = Number(input.tp3) || 0;
   const leverage = Number(input.recommendedLeverage) || 10;
-  const slTrailed = Boolean(input.slTrailedToBreakeven);
   const createdAt = Number(input.createdAt) || now - 15 * 60_000;
+  const tfUpper = String(input.timeframe || (String(input.id || '').toUpperCase().includes('_15M_') ? '15M' : '15M')).toUpperCase();
+  const is15m = tfUpper === '15M';
 
   let livePrice =
     typeof knownLivePrice === 'number' && Number.isFinite(knownLivePrice) && knownLivePrice > 0
@@ -672,17 +808,32 @@ export async function evaluateSignalAgainstLiveMarket(
   }
 
   const tpLevelsHit = new Set<number>();
-  let status: 'ACTIVE' | 'TP HIT' | 'SL HIT' = 'ACTIVE';
+  let status: 'ACTIVE' | 'TP HIT' | 'SL HIT' | 'COMPLETED' = 'ACTIVE';
   let hitPrice: number | undefined;
   let hitAt: number | undefined;
   let checkedCandles = 0;
+
+  let maxFavorableExcursionPct = Math.max(0, Number(input.maxFavorableExcursionPct) || 0);
+  let effectiveSl = initialSl;
+  let effectiveSlTrailed = Boolean(input.slTrailedToBreakeven);
+  let slBasisLabel: string | undefined;
+  let timeStopTriggered = Boolean(input.timeStopTriggered);
+  let earlyExitReason: string | undefined;
+
+  const tp1DistPct =
+    Number.isFinite(tp1) && tp1 > 0 ? (Math.abs(tp1 - entry) / entry) * 100 : 0;
+  const beWithFeesPrice = roundPrice(isLong ? entry * 1.001 : entry * 0.999);
 
   for (const bar of candles) {
     if (!bar || bar.time + intervalMs < createdAt) continue;
     checkedCandles += 1;
 
-    const barMaxRoi =
-      ((isLong ? bar.high - entry : entry - bar.low) / entry) * leverage * 100;
+    const barSpotFavPct = Math.max(0, ((isLong ? bar.high - entry : entry - bar.low) / entry) * 100);
+    if (barSpotFavPct > maxFavorableExcursionPct) {
+      maxFavorableExcursionPct = Number(barSpotFavPct.toFixed(2));
+    }
+
+    const barMaxRoi = barSpotFavPct * leverage;
     const hitTp1Bar =
       (Number.isFinite(tp1) && tp1 > 0 && (isLong ? bar.high >= tp1 : bar.low <= tp1)) ||
       barMaxRoi >= 10;
@@ -690,16 +841,29 @@ export async function evaluateSignalAgainstLiveMarket(
       tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2);
     const hitTp3Bar =
       tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3);
-    const hitSlBar =
-      !slTrailed &&
+
+    // Rule 4a (15M): Auto-move SL to Breakeven+fees once >= +1.2% spot MFE OR >= 50% of TP1 distance reached
+    if (
+      is15m &&
       status === 'ACTIVE' &&
-      Number.isFinite(sl) &&
-      sl > 0 &&
-      (isLong ? bar.low <= sl : bar.high >= sl);
+      !effectiveSlTrailed &&
+      (maxFavorableExcursionPct >= 1.2 ||
+        (tp1DistPct > 0 && maxFavorableExcursionPct >= 0.5 * tp1DistPct))
+    ) {
+      effectiveSl = beWithFeesPrice;
+      effectiveSlTrailed = true;
+      slBasisLabel = 'Breakeven+Fees ✓ (1.2% MFE / 50% TP1)';
+    }
+
+    const hitSlBar =
+      status === 'ACTIVE' &&
+      Number.isFinite(effectiveSl) &&
+      effectiveSl > 0 &&
+      (isLong ? bar.low <= effectiveSl : bar.high >= effectiveSl);
 
     if (status === 'ACTIVE' && hitTp1Bar && hitSlBar) {
       const distTp = Math.abs(bar.open - (tp1 || entry));
-      const distSl = Math.abs(bar.open - sl);
+      const distSl = Math.abs(bar.open - effectiveSl);
       if (distTp <= distSl) {
         status = 'TP HIT';
         tpLevelsHit.add(1);
@@ -707,9 +871,15 @@ export async function evaluateSignalAgainstLiveMarket(
         if (hitTp3Bar) tpLevelsHit.add(3);
         hitPrice = tp1 || bar.high;
         hitAt = bar.time;
+      } else if (effectiveSlTrailed) {
+        status = 'COMPLETED';
+        hitPrice = effectiveSl;
+        hitAt = bar.time;
+        earlyExitReason = 'Breakeven+Fees Lock Hit (Protected MFE >= 1.2% / 50% TP1)';
+        break;
       } else {
         status = 'SL HIT';
-        hitPrice = sl;
+        hitPrice = effectiveSl;
         hitAt = bar.time;
         break;
       }
@@ -718,6 +888,9 @@ export async function evaluateSignalAgainstLiveMarket(
         status = 'TP HIT';
         hitPrice = tp1 || (isLong ? bar.high : bar.low);
         hitAt = bar.time;
+        effectiveSl = roundPrice(entry);
+        effectiveSlTrailed = true;
+        slBasisLabel = 'Breakeven ✓ (10% ROI TP1 Hit)';
       }
       tpLevelsHit.add(1);
       if (hitTp2Bar) tpLevelsHit.add(2);
@@ -726,15 +899,54 @@ export async function evaluateSignalAgainstLiveMarket(
       if (hitTp2Bar) tpLevelsHit.add(2);
       if (hitTp3Bar) tpLevelsHit.add(3);
     } else if (hitSlBar) {
-      status = 'SL HIT';
-      hitPrice = sl;
-      hitAt = bar.time;
+      if (effectiveSlTrailed) {
+        status = 'COMPLETED';
+        hitPrice = effectiveSl;
+        hitAt = bar.time;
+        earlyExitReason = 'Breakeven+Fees Lock Hit (Protected MFE >= 1.2% / 50% TP1)';
+      } else {
+        status = 'SL HIT';
+        hitPrice = effectiveSl;
+        hitAt = bar.time;
+      }
       break;
     }
   }
 
   // Final instant live ticker price check
   if (livePrice && Number.isFinite(livePrice) && livePrice > 0) {
+    const liveSpotFavPct = Math.max(0, ((isLong ? livePrice - entry : entry - livePrice) / entry) * 100);
+    if (liveSpotFavPct > maxFavorableExcursionPct) {
+      maxFavorableExcursionPct = Number(liveSpotFavPct.toFixed(2));
+    }
+
+    if (
+      is15m &&
+      status === 'ACTIVE' &&
+      !effectiveSlTrailed &&
+      (maxFavorableExcursionPct >= 1.2 ||
+        (tp1DistPct > 0 && maxFavorableExcursionPct >= 0.5 * tp1DistPct))
+    ) {
+      effectiveSl = beWithFeesPrice;
+      effectiveSlTrailed = true;
+      slBasisLabel = 'Breakeven+Fees ✓ (1.2% MFE / 50% TP1)';
+    }
+
+    // Rule 4b (15M Time-Stop): > 24 bars (6 hours = 360 mins) without TP1 -> tighten SL & flag EARLY_EXIT / STALE_TRADE
+    if (is15m && status === 'ACTIVE' && tpLevelsHit.size === 0 && ageMinutes > 24 * 15) {
+      const signedSpotPct = ((isLong ? livePrice - entry : entry - livePrice) / entry) * 100;
+      if (signedSpotPct >= 0.25 && !effectiveSlTrailed) {
+        effectiveSl = beWithFeesPrice;
+        effectiveSlTrailed = true;
+        slBasisLabel = 'Time-Stop Tightened SL (Breakeven+Fees)';
+      } else if (!effectiveSlTrailed && Number.isFinite(effectiveSl) && effectiveSl > 0 && !timeStopTriggered) {
+        effectiveSl = roundPrice((effectiveSl + entry) / 2);
+        slBasisLabel = 'Time-Stop Tightened SL (50% Reduced Risk)';
+      }
+      timeStopTriggered = true;
+      earlyExitReason = 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
+    }
+
     const liveRoi = ((isLong ? livePrice - entry : entry - livePrice) / entry) * leverage * 100;
     const hitTp1Now =
       (Number.isFinite(tp1) && tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) ||
@@ -742,17 +954,19 @@ export async function evaluateSignalAgainstLiveMarket(
     const hitTp2Now = tp2 > 0 && (isLong ? livePrice >= tp2 : livePrice <= tp2);
     const hitTp3Now = tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3);
     const hitSlNow =
-      !slTrailed &&
       status === 'ACTIVE' &&
-      Number.isFinite(sl) &&
-      sl > 0 &&
-      (isLong ? livePrice <= sl : livePrice >= sl);
+      Number.isFinite(effectiveSl) &&
+      effectiveSl > 0 &&
+      (isLong ? livePrice <= effectiveSl : livePrice >= effectiveSl);
 
     if (hitTp1Now) {
       if (status === 'ACTIVE') {
         status = 'TP HIT';
         hitPrice = livePrice;
         hitAt = now;
+        effectiveSl = roundPrice(entry);
+        effectiveSlTrailed = true;
+        slBasisLabel = 'Breakeven ✓ (10% ROI TP1 Hit)';
       }
       tpLevelsHit.add(1);
       if (hitTp2Now) tpLevelsHit.add(2);
@@ -761,9 +975,16 @@ export async function evaluateSignalAgainstLiveMarket(
       if (hitTp2Now) tpLevelsHit.add(2);
       if (hitTp3Now) tpLevelsHit.add(3);
     } else if (hitSlNow) {
-      status = 'SL HIT';
-      hitPrice = livePrice;
-      hitAt = now;
+      if (effectiveSlTrailed) {
+        status = 'COMPLETED';
+        hitPrice = livePrice;
+        hitAt = now;
+        earlyExitReason = earlyExitReason || 'Breakeven+Fees Lock Hit (Protected MFE >= 1.2% / 50% TP1)';
+      } else {
+        status = 'SL HIT';
+        hitPrice = livePrice;
+        hitAt = now;
+      }
     }
   }
 
@@ -776,6 +997,12 @@ export async function evaluateSignalAgainstLiveMarket(
     hitAt,
     tpLevelsHit: Array.from(tpLevelsHit).sort((a, b) => a - b),
     checkedCandles,
+    maxFavorableExcursionPct,
+    slTrailedToBreakeven: effectiveSlTrailed,
+    updatedStopLoss: effectiveSl !== initialSl ? effectiveSl : undefined,
+    slBasisLabel,
+    timeStopTriggered,
+    earlyExitReason,
   };
 }
 
@@ -788,22 +1015,30 @@ const MONITOR_INTERVAL_MS = 15_000;
 async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
   fundingRatePct: number | null;
   takerBuySellRatio: number | null;
+  basisPct: number | null;
 }> {
   const sym = encodeURIComponent(symbol);
-  const [prem, taker] = await Promise.all([
+  const [prem, taker, spot] = await Promise.all([
     fetchJsonTimeout(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${sym}`, 3500),
     fetchJsonTimeout(`https://fapi.binance.com/futures/data/takerlongshortRatio?symbol=${sym}&period=15m&limit=2`, 3500),
+    fetchJsonTimeout(`https://api.binance.com/api/v3/ticker/price?symbol=${sym}`, 3500),
   ]);
   const fundingRatePct =
     prem && Number.isFinite(Number(prem.lastFundingRate))
       ? Number(prem.lastFundingRate) * 100
+      : null;
+  const markPx = Number(prem?.markPrice);
+  const spotPx = Number(spot?.price);
+  const basisPct =
+    Number.isFinite(markPx) && Number.isFinite(spotPx) && spotPx > 0
+      ? Number((((markPx - spotPx) / spotPx) * 100).toFixed(4))
       : null;
   const takerLatest = Array.isArray(taker) && taker.length > 0 ? taker[taker.length - 1] : null;
   const takerBuySellRatio =
     takerLatest && Number.isFinite(Number(takerLatest.buySellRatio))
       ? Number(takerLatest.buySellRatio)
       : null;
-  return { fundingRatePct, takerBuySellRatio };
+  return { fundingRatePct, takerBuySellRatio, basisPct };
 }
 
 async function broadcastTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<'SENT' | 'PENDING' | 'FAILED'> {
@@ -846,8 +1081,47 @@ async function broadcastTelegramIfConfigured(sig: ServerDiscoveredSignal): Promi
   }
 }
 
+async function broadcastStaleTradeTelegramIfConfigured(
+  sig: ServerDiscoveredSignal,
+  reason: string
+): Promise<void> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!botToken || !chatId) return;
+
+  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+  const ageHrs = ((Date.now() - sig.createdAt) / 3600000).toFixed(1);
+  const html =
+    `⏳ <b>EARLY_EXIT / STALE_TRADE Alert — 24/7 Server Bot</b>\n` +
+    `🪙 Pair : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction})\n` +
+    `⏱️ Open Time : <b>${ageHrs}h</b> (> 24 bars / 6h without TP1)\n` +
+    `🛡️ Action : <code>${reason}</code>\n` +
+    `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → Tightened SL : <code>$${formatPrice(sig.stopLoss)}</code>`;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: html,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      }),
+      signal: ctrl.signal,
+    });
+  } catch {
+    // Non-fatal alert error
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class Server247ScannerWorker {
   private signals = new Map<string, ServerDiscoveredSignal>();
+  private timeStopAlertSentSet = new Set<string>();
   private startupTimeoutHandle: NodeJS.Timeout | null = null;
   private intervalHandle: NodeJS.Timeout | null = null;
   private monitorHandle: NodeJS.Timeout | null = null;
@@ -978,13 +1252,20 @@ export class Server247ScannerWorker {
       ? {
           ...existing,
           signalStatus:
-            existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT'
+            existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT' || existing.signalStatus === 'COMPLETED'
               ? existing.signalStatus
-              : raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+              : raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT' || raw.signalStatus === 'COMPLETED'
               ? raw.signalStatus
               : 'ACTIVE',
           slTrailedToBreakeven: existing.slTrailedToBreakeven || Boolean(raw.slTrailedToBreakeven),
           stopLoss: existing.slTrailedToBreakeven ? existing.stopLoss : stopLoss,
+          maxFavorableExcursionPct: Math.max(
+            Number(existing.maxFavorableExcursionPct) || 0,
+            Number(raw.maxFavorableExcursionPct) || 0
+          ) || undefined,
+          timeStopTriggered: existing.timeStopTriggered || Boolean(raw.timeStopTriggered),
+          earlyExitReason: existing.earlyExitReason || raw.earlyExitReason,
+          slBasisLabel: existing.slBasisLabel || raw.slBasisLabel,
           updatedAt: now,
         }
       : {
@@ -1007,7 +1288,7 @@ export class Server247ScannerWorker {
           riskRewardRatio: String(raw.riskRewardRatio || '1:2.0').slice(0, 32),
           signalTier: raw.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
           signalStatus:
-            raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+            raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT' || raw.signalStatus === 'COMPLETED'
               ? raw.signalStatus
               : 'ACTIVE',
           telegramStatus:
@@ -1025,6 +1306,11 @@ export class Server247ScannerWorker {
           updatedAt: now,
           slHitAt: typeof raw.slHitAt === 'number' ? raw.slHitAt : undefined,
           slHitPrice: typeof raw.slHitPrice === 'number' ? raw.slHitPrice : undefined,
+          maxFavorableExcursionPct:
+            typeof raw.maxFavorableExcursionPct === 'number' ? raw.maxFavorableExcursionPct : undefined,
+          timeStopTriggered: Boolean(raw.timeStopTriggered),
+          earlyExitReason: raw.earlyExitReason,
+          slBasisLabel: raw.slBasisLabel,
         };
 
     this.signals.set(id, merged);
@@ -1067,6 +1353,9 @@ export class Server247ScannerWorker {
                 tp3: sig.tp3,
                 recommendedLeverage: sig.recommendedLeverage,
                 slTrailedToBreakeven: sig.slTrailedToBreakeven,
+                timeframe: sig.timeframe,
+                maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
+                timeStopTriggered: sig.timeStopTriggered,
                 createdAt: sig.createdAt,
               },
               knownPriceMap?.get(sig.symbol) ?? null
@@ -1075,6 +1364,36 @@ export class Server247ScannerWorker {
             sig.lastCheckedAt = Date.now();
             if (evalRes.livePrice && Number.isFinite(evalRes.livePrice)) {
               sig.lastLivePrice = evalRes.livePrice;
+            }
+            if (typeof evalRes.maxFavorableExcursionPct === 'number') {
+              sig.maxFavorableExcursionPct = evalRes.maxFavorableExcursionPct;
+            }
+
+            if (evalRes.slTrailedToBreakeven && !sig.slTrailedToBreakeven && evalRes.signalStatus === 'ACTIVE') {
+              sig.slTrailedToBreakeven = true;
+              sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
+              if (evalRes.updatedStopLoss) sig.stopLoss = evalRes.updatedStopLoss;
+              if (evalRes.slBasisLabel) sig.slBasisLabel = evalRes.slBasisLabel;
+              sig.updatedAt = Date.now();
+              updatedCount += 1;
+            } else if (evalRes.updatedStopLoss && evalRes.updatedStopLoss !== sig.stopLoss && evalRes.signalStatus === 'ACTIVE') {
+              sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
+              sig.stopLoss = evalRes.updatedStopLoss;
+              if (evalRes.slBasisLabel) sig.slBasisLabel = evalRes.slBasisLabel;
+              sig.updatedAt = Date.now();
+              updatedCount += 1;
+            }
+
+            if (evalRes.timeStopTriggered && !sig.timeStopTriggered) {
+              sig.timeStopTriggered = true;
+              sig.timeStopAlertAt = Date.now();
+              sig.earlyExitReason = evalRes.earlyExitReason || 'EARLY_EXIT / STALE_TRADE';
+              sig.updatedAt = Date.now();
+              updatedCount += 1;
+              if (!this.timeStopAlertSentSet.has(sig.id)) {
+                this.timeStopAlertSentSet.add(sig.id);
+                void broadcastStaleTradeTelegramIfConfigured(sig, sig.earlyExitReason);
+              }
             }
 
             if (evalRes.signalStatus === 'TP HIT') {
@@ -1085,12 +1404,20 @@ export class Server247ScannerWorker {
               sig.tp1HitAt = evalRes.hitAt || Date.now();
               sig.updatedAt = Date.now();
               updatedCount += 1;
+              void this.triggerBackgroundPythonPostMortem(sig, 'TP', evalRes.hitAt, evalRes.hitPrice);
+            } else if (evalRes.signalStatus === 'COMPLETED') {
+              sig.signalStatus = 'COMPLETED';
+              sig.slTrailedToBreakeven = true;
+              sig.earlyExitReason = evalRes.earlyExitReason || 'Breakeven+Fees Lock Hit';
+              sig.updatedAt = Date.now();
+              updatedCount += 1;
             } else if (evalRes.signalStatus === 'SL HIT') {
               sig.signalStatus = 'SL HIT';
               sig.slHitAt = evalRes.hitAt || Date.now();
               sig.slHitPrice = evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
               sig.updatedAt = Date.now();
               updatedCount += 1;
+              void this.triggerBackgroundPythonPostMortem(sig, 'SL', sig.slHitAt, sig.slHitPrice);
             }
           })
         );
@@ -1104,6 +1431,42 @@ export class Server247ScannerWorker {
       return updatedCount;
     } finally {
       this.isMonitoring = false;
+    }
+  }
+
+  private async triggerBackgroundPythonPostMortem(
+    sig: ServerDiscoveredSignal,
+    mode: 'TP' | 'SL',
+    hitAt?: number,
+    hitPrice?: number
+  ): Promise<void> {
+    try {
+      const tfLower = String(sig.timeframe || '15m').toLowerCase();
+      const interval: '5m' | '15m' | '1h' =
+        tfLower === '5m' ? '5m' : tfLower === '1h' ? '1h' : '15m';
+      const candles = await fetchCandles(sig.symbol, interval, 240);
+      if (candles.length < 40) return;
+      await callPythonPostMortem({
+        symbol: sig.symbol,
+        mode,
+        direction: sig.direction,
+        timeframe: interval,
+        entry_price: sig.entryPrice,
+        stop_loss: sig.stopLoss,
+        original_stop_loss: sig.originalStopLoss ?? sig.stopLoss,
+        tp_targets: [
+          { level: 1, price: sig.tp1, hit: mode === 'TP', hitTimestamp: hitAt },
+          { level: 2, price: sig.tp2 },
+          { level: 3, price: sig.tp3 },
+        ],
+        entry_timestamp: sig.createdAt,
+        hit_timestamp: hitAt || Date.now(),
+        hit_price: hitPrice || (mode === 'TP' ? sig.tp1 : sig.stopLoss),
+        leverage: sig.recommendedLeverage,
+        candles,
+      });
+    } catch {
+      // Non-fatal background learning update
     }
   }
 
@@ -1195,15 +1558,15 @@ export class Server247ScannerWorker {
             : 0;
         if (
           (btcEval1h && btcEval1h.direction === 'SHORT' && btcEval1h.htfTrendAligned) ||
-          btcRecentMovePct <= -1.0 ||
-          (btcEval15 && btcEval15.direction === 'SHORT' && btcEval15.adx14 >= 28)
+          btcRecentMovePct <= -0.45 ||
+          (btcEval15 && btcEval15.direction === 'SHORT' && btcEval15.adx14 >= 24)
         ) {
           btcBlocksAltLong = true;
         }
         if (
           (btcEval1h && btcEval1h.direction === 'LONG' && btcEval1h.htfTrendAligned) ||
-          btcRecentMovePct >= 1.0 ||
-          (btcEval15 && btcEval15.direction === 'LONG' && btcEval15.adx14 >= 28)
+          btcRecentMovePct >= 0.45 ||
+          (btcEval15 && btcEval15.direction === 'LONG' && btcEval15.adx14 >= 24)
         ) {
           btcBlocksAltShort = true;
         }
@@ -1212,12 +1575,29 @@ export class Server247ScannerWorker {
       }
 
       // 3. Scan top liquid pairs ($5M+ 24h volume) in batches of 6 across 15m + 1h
+      let cachedBtc15: RawCandle[] = [];
+      try {
+        cachedBtc15 = await fetchCandles('BTCUSDT', '15m');
+      } catch {
+        cachedBtc15 = [];
+      }
       const candidates: Array<{
         sig: ServerDiscoveredSignal;
         rank: number;
       }> = [];
       let evaluatedCount = 0;
       let rejectedThisCycle = 0;
+
+      interface EvaluatedPairEntry {
+        pair: PairTicker;
+        c15: RawCandle[];
+        c1h: RawCandle[];
+        eval15: ReturnType<typeof analyzeCandles>;
+        eval1h: ReturnType<typeof analyzeCandles>;
+      }
+      const evaluatedEntries: EvaluatedPairEntry[] = [];
+      let breadthBullCount = 0;
+      let breadthBearCount = 0;
 
       const BATCH = 6;
       for (let i = 0; i < pairs.length; i += BATCH) {
@@ -1232,7 +1612,21 @@ export class Server247ScannerWorker {
             const eval1h = analyzeCandles(c1h, pair.symbol);
             if (!eval15 && !eval1h) return;
             evaluatedCount += 1;
+            const refEval = eval15 || eval1h;
+            if (refEval?.direction === 'LONG') breadthBullCount += 1;
+            else if (refEval?.direction === 'SHORT') breadthBearCount += 1;
+            evaluatedEntries.push({ pair, c15, c1h, eval15, eval1h });
+          })
+        );
+      }
 
+      const marketBullPct = evaluatedCount >= 10 ? (breadthBullCount / evaluatedCount) * 100 : 50;
+      const marketBearPct = evaluatedCount >= 10 ? (breadthBearCount / evaluatedCount) * 100 : 50;
+
+      for (let i = 0; i < evaluatedEntries.length; i += BATCH) {
+        const entryChunk = evaluatedEntries.slice(i, i + BATCH);
+        await Promise.all(
+          entryChunk.map(async ({ pair, c15, c1h, eval15, eval1h }) => {
             const chosen = [
               { tf: '15M', primary: eval15, htf: eval1h },
               { tf: '1H', primary: eval1h, htf: null },
@@ -1243,6 +1637,12 @@ export class Server247ScannerWorker {
             for (const item of chosen) {
               const p = item.primary;
               if (!p || !p.entryQualityPassed || p.passedCount < 4) continue;
+
+              // Rule 2: Market Breadth Conflict Guard (>=70% Bull blocks SHORT, >=70% Bear blocks LONG)
+              if (evaluatedCount >= 10) {
+                if (p.direction === 'SHORT' && marketBullPct >= 70) continue;
+                if (p.direction === 'LONG' && marketBearPct >= 70) continue;
+              }
 
               // Enforce 1H HTF alignment on all signals (never trade against 1H structure)
               const htfAligned = item.htf
@@ -1288,7 +1688,7 @@ export class Server247ScannerWorker {
               // Reject wide/wild SL distances (>2.6%)
               if (slDistancePct > MAX_SL_DISTANCE_PCT) continue;
 
-              // Free Binance Futures Derivatives Flow Guard (blocks extreme funding or heavy opposing taker volume)
+              // Free Binance Futures Derivatives Flow & Basis Backwardation Guard
               const flowGuard = await fetchFreeBinanceFlowGuard(pair.symbol);
               if (
                 flowGuard.fundingRatePct !== null &&
@@ -1301,6 +1701,63 @@ export class Server247ScannerWorker {
                 ((isLong && flowGuard.takerBuySellRatio < 0.72) || (!isLong && flowGuard.takerBuySellRatio > 1.38))
               ) {
                 continue;
+              }
+              // Negative Spot-Perp Basis (<-0.05% Backwardation) is BEARISH/WARNING for LONG trades
+              if (isLong && flowGuard.basisPct !== null && flowGuard.basisPct < -0.05) {
+                continue;
+              }
+
+              // Forward raw OHLCV + orderflow to Python FastAPI Quant/ML microservice (/analyze)
+              const primaryCandles = item.tf === '1H' ? c1h : c15;
+              const pyQuant = await callPythonAnalyze({
+                symbol: pair.symbol,
+                timeframe: item.tf.toLowerCase(),
+                direction: p.direction,
+                candles: primaryCandles,
+                btc_candles: pair.symbol !== 'BTCUSDT' && cachedBtc15.length >= 40 ? cachedBtc15 : undefined,
+                orderflow: flowGuard,
+              });
+              let resolvedConfidence = p.confidence;
+              let pyTelemetryTag = '';
+              if (pyQuant) {
+                const criticalVetoes: Array<{ id: string }> = Array.isArray(pyQuant.vetoes) ? pyQuant.vetoes : [];
+                const blockedCritical = criticalVetoes.some(
+                  (v) =>
+                    v.id === 'zscore_20' ||
+                    v.id === 'check_spot_perp_basis' ||
+                    v.id === 'check_btc_guard' ||
+                    v.id === 'supertrend'
+                );
+                if (blockedCritical) continue;
+
+                // Rule 1 (Python 18-Indicator Audit): Block if Supertrend OR BTC Guard warns against trade OR >=3 items warn against trade
+                const pyItems: Array<{ id?: string; signal?: string }> = Array.isArray(pyQuant.items) ? pyQuant.items : [];
+                const opposingSig = isLong ? 'BEARISH' : 'BULLISH';
+                const pyWarned = pyItems.filter(
+                  (ind) => ind?.signal === 'BLOCKED' || ind?.signal === opposingSig
+                );
+                const pySupertrendWarn = pyItems.some(
+                  (ind) => ind?.id === 'supertrend' && (ind.signal === 'BLOCKED' || ind.signal === opposingSig)
+                );
+                const pyBtcWarn =
+                  pair.symbol !== 'BTCUSDT' &&
+                  pyItems.some(
+                    (ind) =>
+                      (ind?.id === 'check_btc_guard' || ind?.id === 'btc_guard') &&
+                      (ind.signal === 'BLOCKED' || ind.signal === opposingSig)
+                  );
+                if (pySupertrendWarn || pyBtcWarn || pyWarned.length >= 3) {
+                  continue;
+                }
+
+                if (typeof pyQuant.confidence === 'number') {
+                  resolvedConfidence = Math.round(0.45 * p.confidence + 0.55 * pyQuant.confidence);
+                }
+                const mtfBadge = pyQuant.quantMetrics?.mtfEnsemble?.badge;
+                const chandBadge = pyQuant.quantMetrics?.chandelier?.badge;
+                if (mtfBadge && chandBadge) {
+                  pyTelemetryTag = ` · PyQuant ${mtfBadge} ${chandBadge}`;
+                }
               }
 
               // High-WR leverage calibration (~11% risk at protected structural SL -> fast TP1 +10% ROI & Breakeven lock)
@@ -1338,7 +1795,7 @@ export class Server247ScannerWorker {
                 symbol: pair.symbol,
                 exchange: pair.source,
                 direction: p.direction,
-                confidence: p.confidence,
+                confidence: resolvedConfidence,
                 entryPrice: roundPrice(entryPrice),
                 recommendedLeverage: leverage,
                 marginMode: 'CROSS',
@@ -1355,13 +1812,13 @@ export class Server247ScannerWorker {
                 telegramStatus: 'PENDING',
                 source: 'AUTO_SCANNER',
                 timeframe: item.tf,
-                smcReason: `${tier === 'SNIPER' ? 'Sniper MTF+BTC' : 'High-Prob MTF'} (${p.passedCount}/6 • RSI ${p.rsi14.toFixed(1)} • ADX ${p.adx14.toFixed(1)} • Vol ${p.volumeRatio.toFixed(2)}x • R:R ${rrRatio})`,
+                smcReason: `${tier === 'SNIPER' ? 'Sniper MTF+BTC' : 'High-Prob MTF'} (${p.passedCount}/6 • RSI ${p.rsi14.toFixed(1)} • ADX ${p.adx14.toFixed(1)} • Vol ${p.volumeRatio.toFixed(2)}x • R:R ${rrRatio}${pyTelemetryTag})`,
                 formattedDhakaTime: formatDhakaTime(nowMs),
                 createdAt: nowMs,
                 updatedAt: nowMs,
               };
 
-              const rank = (tier === 'SNIPER' ? 1000 : 0) + p.confidence * 10 + numericRr * 120 + p.volumeRatio * 20;
+              const rank = (tier === 'SNIPER' ? 1000 : 0) + resolvedConfidence * 10 + numericRr * 120 + p.volumeRatio * 20;
               if (!bestForSymbol || rank > bestForSymbol.rank) {
                 bestForSymbol = { sig, rank };
               }

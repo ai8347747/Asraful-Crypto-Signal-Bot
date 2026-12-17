@@ -338,20 +338,33 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {slHitSignals.length > 1 && (
-            <select
-              value={activeSignal.id}
-              onChange={(e) => onSelectSignalId(e.target.value)}
-              aria-label="Select Failed Signal"
-              className="px-2.5 py-1.5 rounded-xl bg-[#070B14] border border-slate-700/80 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-400"
-            >
-              {slHitSignals.map((sig) => (
-                <option key={sig.id} value={sig.id}>
-                  {sig.symbol.replace(/USDT$/, '/USDT')} {sig.direction} ({(sig.timeframe || '15m').toUpperCase()})
-                </option>
-              ))}
-            </select>
-          )}
+          {(() => {
+            const seenKeys = new Set<string>();
+            const dedupedSlSignals = slHitSignals.filter((sig) => {
+              const bucket = Math.floor((sig.createdAt || 0) / (30 * 60 * 1000));
+              const key = `${sig.symbol.toUpperCase()}_${sig.direction}_${(sig.timeframe || '15m').toUpperCase()}_${bucket}`;
+              if (sig.id !== activeSignal.id && (seenKeys.has(sig.id) || seenKeys.has(key))) {
+                return false;
+              }
+              seenKeys.add(sig.id);
+              seenKeys.add(key);
+              return true;
+            });
+            return dedupedSlSignals.length > 1 ? (
+              <select
+                value={activeSignal.id}
+                onChange={(e) => onSelectSignalId(e.target.value)}
+                aria-label="Select Failed Signal"
+                className="px-2.5 py-1.5 rounded-xl bg-[#070B14] border border-slate-700/80 text-xs font-mono text-slate-200 focus:outline-none focus:border-amber-400"
+              >
+                {dedupedSlSignals.map((sig) => (
+                  <option key={sig.id} value={sig.id}>
+                    {sig.symbol.replace(/USDT$/, '/USDT')} {sig.direction} ({(sig.timeframe || '15m').toUpperCase()}) · {formatDhakaTimestamp(sig.createdAt).shortTimeStr}
+                  </option>
+                ))}
+              </select>
+            ) : null;
+          })()}
           <button
             type="button"
             onClick={() => setRefreshNonce((n) => n + 1)}
@@ -523,11 +536,11 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
                 <div className="flex items-center gap-2">
                   <BarChart2 className="w-4 h-4 text-rose-400 shrink-0" />
                   <h4 className="text-sm font-bold text-white">
-                    Faulty Indicators Audit ({report.activeIndicatorCount} Active Indicators)
+                    Indicators Audit ({report.activeIndicatorCount} Active Indicators)
                   </h4>
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Exact indicator readings at Entry vs. SL Hit across all indicators active in your Indicators tab.
+                  Exact indicator readings at Entry vs. SL Hit with indicator-wise analysis across all active indicators.
                 </p>
               </div>
 
@@ -598,8 +611,12 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
                   <tbody className="divide-y divide-slate-800/60">
                     {visibleAuditRows.map((item) => (
                       <tr key={item.id} className="hover:bg-[#0D1526]/70 transition-colors align-top">
-                        <td className="py-3 px-3 min-w-[200px]">
-                          <div className="font-bold text-white leading-snug">{item.name}</div>
+                        <td className="py-3 px-3 min-w-[230px]">
+                          <div className="font-bold text-white leading-snug whitespace-normal break-words">
+                            {item.id === 'smc_zones'
+                              ? 'SMC Order Blocks & Fair Value Gaps (FVG)'
+                              : item.name}
+                          </div>
                           <div className="flex items-center gap-2 mt-1 flex-wrap font-mono text-[10px]">
                             <span className="text-slate-500">{item.category}</span>
                             <span
@@ -642,8 +659,27 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
                           </div>
                         </td>
 
-                        <td className="py-3 px-3 text-[11px] text-slate-300 leading-relaxed min-w-[220px]">
-                          {item.auditReason}
+                        <td className="py-3 px-3 text-[11px] text-slate-300 leading-relaxed min-w-[300px]">
+                          <div className="rounded-lg bg-[#0B111E] border border-slate-800/80 p-2.5 space-y-1.5">
+                            <div className="leading-relaxed">
+                              <span className="font-bold text-sky-300 mr-1.5">কী ঘটেছিল:</span>
+                              <span className="text-slate-200">
+                                {item.breakdown?.whatHappened || item.auditReason}
+                              </span>
+                            </div>
+                            {item.breakdown?.whyHappened && (
+                              <div className="leading-relaxed">
+                                <span className="font-bold text-amber-300 mr-1.5">কেন এমন হলো:</span>
+                                <span className="text-slate-300">{item.breakdown.whyHappened}</span>
+                              </div>
+                            )}
+                            {item.breakdown?.actionFix && (
+                              <div className="leading-relaxed pt-1 border-t border-slate-800/70">
+                                <span className="font-bold text-emerald-300 mr-1.5">এখন কী করা উচিত:</span>
+                                <span className="text-emerald-200/90">{item.breakdown.actionFix}</span>
+                              </div>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

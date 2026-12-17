@@ -6,6 +6,12 @@
  */
 import { analyzeSMC } from './smcEngine';
 import { detectHighBetaProfile } from './highBetaWeighting';
+import {
+  evaluateClimaxExhaustionGate,
+  evaluateMarketBreadthConflict,
+  getGlobalMarketBreadthSnapshot,
+  type ClimaxExhaustionGateResult,
+} from './proIndicators';
 
 export interface TechnicalCandle {
   time: number;
@@ -290,6 +296,8 @@ export interface TechnicalConfluenceReport {
   pillars: TechnicalPillarCheck[];
   // Full 18-Module Math-Based Technical, SMC & Session Suite
   advancedTech: AdvancedTechnicalSuite;
+  climaxExhaustion?: ClimaxExhaustionGateResult;
+  marketBreadthBullPct?: number | null;
 }
 
 export const MIN_CLOSED_CANDLES = 200;
@@ -485,11 +493,13 @@ export function validateHardTechnicalGate(
           failures.push('HTF 4H Trend is BULL (blocks Sniper SHORT)');
         }
       }
-      if (dir === 'LONG' && adv.supertrend.direction !== 'BULLISH') {
-        failures.push('Supertrend(10,3) is BEARISH (blocks Sniper LONG)');
-      } else if (dir === 'SHORT' && adv.supertrend.direction !== 'BEARISH') {
-        failures.push('Supertrend(10,3) is BULLISH (blocks Sniper SHORT)');
-      }
+    }
+
+    // Rule 1: Strictly enforce Supertrend alignment across ALL tiers (SNIPER & HIGH_PROBABILITY)
+    if (dir === 'LONG' && adv.supertrend.direction !== 'BULLISH') {
+      failures.push('NO_TRADE / VETOED: Supertrend(10,3) is BEARISH (blocks LONG)');
+    } else if (dir === 'SHORT' && adv.supertrend.direction !== 'BEARISH') {
+      failures.push('NO_TRADE / VETOED: Supertrend(10,3) is BULLISH (blocks SHORT)');
     }
 
     if (adv.ttmSqueeze.state === 'SQUEEZE_ON') {
@@ -502,21 +512,37 @@ export function validateHardTechnicalGate(
       failures.push(`Opposing Bullish ${adv.divergence.source} Divergence Detected`);
     }
 
-    // BTC Correlation Guard on Altcoins (blocks during sharp BTC dump/pump)
+    // Rule 1: BTC Correlation Guard (blocks ALL LONGs on DUMP/BTC_BEAR and altcoin SHORTs on PUMP/BTC_BULL)
     const isBtcPumpSurge =
       adv.btcGuard.regime === 'BTC_PUMP' ||
+      adv.btcGuard.regime === 'BTC_BULL' ||
       /PUMP SURGE/i.test(adv.btcGuard.label) ||
       adv.btcGuard.blocksAltShort;
     const isBtcDumpSurge =
       adv.btcGuard.regime === 'BTC_DUMP' ||
+      adv.btcGuard.regime === 'BTC_BEAR' ||
       /DUMP/i.test(adv.btcGuard.label) ||
       adv.btcGuard.blocksAltLong;
 
-    if (!adv.btcGuard.isBtcPair && dir === 'LONG' && isBtcDumpSurge) {
-      failures.push(`BTC Correlation Guard Blocked Altcoin LONG (${adv.btcGuard.label})`);
+    if (dir === 'LONG' && isBtcDumpSurge) {
+      failures.push(`NO_TRADE / VETOED: BTC Guard ${adv.btcGuard.label} blocks LONG`);
     } else if (!adv.btcGuard.isBtcPair && dir === 'SHORT' && isBtcPumpSurge) {
-      failures.push(`BTC Correlation Guard Blocked Altcoin SHORT (${adv.btcGuard.label})`);
+      failures.push(`NO_TRADE / VETOED: BTC Correlation & Dominance Guard blocks Altcoin SHORT (${adv.btcGuard.label})`);
     }
+  }
+
+  // Rule 2: Market Breadth Conflict Guard (>=70% Bull blocks SHORT, >=70% Bear blocks LONG)
+  const breadthConflict = evaluateMarketBreadthConflict({
+    direction: dir,
+    bullPct: report.marketBreadthBullPct ?? adv?.altBreadth?.altBreadthPct ?? null,
+  });
+  if (breadthConflict.blocked && breadthConflict.reason) {
+    failures.push(breadthConflict.reason);
+  }
+
+  // Rule 3: Climax Exhaustion Veto (RSI/WR/CCI/MFI/StochRSI %K + >=2.0x climax volume)
+  if (report.climaxExhaustion?.blocked && (report.direction === dir || report.direction === 'WAIT')) {
+    failures.push(report.climaxExhaustion.reason || 'CLIMAX_EXHAUSTION_BLOCKED');
   }
 
   if (failures.length > 0) {
@@ -2129,9 +2155,9 @@ export function evaluateSpotPerpBasis(params: {
   if (basisPct >= 0.15) {
     regime = 'OVERHEATED_CONTANGO';
     detail = `Overheated Perp Premium (+${basisPct.toFixed(3)}%${sourceTag}) — Long crowding caution`;
-  } else if (basisPct <= -0.04) {
+  } else if (basisPct < -0.05) {
     regime = 'BACKWARDATION';
-    detail = `Discount / Backwardation (${basisPct.toFixed(3)}%${sourceTag} — Short Squeeze Fuel)`;
+    detail = `Negative Spot-Perp Basis (${basisPct.toFixed(3)}% < -0.05% Backwardation${sourceTag}) — BEARISH / WARNING for LONG trades`;
   } else if (basisPct >= 0.01) {
     regime = 'SPOT_PREMIUM';
     detail = `Healthy Spot-Backed Basis (+${basisPct.toFixed(3)}%${sourceTag})`;
@@ -2921,7 +2947,30 @@ export function evaluatePureTechnicalConfluence(params: {
     closed,
   });
   const chandelier = calculateChandelierExit(closed, 22, 3.0);
-  const altBreadth = evaluateAltcoinBreadthGuard(altBreadthPct, mcapChange24hPct);
+  const resolvedBreadthSnap = getGlobalMarketBreadthSnapshot();
+  const effectiveAltBreadthPct =
+    typeof altBreadthPct === 'number' && Number.isFinite(altBreadthPct)
+      ? altBreadthPct
+      : resolvedBreadthSnap?.bullPct ?? null;
+  const effectiveAltBearPct =
+    typeof altBreadthPct === 'number' && Number.isFinite(altBreadthPct)
+      ? null
+      : resolvedBreadthSnap?.bearPct ?? null;
+  const altBreadth = evaluateAltcoinBreadthGuard(effectiveAltBreadthPct, mcapChange24hPct);
+
+  const candlesForProCheck = [...closed, closed[closed.length - 1]];
+  const climaxLong = evaluateClimaxExhaustionGate({
+    direction: 'LONG',
+    candles: candlesForProCheck,
+    rsi14,
+    volumeRatio,
+  });
+  const climaxShort = evaluateClimaxExhaustionGate({
+    direction: 'SHORT',
+    candles: candlesForProCheck,
+    rsi14,
+    volumeRatio,
+  });
 
   // Core 6-pillar vote count (supports EMA crossover, trend continuation, and oversold bounce / resistance rejection)
   const bullMatches = [
@@ -3145,18 +3194,20 @@ export function evaluatePureTechnicalConfluence(params: {
   const candleFollowThroughLong = lastCandle.close > lastCandle.open && upperWickRatio <= 0.6;
   const candleFollowThroughShort = lastCandle.close < lastCandle.open && lowerWickRatio <= 0.6;
 
+  const isBtcDumpHardBlock =
+    btcGuard.regime === 'BTC_DUMP' ||
+    /DUMP\s*BLOCK/i.test(btcGuard.label) ||
+    btcGuard.blocksAltLong;
   const isBtcBearSoftBlock =
-    !btcGuard.isBtcPair &&
-    (btcGuard.blocksAltLong ||
-      btcGuard.regime === 'BTC_DUMP' ||
-      /DUMP/i.test(btcGuard.label) ||
-      (btcGuard.regime === 'BTC_BEAR' && (btcGuard.btc15mChangePct ?? 0) <= -0.45));
+    isBtcDumpHardBlock ||
+    (!btcGuard.isBtcPair &&
+      (/DUMP/i.test(btcGuard.label) || btcGuard.regime === 'BTC_BEAR'));
   const isBtcBullSoftBlock =
     !btcGuard.isBtcPair &&
     (btcGuard.blocksAltShort ||
       btcGuard.regime === 'BTC_PUMP' ||
-      /PUMP SURGE/i.test(btcGuard.label) ||
-      (btcGuard.regime === 'BTC_BULL' && (btcGuard.btc15mChangePct ?? 0) >= 0.45));
+      btcGuard.regime === 'BTC_BULL' ||
+      /PUMP SURGE/i.test(btcGuard.label));
 
   // Evaluate Tiered Qualification independently for BOTH LONG and SHORT (Sniper 75%+ vs High-Probability 66%+)
   interface TierEvalResult {
@@ -3169,6 +3220,22 @@ export function evaluatePureTechnicalConfluence(params: {
   const evaluateTierForDir = (dir: 'LONG' | 'SHORT'): { pass: TierEvalResult | null; reason?: string; squeezeBlocked?: boolean } => {
     const coreCnt = dir === 'LONG' ? bullPassed : bearPassed;
     const score = dir === 'LONG' ? bullProScore : bearProScore;
+
+    // Rule 2: Market Breadth Conflict Guard (>=70% Bull blocks SHORT, >=70% Bear blocks LONG)
+    const breadthGuard = evaluateMarketBreadthConflict({
+      direction: dir,
+      bullPct: effectiveAltBreadthPct,
+      bearPct: effectiveAltBearPct,
+    });
+    if (breadthGuard.blocked) {
+      return { pass: null, reason: breadthGuard.reason || `Market Breadth blocks ${dir}` };
+    }
+
+    // Rule 3: Climax Exhaustion Veto (RSI/WR/CCI/MFI/StochRSI %K + >=2.0x climax volume)
+    const climaxGate = dir === 'SHORT' ? climaxShort : climaxLong;
+    if (climaxGate.blocked) {
+      return { pass: null, reason: climaxGate.reason || 'CLIMAX_EXHAUSTION_BLOCKED' };
+    }
 
     if (entropyPct > MAX_ALLOWED_ENTROPY_PCT) {
       return { pass: null, reason: `High-Entropy Noise Blocked (Entropy ${entropyPct.toFixed(1)}% > ${MAX_ALLOWED_ENTROPY_PCT}%)` };
@@ -3194,17 +3261,17 @@ export function evaluatePureTechnicalConfluence(params: {
     if (dir === 'LONG' && rsi14 > 74) {
       return { pass: null, reason: `RSI(14) ${rsi14.toFixed(1)} > 74 Extreme Overbought Blocked LONG` };
     }
-    if (dir === 'SHORT' && rsi14 < MIN_RSI_SHORT_STANDARD && !oversoldShortConfirmed) {
+    if (dir === 'SHORT' && rsi14 < MIN_RSI_SHORT_STANDARD && (!oversoldShortConfirmed || climaxShort.flagCount >= 2)) {
       return { pass: null, reason: `RSI(14) ${rsi14.toFixed(1)} < ${MIN_RSI_SHORT_STANDARD} Oversold Blocked SHORT` };
     }
     if (dir === 'SHORT' && btcPumpShortSqueezeTrap) {
       return { pass: null, reason: 'Short-Squeeze Trap Blocked — BTC PUMP SURGE with negative funding/basis or rising OI', squeezeBlocked: true };
     }
     if (dir === 'LONG' && isBtcBearSoftBlock) {
-      return { pass: null, reason: `BTC Correlation Guard Active — Altcoin LONG blocked (${btcGuard.detail})` };
+      return { pass: null, reason: `NO_TRADE / VETOED: BTC Guard ${btcGuard.label} — LONG signals vetoed (${btcGuard.detail})` };
     }
     if (dir === 'SHORT' && isBtcBullSoftBlock) {
-      return { pass: null, reason: `BTC Correlation Guard Active — Altcoin SHORT blocked (${btcGuard.detail})` };
+      return { pass: null, reason: `NO_TRADE / VETOED: BTC Correlation & Dominance Guard — Altcoin SHORT blocked (${btcGuard.detail})` };
     }
     if (dir === 'LONG' && divergence.type === 'BEARISH_DIV') {
       return { pass: null, reason: `Opposing Bearish ${divergence.source} Divergence Blocked LONG` };
@@ -3219,6 +3286,17 @@ export function evaluatePureTechnicalConfluence(params: {
       return { pass: null, reason: orderflowBlockReason || 'Orderflow Delta Divergence Blocked SHORT' };
     }
 
+    // Rule 1: Enforce Supertrend alignment across ALL tiers (SNIPER & HIGH_PROBABILITY)
+    const supertrendAligned =
+      (dir === 'LONG' && supertrend.direction === 'BULLISH') ||
+      (dir === 'SHORT' && supertrend.direction === 'BEARISH');
+    if (!supertrendAligned) {
+      return {
+        pass: null,
+        reason: `NO_TRADE / VETOED: Supertrend(10,3) is ${supertrend.direction} (blocks ${dir})`,
+      };
+    }
+
     // Tier 1: SNIPER (75%+ confidence, >= 5/6 pillars, MTF aligned + Supertrend aligned)
     const htfHasBias = htfAlignment.tf1hBias !== 'UNAVAILABLE' || htfAlignment.tf4hBias !== 'UNAVAILABLE';
     const htfSniperAligned = !htfHasBias || (
@@ -3226,9 +3304,6 @@ export function evaluatePureTechnicalConfluence(params: {
         ? htfAlignment.tf1hBias !== 'BEAR' && htfAlignment.tf4hBias !== 'BEAR' && (htfAlignment.tf1hBias === 'BULL' || htfAlignment.tf4hBias === 'BULL')
         : htfAlignment.tf1hBias !== 'BULL' && htfAlignment.tf4hBias !== 'BULL' && (htfAlignment.tf1hBias === 'BEAR' || htfAlignment.tf4hBias === 'BEAR')
     );
-    const supertrendAligned =
-      (dir === 'LONG' && supertrend.direction === 'BULLISH') ||
-      (dir === 'SHORT' && supertrend.direction === 'BEARISH');
     const diAligned =
       (dir === 'LONG' && diPlus14 > diMinus14) ||
       (dir === 'SHORT' && diMinus14 > diPlus14);
@@ -3337,6 +3412,8 @@ export function evaluatePureTechnicalConfluence(params: {
       : 'SHORT';
 
   // Determine exact setup status: CONFIRMED BREAKDOWN / CONFIRMED BREAKOUT / CONFIRMED RETEST vs WAIT FOR RETEST / CLOSE
+  // Ichimoku Breakout Rule: Never label CONFIRMED BREAKOUT if Ichimoku is Inside Cloud or Below Cloud (strictly require Above Cloud).
+  const isIchimokuAboveCloud = ichimoku.position === 'ABOVE_CLOUD';
   let setupStatus: 'CONFIRMED BREAKDOWN' | 'CONFIRMED BREAKOUT' | 'CONFIRMED RETEST' | 'WAIT FOR RETEST / CLOSE' =
     'WAIT FOR RETEST / CLOSE';
   let setupStatusReason = 'Awaiting confirmed closed breakout/breakdown or high-prob volume candle';
@@ -3356,10 +3433,19 @@ export function evaluatePureTechnicalConfluence(params: {
     structure.bias === 'LONG' &&
     !lowVolumeWarning &&
     volumeRatio >= MIN_SIGNAL_VOLUME_RATIO &&
-    supertrend.direction === 'BULLISH'
+    supertrend.direction === 'BULLISH' &&
+    isIchimokuAboveCloud
   ) {
     setupStatus = 'CONFIRMED BREAKOUT';
-    setupStatusReason = `${timeframe.toUpperCase()} body closed above breakout structure (${volumeRatio.toFixed(2)}x Vol)`;
+    setupStatusReason = `${timeframe.toUpperCase()} body closed above breakout structure & Ichimoku Cloud (${volumeRatio.toFixed(2)}x Vol)`;
+  } else if (
+    targetDir === 'LONG' &&
+    structure.confirmed &&
+    structure.bias === 'LONG' &&
+    !isIchimokuAboveCloud
+  ) {
+    setupStatus = qualified ? 'CONFIRMED RETEST' : 'WAIT FOR RETEST / CLOSE';
+    setupStatusReason = `Ichimoku ${ichimoku.position === 'INSIDE_CLOUD' ? 'Inside Cloud' : 'Below Cloud'} — breakout unconfirmed until Above Cloud`;
   } else if (qualified) {
     setupStatus = 'CONFIRMED RETEST';
     setupStatusReason = `${timeframe.toUpperCase()} ${signalTier === 'SNIPER' ? 'Sniper MTF' : 'High-Prob Vol'} confirmed entry (${volumeRatio.toFixed(2)}x Vol)`;
@@ -3621,8 +3707,8 @@ export function evaluatePureTechnicalConfluence(params: {
           : 'neutral',
       passed: !(
         !btcGuard.isBtcPair &&
-        targetDir === 'LONG' &&
-        btcGuard.blocksAltLong
+        ((targetDir === 'LONG' && (btcGuard.blocksAltLong || btcGuard.regime === 'BTC_BEAR' || btcGuard.regime === 'BTC_DUMP')) ||
+          (targetDir === 'SHORT' && (btcGuard.blocksAltShort || btcGuard.regime === 'BTC_BULL' || btcGuard.regime === 'BTC_PUMP')))
       ),
       badge: btcGuard.label,
       reading: `${btcGuard.isBtcPair ? 'BTC Benchmark' : `Alt Guard: ${btcGuard.label}`}${btcGuard.btc15mChangePct !== null ? ` • 15m ${btcGuard.btc15mChangePct >= 0 ? '+' : ''}${btcGuard.btc15mChangePct.toFixed(2)}%` : ''}${btcGuard.btc1hChangePct !== null ? ` • 1h ${btcGuard.btc1hChangePct >= 0 ? '+' : ''}${btcGuard.btc1hChangePct.toFixed(2)}%` : ''}${btcGuard.btcDominancePct !== null ? ` • BTC.D ${btcGuard.btcDominancePct.toFixed(1)}%` : ''}`,
@@ -3705,15 +3791,25 @@ export function evaluatePureTechnicalConfluence(params: {
       status:
         basis.regime === 'OVERHEATED_CONTANGO'
           ? 'blocked'
-          : basis.regime === 'SPOT_PREMIUM' || basis.regime === 'BACKWARDATION'
+          : basis.regime === 'BACKWARDATION'
+          ? targetDir === 'LONG'
+            ? 'blocked'
+            : 'bearish'
+          : basis.regime === 'SPOT_PREMIUM'
           ? 'bullish'
           : 'neutral',
-      passed: !(targetDir === 'LONG' && basis.regime === 'OVERHEATED_CONTANGO'),
+      passed: !(
+        targetDir === 'LONG' &&
+        (basis.regime === 'OVERHEATED_CONTANGO' || basis.regime === 'BACKWARDATION')
+      ),
       badge:
         basis.basisPct !== null
           ? `${basis.basisPct >= 0 ? '+' : ''}${basis.basisPct.toFixed(3)}%`
           : 'PENDING',
-      reading: basis.regime.replace('_', ' '),
+      reading:
+        basis.regime === 'BACKWARDATION'
+          ? 'BACKWARDATION (BEARISH/WARN LONG)'
+          : basis.regime.replace('_', ' '),
       detail: basis.detail,
     },
     {
@@ -3755,7 +3851,11 @@ export function evaluatePureTechnicalConfluence(params: {
           : altBreadth.regime === 'ALT_BREADTH_BEAR'
           ? 'bearish'
           : 'neutral',
-      passed: true,
+      passed: !evaluateMarketBreadthConflict({
+        direction: targetDir === 'WAIT' ? 'LONG' : targetDir,
+        bullPct: effectiveAltBreadthPct,
+        bearPct: effectiveAltBearPct,
+      }).blocked,
       badge: altBreadth.altBreadthPct !== null ? `${altBreadth.altBreadthPct.toFixed(0)}%` : 'SYNC',
       reading: altBreadth.regime.replace(/_/g, ' '),
       detail: altBreadth.detail,
@@ -3933,6 +4033,11 @@ export function evaluatePureTechnicalConfluence(params: {
     orderflowSummaryLine,
     pillars,
     advancedTech,
+    climaxExhaustion:
+      targetDir === 'SHORT'
+        ? climaxShort
+        : climaxLong,
+    marketBreadthBullPct: effectiveAltBreadthPct,
   };
 }
 

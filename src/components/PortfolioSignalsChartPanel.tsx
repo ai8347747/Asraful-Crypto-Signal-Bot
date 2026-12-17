@@ -16,10 +16,19 @@ import {
 } from 'lucide-react';
 import { CentralSignalRecord, formatDhakaTimestamp, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
-import { getCanonicalBstDayBounds } from '../services/globalPortfolioSync';
+import {
+  partitionTodayPortfolioSignals,
+  TodayPortfolioClassification,
+} from '../services/globalPortfolioSync';
 import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
 
-export type PortfolioFilterMode = 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'entry_hit';
+export type PortfolioFilterMode =
+  | 'all'
+  | 'today_all'
+  | 'today_gainers_10'
+  | 'today_loss'
+  | 'today_pending'
+  | 'entry_hit';
 
 export interface PortfolioSignalsChartPanelProps {
   signals: CentralSignalRecord[];
@@ -512,56 +521,43 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     });
   }, [signals, wsPrices, livePrices, discoveredPriceMap, extremesMap]);
 
-  // Classify today's signals using canonical BST (UTC+6) day boundary so Web Preview & Android APK match 100%
+  const mergedLivePrices = useMemo(
+    () => ({ ...livePrices, ...wsPrices }),
+    [livePrices, wsPrices]
+  );
+
+  // Classify today's signals using the exact shared helper from globalPortfolioSync
+  // so Home Summary card numbers and Portfolio filtered lists always match 100%.
   const filterStats = useMemo(() => {
-    const { dayStartMs: todayStart } = getCanonicalBstDayBounds();
-    const todaySignals: CentralSignalRecord[] = [];
-    const todayGainers10: CentralSignalRecord[] = [];
-    const todayLoss: CentralSignalRecord[] = [];
+    const partition = partitionTodayPortfolioSignals(signals, {
+      livePrices: mergedLivePrices,
+      discoveredPriceMap,
+    });
     const entryHitSignals: CentralSignalRecord[] = [];
 
     for (const sig of signals) {
-      const sym = sig.symbol.toUpperCase();
-      const entry = sig.entryPrice || sig.entry || 1;
-      const livePrice =
-        wsPrices[sym] ||
-        livePrices[sym] ||
-        discoveredPriceMap[sym] ||
-        sig.livePriceAtSignal ||
-        entry;
-      const isLong = sig.direction === 'LONG';
-      const leverage = sig.recommendedLeverage || 10;
-      const trackedExtreme = extremesMap[sym];
-      const highSinceSignal = Math.max(entry, sig.livePriceAtSignal || entry, livePrice, trackedExtreme?.high || livePrice);
-      const lowSinceSignal = Math.min(entry, sig.livePriceAtSignal || entry, livePrice, trackedExtreme?.low || livePrice);
-      const spotDeltaRatio = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-      const roiPct = spotDeltaRatio * leverage * 100;
-      const anyTpHit = sig.signalStatus === 'TP HIT' || (sig.tpTargets || []).some((t) => Boolean(t.hit));
-      const slHit =
-        sig.signalStatus === 'SL HIT' ||
-        (!anyTpHit && !sig.slTrailedToBreakeven && (isLong ? lowSinceSignal <= sig.stopLoss : highSinceSignal >= sig.stopLoss));
-
-      if (entryHitMap[sig.id] || anyTpHit || slHit) {
+      const info = partition.classifications[sig.id];
+      const anyTpHit = Boolean(info?.tp10Hit) || (sig.tpTargets || []).some((t) => Boolean(t.hit));
+      if (entryHitMap[sig.id] || anyTpHit || info?.slHit) {
         entryHitSignals.push(sig);
-      }
-
-      if ((sig.createdAt || 0) < todayStart) continue;
-      todaySignals.push(sig);
-
-      if (roiPct >= 10 || anyTpHit) {
-        todayGainers10.push(sig);
-      } else if (!anyTpHit && !sig.slTrailedToBreakeven && (roiPct < 0 || slHit)) {
-        todayLoss.push(sig);
       }
     }
 
-    return { todaySignals, todayGainers10, todayLoss, entryHitSignals };
-  }, [signals, wsPrices, livePrices, discoveredPriceMap, extremesMap, entryHitMap]);
+    return {
+      todaySignals: partition.todaySignals,
+      todayGainers10: partition.gainers10,
+      todayLoss: partition.lossCoins,
+      todayPending: partition.pendingCoins,
+      classifications: partition.classifications as Record<string, TodayPortfolioClassification>,
+      entryHitSignals,
+    };
+  }, [signals, mergedLivePrices, discoveredPriceMap, entryHitMap]);
 
   const filteredSignals = useMemo(() => {
     if (currentFilter === 'today_all') return filterStats.todaySignals;
     if (currentFilter === 'today_gainers_10') return filterStats.todayGainers10;
     if (currentFilter === 'today_loss') return filterStats.todayLoss;
+    if (currentFilter === 'today_pending') return filterStats.todayPending;
     if (currentFilter === 'entry_hit') return filterStats.entryHitSignals;
     return signals;
   }, [currentFilter, signals, filterStats]);
@@ -845,6 +841,17 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
         >
           Loss Coins Today ({filterStats.todayLoss.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setFilter('today_pending')}
+          className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer border ${
+            currentFilter === 'today_pending'
+              ? 'bg-amber-500/20 text-amber-300 border-amber-400/50'
+              : 'bg-[#0B111E] text-amber-400/80 hover:text-amber-300 border-slate-800'
+          }`}
+        >
+          Pending Today ({filterStats.todayPending.length})
+        </button>
       </div>
 
       {/* 3. Empty State if no signals generated yet or filter empty */}
@@ -881,7 +888,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               : currentFilter === 'today_gainers_10'
               ? 'No Coins Reached 10%+ ROI Today'
               : currentFilter === 'today_loss'
-              ? 'No Loss Coins Today'
+              ? 'No Closed / SL Loss Coins Today'
+              : currentFilter === 'today_pending'
+              ? 'No Pending Signals Today'
               : 'No Coins Added Today'}
           </h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
@@ -960,12 +969,17 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const slRoiPct =
               entry > 0 ? -Math.abs(((stopLoss - entry) / entry) * leverage * 100) : 0;
             const highestTpHit = tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
+            const canonicalInfo = filterStats.classifications[sig.id];
+            const normalizedStatus = String(sig.signalStatus || '').toUpperCase().trim();
             const slHit =
-              sig.signalStatus === 'SL HIT' ||
-              (sig.signalStatus !== 'TP HIT' &&
-                !sig.slTrailedToBreakeven &&
-                highestTpHit === 0 &&
-                (isLong ? lowSinceSignal <= stopLoss : highSinceSignal >= stopLoss));
+              Boolean(canonicalInfo?.slHit) ||
+              normalizedStatus === 'SL HIT' ||
+              normalizedStatus === 'SL_HIT' ||
+              normalizedStatus === 'LOSS';
+            const isClosedNonWin =
+              !slHit &&
+              highestTpHit === 0 &&
+              Boolean(canonicalInfo?.isClosedLoss);
 
             const entryZoneStart = Math.min(entry, sig.entryStart ?? entry * 0.9985);
             const entryZoneEnd = Math.max(entry, sig.entryEnd ?? entry * 1.0015);
@@ -976,7 +990,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 trackedExtreme.low <= entryZoneEnd &&
                 trackedExtreme.high >= entryZoneStart);
 
-            const entryHit = Boolean(storedEntryHit) || highestTpHit > 0 || slHit || liveTouchedEntry;
+            const entryHit = Boolean(storedEntryHit) || highestTpHit > 0 || slHit || isClosedNonWin || liveTouchedEntry;
             const entryHitAt = storedEntryHit?.hitAt ?? (entryHit ? sig.createdAt || nowMs : null);
             const entryHitPrice = storedEntryHit?.hitPrice ?? (entryHit ? sig.livePriceAtSignal || entry : null);
             const entryHitTimeFmt = entryHitAt ? formatEntryHitTimeBst(entryHitAt) : null;
@@ -986,19 +1000,24 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
 
             const statusLabel = slHit
               ? 'SL HIT'
+              : isClosedNonWin
+              ? normalizedStatus === 'EXPIRED'
+                ? 'EXPIRED'
+                : 'CLOSED'
               : highestTpHit > 0
               ? `TP${highestTpHit} HIT`
               : entryHit
               ? 'ENTRY HIT'
               : 'WAITING ENTRY';
 
-            const statusBadgeClass = slHit
-              ? 'bg-rose-950/70 border-rose-500/50 text-rose-400'
-              : highestTpHit > 0
-              ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-400'
-              : entryHit
-              ? 'bg-emerald-950/65 border-emerald-400/55 text-emerald-300'
-              : 'bg-amber-950/50 border-amber-500/45 text-amber-300';
+            const statusBadgeClass =
+              slHit || isClosedNonWin
+                ? 'bg-rose-950/70 border-rose-500/50 text-rose-400'
+                : highestTpHit > 0
+                ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-400'
+                : entryHit
+                ? 'bg-emerald-950/65 border-emerald-400/55 text-emerald-300'
+                : 'bg-amber-950/50 border-amber-500/45 text-amber-300';
 
             const periodStr = formatDuration(nowMs - (sig.createdAt || nowMs));
             const isChartOpen = chartSignalId === sig.id;

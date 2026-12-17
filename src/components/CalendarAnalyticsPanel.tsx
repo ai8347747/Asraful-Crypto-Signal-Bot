@@ -331,43 +331,48 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
   return (
     <div className="space-y-6 pb-28 text-slate-100 font-sans">
-      {/* 1. Header & Sub-Navigation Pills */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+      {/* 1. Header & Sub-Navigation Tabs */}
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 sm:gap-4">
         <h1 className="text-2xl sm:text-3xl font-black text-white tracking-tight">Analytics</h1>
-        <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-[#111726] border border-slate-800 overflow-x-auto max-w-full">
-          <button
-            type="button"
-            onClick={() => setSubTab('calendar')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-              subTab === 'calendar'
-                ? 'bg-sky-600 text-white shadow-md'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Calendar View
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('insights')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-              subTab === 'insights'
-                ? 'bg-sky-600 text-white shadow-md'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Analytics Insights
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('heatmap')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-              subTab === 'heatmap'
-                ? 'bg-sky-600 text-white shadow-md'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Win Rate Heatmap
-          </button>
+        <div className="w-full sm:w-auto overflow-x-auto scrollbar-none">
+          <div className="inline-flex sm:flex items-center gap-1 p-1 rounded-2xl bg-[#111726] border border-slate-800 min-w-full sm:min-w-0">
+            <button
+              type="button"
+              onClick={() => setSubTab('calendar')}
+              className={`flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 text-center ${
+                subTab === 'calendar'
+                  ? 'bg-sky-600 text-white shadow-md'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <span className="sm:hidden">Calendar</span>
+              <span className="hidden sm:inline">Calendar View</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('insights')}
+              className={`flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 text-center ${
+                subTab === 'insights'
+                  ? 'bg-sky-600 text-white shadow-md'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <span className="sm:hidden">Insights</span>
+              <span className="hidden sm:inline">Analytics Insights</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('heatmap')}
+              className={`flex-1 sm:flex-initial px-3 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 text-center ${
+                subTab === 'heatmap'
+                  ? 'bg-sky-600 text-white shadow-md'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <span className="sm:hidden">Heatmap</span>
+              <span className="hidden sm:inline">Win Rate Heatmap</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -477,19 +482,19 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
           </div>
 
           {/* 4. Calendar Grid */}
-          <div className="bg-[#0D121D] border border-slate-800/90 rounded-3xl p-4 sm:p-6 shadow-2xl space-y-4">
+          <div className="bg-[#0D121D] border border-slate-800/90 rounded-3xl p-2.5 sm:p-6 shadow-2xl space-y-3 sm:space-y-4">
             {/* Weekdays header */}
-            <div className="grid grid-cols-7 gap-2 text-center text-xs font-bold text-slate-400 pb-2 border-b border-slate-800/60">
+            <div className="grid grid-cols-7 gap-1 sm:gap-2 text-center text-[11px] sm:text-xs font-bold text-slate-400 pb-2 border-b border-slate-800/60">
               {WEEKDAYS.map((w) => (
                 <div key={w}>{w}</div>
               ))}
             </div>
 
             {/* Days grid */}
-            <div className="grid grid-cols-7 gap-2">
+            <div className="grid grid-cols-7 gap-1 sm:gap-2">
               {/* Empty padding for first day offset */}
               {Array.from({ length: firstDayOfWeek }).map((_, i) => (
-                <div key={`pad_${i}`} className="h-20 sm:h-24 opacity-25 rounded-2xl bg-[#111722]/40" />
+                <div key={`pad_${i}`} className="h-14 sm:h-24 opacity-25 rounded-xl sm:rounded-2xl bg-[#111722]/40" />
               ))}
 
               {Array.from({ length: daysInMonth }).map((_, i) => {
@@ -508,7 +513,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                       userPickedDateRef.current = true;
                       setSelectedDay(dayNum);
                     }}
-                    className={`h-20 sm:h-24 rounded-2xl p-2 flex flex-col justify-between transition-all cursor-pointer text-left ${
+                    className={`h-14 sm:h-24 rounded-xl sm:rounded-2xl p-1 sm:p-2 overflow-hidden flex flex-col justify-between transition-all cursor-pointer text-left ${
                       isSelected
                         ? 'bg-[#10202E] border-2 border-emerald-400 shadow-lg shadow-emerald-500/20'
                         : hasSignals
@@ -516,13 +521,44 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         : 'bg-[#0B0E17] border border-slate-900 opacity-60'
                     }`}
                   >
-                    <div className="flex items-center justify-between w-full gap-1">
-                      <span className={`text-xs font-black ${isSelected ? 'text-emerald-400' : 'text-slate-200'}`}>
+                    {/* Mobile Compact Cell Layout: Date + Single Clean Badge/Dot Only (Zero Overflow) */}
+                    <div className="flex sm:hidden flex-col items-center justify-between w-full h-full py-0.5">
+                      <span
+                        className={`text-[11px] font-black leading-none tabular-nums ${
+                          isSelected ? 'text-emerald-400' : hasSignals ? 'text-slate-100' : 'text-slate-600'
+                        }`}
+                      >
+                        {dayNum}
+                      </span>
+                      {hasSignals ? (
+                        <span
+                          className={`px-1 py-0.5 rounded text-[9px] font-extrabold leading-none tabular-nums max-w-full truncate ${
+                            dayWr === null
+                              ? 'bg-sky-500/20 text-sky-300'
+                              : dayWr >= 50
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {dayWr !== null ? `${dayWr}%` : `${stats.items.length}s`}
+                        </span>
+                      ) : (
+                        <span className="h-3" aria-hidden="true" />
+                      )}
+                    </div>
+
+                    {/* Desktop / Tablet Cell Layout */}
+                    <div className="hidden sm:flex items-center justify-between w-full gap-1">
+                      <span
+                        className={`text-xs font-black tabular-nums ${
+                          isSelected ? 'text-emerald-400' : hasSignals ? 'text-slate-200' : 'text-slate-600'
+                        }`}
+                      >
                         {dayNum}
                       </span>
                       {hasSignals && (
                         <span
-                          className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border ${
+                          className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border tabular-nums ${
                             dayWr === null
                               ? 'text-slate-300 bg-slate-800/70 border-slate-700'
                               : dayWr >= 50
@@ -535,19 +571,17 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                       )}
                     </div>
 
-                    {hasSignals ? (
-                      <div className="space-y-1">
-                        <div className="text-[10px] font-bold text-white flex items-center gap-1">
+                    {hasSignals && (
+                      <div className="hidden sm:block space-y-1">
+                        <div className="text-[10px] font-bold text-white flex items-center gap-1 tabular-nums">
                           <Zap className="w-3 h-3 text-sky-400 shrink-0" />
                           <span>{stats.items.length} Sig</span>
                         </div>
-                        <div className="flex items-center gap-2 text-[9px] font-mono">
+                        <div className="flex items-center gap-2 text-[9px] font-mono tabular-nums">
                           <span className="text-emerald-400">● {stats.wins}</span>
                           <span className="text-rose-400">● {stats.losses}</span>
                         </div>
                       </div>
-                    ) : (
-                      <div className="text-[10px] text-slate-600 font-mono">⚡ 0</div>
                     )}
                   </button>
                 );
@@ -556,24 +590,27 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
           </div>
 
           {/* 5. Selected Day Detailed Breakdown Panel */}
-          <div className="bg-[#0D121D] border border-slate-800/90 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5">
+          <div className="bg-[#0D121D] border border-slate-800/90 rounded-3xl p-4 sm:p-6 shadow-2xl space-y-5">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-4 border-b border-slate-800/80">
               <div>
-                <h3 className="text-lg font-black text-white">
+                <h3 className="text-base sm:text-lg font-black text-white">
                   {weekdayName}, {clampedSelectedDay} {monthName} {year}
                 </h3>
-                <p className="text-xs text-slate-400 mt-0.5 font-mono">
-                  {clampedSelectedDay} {monthName.slice(0, 3)} {year} • {selectedDayData.items.length} Signals
+                <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
+                  {clampedSelectedDay} {monthName.slice(0, 3)} {year} • Total Signals: {selectedDayData.items.length}
                 </p>
               </div>
-              <div className="flex items-center gap-2 flex-wrap font-mono text-xs">
-                <span className="px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-bold">
+              <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto font-mono text-xs tabular-nums">
+                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 font-bold text-center">
+                  Signals: {selectedDayData.items.length}
+                </span>
+                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-bold text-center">
                   Wins: {selectedWins} ({selectedWinRate.toFixed(1)}%)
                 </span>
-                <span className="px-3 py-1.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 font-bold">
+                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 font-bold text-center">
                   Loss: {selectedLosses}
                 </span>
-                <span className="px-3 py-1.5 rounded-xl bg-sky-950/60 border border-sky-500/40 text-sky-300 font-bold">
+                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-sky-950/60 border border-sky-500/40 text-sky-300 font-bold text-center">
                   Avg ROI: {selectedAvgRoi}
                 </span>
               </div>

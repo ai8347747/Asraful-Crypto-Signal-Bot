@@ -86,8 +86,17 @@ import {
   recordSignalOutcomeForIndicators,
   recordSignalTriggeredForIndicators,
 } from './utils/indicatorPerformanceStore';
+import {
+  mergeExternalHybridWeights,
+  reconcileHybridReliabilityFromSignals,
+  scheduleHybridWeightsCloudSync,
+} from './utils/hybridIndicatorReliability';
 import { fetchFreeCryptoProIntel, getCachedFreeProIntel } from './services/freeCryptoIntelApi';
-import { computeProIndicators } from './utils/proIndicators';
+import {
+  computeProIndicators,
+  evaluateClimaxExhaustionGate,
+  evaluateMarketBreadthConflict,
+} from './utils/proIndicators';
 import { evaluateFreeCryptoAgentCouncil } from './utils/freeCryptoAgentCouncil';
 import {
   ResponsiveContainer,
@@ -103,6 +112,7 @@ import {
 import { analyzeSMC, SMCZone, SMCStructureLine } from './utils/smcEngine';
 import {
   sendTelegramAlert,
+  sendStaleTradeTelegramAlert,
   formatTelegramMessage,
   formatPlainVipSignal,
   getTelegramConfigFromStorage,
@@ -255,6 +265,7 @@ import {
   subscribeGlobalPortfolioSummary,
   syncGlobalPortfolioSummaryToFirestore,
 } from './services/globalPortfolioSync';
+import { fetchSharedIndicatorWeightsFromFirestore } from './services/firestoreWeightsSync';
 import {
   getSavedPushPreferences,
   savePushVapidKey,
@@ -1279,15 +1290,47 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!firebaseAuthReady || !firebaseEmailVerified) return;
+    if (!firebaseAuthReady) return;
     let active = true;
-    void flushPendingSignalSyncs()
-      .then(() => {
-        if (active) setPendingCloudSyncCount(getPendingSignalSyncCount());
-      })
-      .catch((err) => {
-        console.warn('Pending signal flush skipped:', err instanceof Error ? err.message : err);
-      });
+
+    const hydrateSharedWeights = async () => {
+      try {
+        const res = await fetch('/api/quant/weights');
+        if (res.ok && active) {
+          const body = await res.json();
+          if (body?.weights && typeof body.weights === 'object') {
+            mergeExternalHybridWeights(body.weights);
+          }
+        }
+      } catch {
+        // ignore local python/node weights fetch failure when offline
+      }
+
+      try {
+        const remote = await fetchSharedIndicatorWeightsFromFirestore();
+        if (active && remote && Object.keys(remote).length > 0) {
+          mergeExternalHybridWeights(remote);
+        }
+      } catch (err) {
+        console.warn('Shared indicator weights fetch skipped:', err instanceof Error ? err.message : err);
+      }
+
+      if (active && firebaseEmailVerified) {
+        scheduleHybridWeightsCloudSync();
+      }
+    };
+
+    void hydrateSharedWeights();
+
+    if (firebaseEmailVerified) {
+      void flushPendingSignalSyncs()
+        .then(() => {
+          if (active) setPendingCloudSyncCount(getPendingSignalSyncCount());
+        })
+        .catch((err) => {
+          console.warn('Pending signal flush skipped:', err instanceof Error ? err.message : err);
+        });
+    }
     return () => {
       active = false;
     };
@@ -1528,6 +1571,24 @@ export default function App() {
         return { sent: false, res: { success: false, error: priceErr, messageId: undefined as number | undefined } };
       }
 
+      const rawAdvTechLine = newSignal.telemetry?.advancedTechLine || '';
+      if (
+        newSignal.direction === 'LONG' &&
+        (/BTC Guard:\s*DUMP/i.test(rawAdvTechLine) || /DUMP BLOCK/i.test(rawAdvTechLine))
+      ) {
+        const btcErr = `${newSignal.symbol} LONG vetoed — BTC Guard DUMP BLOCK active (all LONG signals blocked regardless of TA score).`;
+        setLiveScanLog((prev) => ({
+          ...prev,
+          broadcastTriggered: false,
+          lastError: btcErr,
+          broadcastSummary: `🛡️ ${btcErr}`,
+        }));
+        if (options.forceManual) {
+          setSignalCenterAlert({ type: 'error', message: btcErr });
+        }
+        return { sent: false, saved: false, res: { success: false, error: btcErr, messageId: undefined as number | undefined } };
+      }
+
       if (newSignal.telemetry && !options.bypassSecondaryTelemetry) {
         const hardCheck = validateHardTechnicalTelemetry({
           direction: newSignal.direction,
@@ -1577,12 +1638,21 @@ export default function App() {
       }
 
       const parsedAtr = newSignal.telemetry?.atr14 ? parseFloat(newSignal.telemetry.atr14) : undefined;
-      const normalizedSetupStatusForRisk =
-        options.bypassSecondaryTelemetry && effectiveSetupStatus === 'WAIT FOR RETEST / CLOSE'
-          ? newSignal.direction === 'LONG'
-            ? 'CONFIRMED BREAKOUT'
-            : 'CONFIRMED BREAKDOWN'
+      const ichimokuNotAboveCloud =
+        newSignal.direction === 'LONG' &&
+        /Ichimoku:\s*(Inside Cloud|Below Cloud)/i.test(rawAdvTechLine);
+      const safeSetupStatus =
+        ichimokuNotAboveCloud && effectiveSetupStatus === 'CONFIRMED BREAKOUT'
+          ? 'CONFIRMED RETEST'
           : effectiveSetupStatus;
+      const normalizedSetupStatusForRisk =
+        options.bypassSecondaryTelemetry && safeSetupStatus === 'WAIT FOR RETEST / CLOSE'
+          ? newSignal.direction === 'LONG'
+            ? ichimokuNotAboveCloud
+              ? 'CONFIRMED RETEST'
+              : 'CONFIRMED BREAKOUT'
+            : 'CONFIRMED BREAKDOWN'
+          : safeSetupStatus;
       const slippageGate = validateAntiSlippageAndEntryRisk({
         direction: newSignal.direction,
         livePrice: newSignal.livePriceAtSignal ?? newSignal.entryPrice,
@@ -2192,7 +2262,9 @@ export default function App() {
             riskRewardRatio: String(raw.riskRewardRatio || '1:2.0'),
             signalTier: raw.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
             signalStatus:
-              raw.signalStatus === 'TP HIT' || raw.signalStatus === 'SL HIT'
+              raw.signalStatus === 'TP HIT' ||
+              raw.signalStatus === 'SL HIT' ||
+              raw.signalStatus === 'COMPLETED'
                 ? raw.signalStatus
                 : 'ACTIVE',
             telegramStatus:
@@ -2206,6 +2278,12 @@ export default function App() {
             createdAt: Number(raw.createdAt) || Date.now(),
             slHitAt: typeof raw.slHitAt === 'number' ? raw.slHitAt : undefined,
             slHitPrice: typeof raw.slHitPrice === 'number' ? raw.slHitPrice : undefined,
+            slBasisLabel: typeof raw.slBasisLabel === 'string' ? raw.slBasisLabel : undefined,
+            maxFavorableExcursionPct:
+              typeof raw.maxFavorableExcursionPct === 'number' ? raw.maxFavorableExcursionPct : undefined,
+            timeStopTriggered: Boolean(raw.timeStopTriggered),
+            timeStopAlertAt: typeof raw.timeStopAlertAt === 'number' ? raw.timeStopAlertAt : undefined,
+            earlyExitReason: typeof raw.earlyExitReason === 'string' ? raw.earlyExitReason : undefined,
           });
 
           normalizedIncoming.push(normalized);
@@ -2235,9 +2313,13 @@ export default function App() {
                 }
               } else {
                 const incomingResolved =
-                  incoming.signalStatus === 'TP HIT' || incoming.signalStatus === 'SL HIT';
+                  incoming.signalStatus === 'TP HIT' ||
+                  incoming.signalStatus === 'SL HIT' ||
+                  incoming.signalStatus === 'COMPLETED';
                 const existingResolved =
-                  existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT';
+                  existing.signalStatus === 'TP HIT' ||
+                  existing.signalStatus === 'SL HIT' ||
+                  existing.signalStatus === 'COMPLETED';
                 if (incomingResolved && !existingResolved) {
                   const merged: CentralSignalRecord = {
                     ...existing,
@@ -2245,8 +2327,16 @@ export default function App() {
                     slTrailedToBreakeven:
                       existing.slTrailedToBreakeven || incoming.slTrailedToBreakeven,
                     stopLoss: incoming.slTrailedToBreakeven ? incoming.stopLoss : existing.stopLoss,
+                    slBasisLabel: incoming.slBasisLabel ?? existing.slBasisLabel,
                     slHitAt: incoming.slHitAt ?? existing.slHitAt,
                     slHitPrice: incoming.slHitPrice ?? existing.slHitPrice,
+                    maxFavorableExcursionPct: Math.max(
+                      existing.maxFavorableExcursionPct ?? 0,
+                      incoming.maxFavorableExcursionPct ?? 0
+                    ),
+                    timeStopTriggered: Boolean(existing.timeStopTriggered || incoming.timeStopTriggered),
+                    timeStopAlertAt: incoming.timeStopAlertAt ?? existing.timeStopAlertAt,
+                    earlyExitReason: incoming.earlyExitReason ?? existing.earlyExitReason,
                     tpTargets:
                       incoming.signalStatus === 'TP HIT' && existing.tpTargets?.length
                         ? existing.tpTargets.map((t, idx) =>
@@ -2257,6 +2347,32 @@ export default function App() {
                   map.set(incoming.id, merged);
                   newlyResolved.push(merged);
                   changed = true;
+                } else if (!existingResolved && !incomingResolved) {
+                  const beUpdated = Boolean(incoming.slTrailedToBreakeven && !existing.slTrailedToBreakeven);
+                  const tsUpdated = Boolean(incoming.timeStopTriggered && !existing.timeStopTriggered);
+                  const nextMfe = Math.max(
+                    existing.maxFavorableExcursionPct ?? 0,
+                    incoming.maxFavorableExcursionPct ?? 0
+                  );
+                  const mfeUpdated = nextMfe > (existing.maxFavorableExcursionPct ?? 0);
+                  if (beUpdated || tsUpdated || mfeUpdated) {
+                    map.set(incoming.id, {
+                      ...existing,
+                      slTrailedToBreakeven:
+                        existing.slTrailedToBreakeven || incoming.slTrailedToBreakeven,
+                      originalStopLoss: existing.originalStopLoss ?? existing.stopLoss,
+                      stopLoss:
+                        beUpdated || (tsUpdated && incoming.stopLoss > 0)
+                          ? incoming.stopLoss
+                          : existing.stopLoss,
+                      slBasisLabel: incoming.slBasisLabel ?? existing.slBasisLabel,
+                      maxFavorableExcursionPct: nextMfe,
+                      timeStopTriggered: Boolean(existing.timeStopTriggered || incoming.timeStopTriggered),
+                      timeStopAlertAt: incoming.timeStopAlertAt ?? existing.timeStopAlertAt,
+                      earlyExitReason: incoming.earlyExitReason ?? existing.earlyExitReason,
+                    });
+                    changed = true;
+                  }
                 }
               }
             }
@@ -2327,6 +2443,10 @@ export default function App() {
                 smcReason: sig.smcReason,
                 formattedDhakaTime: sig.formattedDhakaTime,
                 createdAt: sig.createdAt,
+                maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
+                timeStopTriggered: Boolean(sig.timeStopTriggered),
+                earlyExitReason: sig.earlyExitReason,
+                slBasisLabel: sig.slBasisLabel,
               }),
             }).catch(() => {});
           }
@@ -2340,6 +2460,7 @@ export default function App() {
               id: sig.id,
               symbol: sig.symbol,
               direction: sig.direction,
+              timeframe: sig.timeframe,
               entryPrice: sig.entryPrice || sig.entry,
               stopLoss: sig.stopLoss,
               tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
@@ -2347,6 +2468,8 @@ export default function App() {
               tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
               recommendedLeverage: sig.recommendedLeverage || 10,
               slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+              maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
+              timeStopTriggered: Boolean(sig.timeStopTriggered),
               createdAt: sig.createdAt,
             })),
           }),
@@ -2358,6 +2481,7 @@ export default function App() {
 
         const resultMap = new Map(results.map((r) => [String(r.id), r]));
         const changedSignals: CentralSignalRecord[] = [];
+        const newlyStaleSignals: CentralSignalRecord[] = [];
         const now = Date.now();
 
         setSignalCenterRecords((prev) => {
@@ -2365,13 +2489,12 @@ export default function App() {
           const next = prev.map((sig) => {
             const evalRes = resultMap.get(sig.id);
             if (!evalRes || sig.signalStatus !== 'ACTIVE') return sig;
-            if (evalRes.signalStatus !== 'TP HIT' && evalRes.signalStatus !== 'SL HIT') return sig;
 
-            anyChanged = true;
             const entry = sig.entryPrice || sig.entry || 0;
             const hitLevels: number[] = Array.isArray(evalRes.tpLevelsHit) ? evalRes.tpLevelsHit : [];
 
             if (evalRes.signalStatus === 'TP HIT') {
+              anyChanged = true;
               const updatedTargets = (sig.tpTargets || []).map((tp) => {
                 if (tp.hit) return tp;
                 if (hitLevels.includes(tp.level) || tp.level === 1) {
@@ -2390,18 +2513,94 @@ export default function App() {
                 slPercent: '0.00',
                 slPercentAbs: '0.00',
                 slRoiPercent: '0.0',
+                maxFavorableExcursionPct: Math.max(
+                  sig.maxFavorableExcursionPct ?? 0,
+                  Number(evalRes.maxFavorableExcursionPct) || 0
+                ),
               };
               changedSignals.push(updatedSig);
               return updatedSig;
             }
 
+            if (evalRes.signalStatus === 'COMPLETED') {
+              anyChanged = true;
+              const updatedSig: CentralSignalRecord = {
+                ...sig,
+                signalStatus: 'COMPLETED',
+                slTrailedToBreakeven: true,
+                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
+                stopLoss: roundCalcPrice(evalRes.updatedStopLoss ?? entry),
+                slBasisLabel: evalRes.slBasisLabel || 'Breakeven+Fees Lock Hit',
+                slPercent: '0.00',
+                slPercentAbs: '0.00',
+                slRoiPercent: '0.0',
+                slHitAt: evalRes.hitAt || now,
+                slHitPrice: evalRes.hitPrice || evalRes.livePrice || evalRes.updatedStopLoss || entry,
+                maxFavorableExcursionPct: Math.max(
+                  sig.maxFavorableExcursionPct ?? 0,
+                  Number(evalRes.maxFavorableExcursionPct) || 0
+                ),
+                timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
+                earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason || 'Breakeven+Fees Lock Hit',
+              };
+              changedSignals.push(updatedSig);
+              return updatedSig;
+            }
+
+            if (evalRes.signalStatus === 'SL HIT') {
+              anyChanged = true;
+              const updatedSig: CentralSignalRecord = {
+                ...sig,
+                signalStatus: 'SL HIT',
+                slHitAt: evalRes.hitAt || now,
+                slHitPrice: evalRes.hitPrice || evalRes.livePrice || sig.stopLoss,
+                maxFavorableExcursionPct: Math.max(
+                  sig.maxFavorableExcursionPct ?? 0,
+                  Number(evalRes.maxFavorableExcursionPct) || 0
+                ),
+              };
+              changedSignals.push(updatedSig);
+              return updatedSig;
+            }
+
+            // Active management updates (15M >=1.2% MFE BE+Fees trail or >24-bar Time-Stop)
+            const beTrailed = Boolean(evalRes.slTrailedToBreakeven && !sig.slTrailedToBreakeven);
+            const timeStopped = Boolean(evalRes.timeStopTriggered && !sig.timeStopTriggered);
+            const nextMfe = Math.max(
+              sig.maxFavorableExcursionPct ?? 0,
+              Number(evalRes.maxFavorableExcursionPct) || 0
+            );
+            const mfeImproved = nextMfe > (sig.maxFavorableExcursionPct ?? 0);
+            if (!beTrailed && !timeStopped && !mfeImproved) return sig;
+
+            anyChanged = true;
+            const nextSl =
+              typeof evalRes.updatedStopLoss === 'number' && evalRes.updatedStopLoss > 0
+                ? roundCalcPrice(evalRes.updatedStopLoss)
+                : sig.stopLoss;
             const updatedSig: CentralSignalRecord = {
               ...sig,
-              signalStatus: 'SL HIT',
-              slHitAt: evalRes.hitAt || now,
-              slHitPrice: evalRes.hitPrice || evalRes.livePrice || sig.stopLoss,
+              slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven || evalRes.slTrailedToBreakeven),
+              originalStopLoss:
+                beTrailed || (timeStopped && nextSl !== sig.stopLoss)
+                  ? sig.originalStopLoss ?? sig.stopLoss
+                  : sig.originalStopLoss,
+              stopLoss: nextSl,
+              slBasisLabel: evalRes.slBasisLabel || sig.slBasisLabel,
+              slPercent: beTrailed ? '0.00' : sig.slPercent,
+              slPercentAbs: beTrailed ? '0.00' : sig.slPercentAbs,
+              slRoiPercent: beTrailed ? '0.0' : sig.slRoiPercent,
+              maxFavorableExcursionPct: nextMfe,
+              timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
+              timeStopAlertAt: timeStopped ? now : sig.timeStopAlertAt,
+              earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason,
             };
-            changedSignals.push(updatedSig);
+            if (beTrailed || timeStopped) {
+              changedSignals.push(updatedSig);
+            }
+            if (timeStopped) {
+              newlyStaleSignals.push(updatedSig);
+            }
             return updatedSig;
           });
 
@@ -2410,7 +2609,7 @@ export default function App() {
           return next;
         });
 
-        if (changedSignals.length > 0) {
+        if (changedSignals.length > 0 || newlyStaleSignals.length > 0) {
           queueMicrotask(() => {
             changedSignals.forEach((changedSig) => {
               pushSignalToCloud(changedSig);
@@ -2424,6 +2623,14 @@ export default function App() {
                   )
                 );
               }
+            });
+            newlyStaleSignals.forEach((staleSig) => {
+              const reason = staleSig.earlyExitReason || 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
+              void sendStaleTradeTelegramAlert(staleSig, reason);
+              setSignalCenterAlert({
+                type: 'info',
+                message: `⏳ ${staleSig.symbol} ${staleSig.direction}: ${reason}`,
+              });
             });
           });
         }
@@ -2482,6 +2689,7 @@ export default function App() {
     lastTpSlSweepAtRef.current = now;
 
     const changedForCloudSync: CentralSignalRecord[] = [];
+    const staleAlertQueue: CentralSignalRecord[] = [];
     setSignalCenterRecords((prev) => {
       let anyChanged = false;
       const next = prev.map((sig) => {
@@ -2503,7 +2711,12 @@ export default function App() {
 
         const isLong = sig.direction === 'LONG';
         const sigLev = sig.recommendedLeverage || 10;
-        const liveRoiPct = entry > 0 ? ((isLong ? livePx - entry : entry - livePx) / entry) * sigLev * 100 : 0;
+        const spotFavPct = Math.max(0, ((isLong ? livePx - entry : entry - livePx) / entry) * 100);
+        const liveRoiPct = spotFavPct * sigLev;
+        const prevMfe = sig.maxFavorableExcursionPct ?? 0;
+        const nextMfe = Math.max(prevMfe, Number(spotFavPct.toFixed(2)));
+        const is15m = String(sig.timeframe || '15m').toUpperCase() === '15M';
+
         let targetsChanged = false;
         const updatedTargets = (sig.tpTargets || []).map((tp) => {
           if (tp.hit) return tp;
@@ -2528,6 +2741,9 @@ export default function App() {
 
         let nextSlHitAt = sig.slHitAt;
         let nextSlHitPrice = sig.slHitPrice;
+        let nextTimeStopTriggered = Boolean(sig.timeStopTriggered);
+        let nextTimeStopAlertAt = sig.timeStopAlertAt;
+        let nextEarlyExitReason = sig.earlyExitReason;
 
         if (tp1JustOrAlreadyHit) {
           if (sig.signalStatus === 'ACTIVE') {
@@ -2543,21 +2759,82 @@ export default function App() {
             nextSlPercentAbs = '0.00';
             nextSlRoiPercent = '0.0';
           }
-        } else if (
-          !anyTpHit &&
-          !slTrailedToBreakeven &&
-          sig.signalStatus === 'ACTIVE' &&
-          Number.isFinite(sig.stopLoss) &&
-          sig.stopLoss > 0 &&
-          (isLong ? livePx <= sig.stopLoss : livePx >= sig.stopLoss)
-        ) {
-          nextStatus = 'SL HIT';
-          nextSlHitAt = sig.slHitAt || now;
-          nextSlHitPrice = sig.slHitPrice || livePx;
+        } else {
+          // Rule 4A: For 15M signals, if spot MFE >= +1.2% OR >= 50% of TP1 distance, lock SL at Entry + fee buffer
+          const tp1Price = updatedTargets[0]?.price ?? sig.tp1 ?? 0;
+          const tp1DistPct = tp1Price > 0 && entry > 0 ? (Math.abs(tp1Price - entry) / entry) * 100 : 0;
+          if (
+            is15m &&
+            !anyTpHit &&
+            !slTrailedToBreakeven &&
+            nextStatus === 'ACTIVE' &&
+            (nextMfe >= 1.2 || (tp1DistPct > 0 && nextMfe >= 0.5 * tp1DistPct))
+          ) {
+            slTrailedToBreakeven = true;
+            nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
+            nextStopLoss = roundCalcPrice(entry * (isLong ? 1.001 : 0.999));
+            nextSlBasisLabel = 'Breakeven+Fees ✓ (1.2% MFE / 50% TP1)';
+            nextSlPercent = '0.00';
+            nextSlPercentAbs = '0.00';
+            nextSlRoiPercent = '0.0';
+          }
+
+          // Rule 4B: 15M Time-Stop (> 24 bars = 6 hours without hitting TP1)
+          const TIME_STOP_15M_MS = 24 * 15 * 60_000;
+          if (
+            is15m &&
+            !anyTpHit &&
+            nextStatus === 'ACTIVE' &&
+            now - sig.createdAt > TIME_STOP_15M_MS &&
+            !nextTimeStopTriggered
+          ) {
+            nextTimeStopTriggered = true;
+            nextTimeStopAlertAt = now;
+            nextEarlyExitReason = 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
+            if (!slTrailedToBreakeven) {
+              if (spotFavPct >= 0.25) {
+                slTrailedToBreakeven = true;
+                nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
+                nextStopLoss = roundCalcPrice(entry * (isLong ? 1.001 : 0.999));
+                nextSlBasisLabel = 'Time-Stop BE+Fees Tightened (>6h)';
+                nextSlPercent = '0.00';
+                nextSlPercentAbs = '0.00';
+                nextSlRoiPercent = '0.0';
+              } else if (Number.isFinite(nextStopLoss) && nextStopLoss > 0) {
+                nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
+                nextStopLoss = roundCalcPrice((nextStopLoss + entry) / 2);
+                nextSlBasisLabel = 'Time-Stop SL Tightened (>6h)';
+              }
+            }
+          }
+
+          // Check exit against active Stop-Loss (Breakeven+Fees closes safely as COMPLETED, never SL HIT)
+          if (
+            !anyTpHit &&
+            nextStatus === 'ACTIVE' &&
+            Number.isFinite(nextStopLoss) &&
+            nextStopLoss > 0 &&
+            (isLong ? livePx <= nextStopLoss : livePx >= nextStopLoss)
+          ) {
+            if (slTrailedToBreakeven) {
+              nextStatus = 'COMPLETED';
+              nextSlHitAt = sig.slHitAt || now;
+              nextSlHitPrice = sig.slHitPrice || livePx;
+              nextEarlyExitReason = nextEarlyExitReason || 'Breakeven+Fees Lock Hit';
+            } else {
+              nextStatus = 'SL HIT';
+              nextSlHitAt = sig.slHitAt || now;
+              nextSlHitPrice = sig.slHitPrice || livePx;
+            }
+          }
         }
 
-        const slChanged = slTrailedToBreakeven !== Boolean(sig.slTrailedToBreakeven);
-        if (!targetsChanged && !slChanged && nextStatus === sig.signalStatus) {
+        const slChanged =
+          slTrailedToBreakeven !== Boolean(sig.slTrailedToBreakeven) ||
+          nextStopLoss !== sig.stopLoss;
+        const mfeChanged = nextMfe > prevMfe;
+        const timeStopChanged = nextTimeStopTriggered !== Boolean(sig.timeStopTriggered);
+        if (!targetsChanged && !slChanged && !mfeChanged && !timeStopChanged && nextStatus === sig.signalStatus) {
           return sig;
         }
         anyChanged = true;
@@ -2574,16 +2851,23 @@ export default function App() {
           slRoiPercent: nextSlRoiPercent,
           slHitAt: nextSlHitAt,
           slHitPrice: nextSlHitPrice,
+          maxFavorableExcursionPct: nextMfe,
+          timeStopTriggered: nextTimeStopTriggered,
+          timeStopAlertAt: nextTimeStopAlertAt,
+          earlyExitReason: nextEarlyExitReason,
         };
-        if (slChanged || nextStatus !== sig.signalStatus) {
+        if (slChanged || timeStopChanged || nextStatus !== sig.signalStatus) {
           changedForCloudSync.push(updatedSig);
+        }
+        if (timeStopChanged && nextTimeStopTriggered) {
+          staleAlertQueue.push(updatedSig);
         }
         return updatedSig;
       });
 
       if (anyChanged) {
         savePersistedSignals(next);
-        if (changedForCloudSync.length > 0) {
+        if (changedForCloudSync.length > 0 || staleAlertQueue.length > 0) {
           queueMicrotask(() => {
             changedForCloudSync.forEach((changedSig) => {
               pushSignalToCloud(changedSig);
@@ -2598,6 +2882,15 @@ export default function App() {
                 );
                 setIndicatorAccuracyState(updatedAcc);
               }
+            });
+            staleAlertQueue.forEach((staleSig) => {
+              const reason =
+                staleSig.earlyExitReason || 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
+              void sendStaleTradeTelegramAlert(staleSig, reason);
+              setSignalCenterAlert({
+                type: 'info',
+                message: `⏳ ${staleSig.symbol} ${staleSig.direction}: ${reason}`,
+              });
             });
           });
         }
@@ -2623,6 +2916,10 @@ export default function App() {
       enabledIndicatorsMapRef.current
     );
     setIndicatorAccuracyState(reconciled);
+    reconcileHybridReliabilityFromSignals(
+      signalCenterRecords,
+      enabledIndicatorsMapRef.current
+    );
   }, [signalCenterRecords]);
 
   useEffect(() => {
@@ -3312,6 +3609,30 @@ export default function App() {
       });
       return;
     }
+    const saveClimaxCheck = evaluateClimaxExhaustionGate({
+      direction: currentSignal.direction,
+      candles,
+      rsi14: liveTechnicalReport.rsi14,
+      volumeRatio: liveTechnicalReport.volumeRatio,
+    });
+    if (saveClimaxCheck.blocked) {
+      setSignalCenterAlert({
+        type: 'info',
+        message: saveClimaxCheck.reason || 'CLIMAX_EXHAUSTION_BLOCKED',
+      });
+      return;
+    }
+    const saveBreadthCheck = evaluateMarketBreadthConflict({
+      direction: currentSignal.direction,
+      bullPct: liveTechnicalReport.marketBreadthBullPct ?? null,
+    });
+    if (saveBreadthCheck.blocked) {
+      setSignalCenterAlert({
+        type: 'info',
+        message: saveBreadthCheck.reason || 'Blocked by Market Breadth Conflict Guard.',
+      });
+      return;
+    }
     const createdAt = Date.now();
     const vip = calculateVipSignalPackage({
       symbol: currentSignal.symbol,
@@ -3431,9 +3752,64 @@ export default function App() {
   const tpHitSignals = useMemo(
     () =>
       signalCenterRecords.filter(
-        (s) => s.signalStatus === 'TP HIT' || (s.tpTargets || []).some((t) => Boolean(t.hit))
+        (s) =>
+          s.signalStatus !== 'SL HIT' &&
+          (s.signalStatus === 'TP HIT' || (s.tpTargets || []).some((t) => Boolean(t.hit)))
       ),
     [signalCenterRecords]
+  );
+
+  const handleCorrectSignalToSlHit = useCallback(
+    (signalId: string, slHitAt?: number, slHitPrice?: number) => {
+      let correctedTarget: CentralSignalRecord | null = null;
+      setSignalCenterRecords((prev) => {
+        const updated = prev.map((s) => {
+          if (s.id !== signalId) return s;
+          const originalSl = s.originalStopLoss ?? s.stopLoss;
+          correctedTarget = {
+            ...s,
+            signalStatus: 'SL HIT',
+            slTrailedToBreakeven: false,
+            stopLoss: originalSl,
+            originalStopLoss: originalSl,
+            slHitAt: slHitAt || s.slHitAt || Date.now(),
+            slHitPrice: slHitPrice ?? s.slHitPrice ?? originalSl,
+            slHitReasonSummary:
+              s.slHitReasonSummary ||
+              'Auto-corrected from TP1 Hit: Structural SL was breached prior to TP1.',
+            tpTargets: (s.tpTargets || []).map((t) => ({
+              ...t,
+              hit: false,
+              hitTimestamp: undefined,
+            })),
+          };
+          return correctedTarget;
+        });
+        savePersistedSignals(updated);
+        if (correctedTarget) {
+          const target = correctedTarget;
+          queueMicrotask(() => {
+            pushSignalToCloud(target);
+            const nextAcc = recordSignalOutcomeForIndicators(
+              target,
+              'SL',
+              target.slHitAt || Date.now(),
+              enabledIndicatorsMapRef.current
+            );
+            setIndicatorAccuracyState(nextAcc);
+            reconcileHybridReliabilityFromSignals(updated, enabledIndicatorsMapRef.current);
+          });
+        }
+        return updated;
+      });
+      setTpPostMortemSignalId((cur) => (cur === signalId ? null : cur));
+      setSlPostMortemSignalId(signalId);
+      setSignalCenterAlert({
+        type: 'error',
+        message: 'Post-mortem chronological audit detected SL breach prior to TP1 — reclassified to SL HIT.',
+      });
+    },
+    [pushSignalToCloud]
   );
 
   const handleOpenSlFailureAnalysis = useCallback(
@@ -3842,6 +4218,8 @@ export default function App() {
         direction: tech.direction,
         symbol: pair.symbol,
         atrPct: tech.atrPct,
+        candles: liveCandles,
+        volumeRatio: tech.volumeRatio,
       });
       if (!testToggleGate.allowed) {
         continue;
@@ -4086,11 +4464,55 @@ export default function App() {
       const pillars = activeReport.corePillarsPassed;
       const volRatio = activeReport.volumeRatio ?? 0;
 
+      // Hard Unbypassable BTC Guard DUMP BLOCK Check: strictly veto ALL LONG signals regardless of TA score
+      const liveBtcGuard = activeReport.advancedTech?.btcGuard;
+      const isBtcGuardDumpBlock = Boolean(
+        liveBtcGuard &&
+          (liveBtcGuard.regime === 'BTC_DUMP' ||
+            /DUMP\s*BLOCK/i.test(liveBtcGuard.label) ||
+            liveBtcGuard.blocksAltLong)
+      );
+      if (params.direction === 'LONG' && isBtcGuardDumpBlock) {
+        return {
+          generated: false,
+          message: `Vetoed ${params.symbol} LONG — BTC Guard is in DUMP BLOCK status (${liveBtcGuard?.detail || 'BTC dump active'}).`,
+        };
+      }
+
       // Pro-Indicators + Free 6-Agent Quantitative Consensus Council Verification Gate
       const proInds = computeProIndicators(
         targetCandles,
         btcCandles15m.length >= 25 ? btcCandles15m : btcCandles.length >= 25 ? btcCandles : undefined
       );
+
+      // Rule 2 & Rule 3 hard vetoes prior to council consensus (cannot be bypassed)
+      const preBreadthCheck = evaluateMarketBreadthConflict({
+        direction: params.direction,
+        bullPct: top20AltBreadthPct,
+      });
+      if (preBreadthCheck.blocked) {
+        return {
+          generated: false,
+          message: `NO_TRADE / VETOED: ${preBreadthCheck.reason}`,
+        };
+      }
+      const preClimaxCheck = evaluateClimaxExhaustionGate({
+        direction: params.direction,
+        candles: targetCandles,
+        rsi14: activeReport.rsi14,
+        mfi14: proInds.mfi14,
+        cci20: proInds.cci20,
+        williamsR14: proInds.williamsR14,
+        stochRsiK: proInds.stochRsiK,
+        volumeRatio: volRatio,
+      });
+      if (preClimaxCheck.blocked) {
+        return {
+          generated: false,
+          message: preClimaxCheck.reason || `CLIMAX_EXHAUSTION_BLOCKED (${params.symbol} ${params.direction})`,
+        };
+      }
+
       let btcTrendBias: 'BULL' | 'BEAR' | 'NEUTRAL' = 'NEUTRAL';
       const btcSrc = btcCandles.length >= 25 ? btcCandles : btcCandles15m;
       if (btcSrc && btcSrc.length >= 22) {
@@ -4115,6 +4537,8 @@ export default function App() {
         bullVotes: params.bullVotes,
         bearVotes: params.bearVotes,
         blockedVotes: computedBlockedVotes,
+        warnedAgainstCount: typeof params.blockedVotes === 'number' ? params.blockedVotes : undefined,
+        marketBreadthBullPct: top20AltBreadthPct,
         report: activeReport,
         proIndicators: proInds,
         orderflowReport: activeOrderflow,
@@ -4168,7 +4592,7 @@ export default function App() {
           volRatio > HIGH_PROB_VOLUME_SPIKE_RATIO) ||
         isFull6of6AgentConsensus;
 
-      if (!isFull6of6AgentConsensus && (!activeReport.qualified || activeReport.direction !== params.direction || (!isSniperTier && !isHighProbTier))) {
+      if (!activeReport.qualified || activeReport.direction !== params.direction || (!isSniperTier && !isHighProbTier)) {
         return {
           generated: false,
           message: `Skipped: ${activeReport.blockedReason || `Score ${proScore}% (${pillars}/6, ${volRatio.toFixed(2)}x Vol) below threshold`}`,
@@ -4177,14 +4601,12 @@ export default function App() {
 
       const detectedTier: SignalTier = isSniperTier ? 'SNIPER' : 'HIGH_PROBABILITY';
 
-      if (!isFull6of6AgentConsensus) {
-        const hardGate = validateHardTechnicalGate(activeReport, params.direction, detectedTier);
-        if (!hardGate.allowed) {
-          return {
-            generated: false,
-            message: `Blocked ${params.symbol} ${params.direction} — ${hardGate.reason}`,
-          };
-        }
+      const hardGate = validateHardTechnicalGate(activeReport, params.direction, detectedTier);
+      if (!hardGate.allowed) {
+        return {
+          generated: false,
+          message: `Blocked ${params.symbol} ${params.direction} — ${hardGate.reason}`,
+        };
       }
 
       if (
@@ -4206,7 +4628,7 @@ export default function App() {
         squeezeWarning: activeReport.squeezeWarning,
         signalTier: detectedTier,
       });
-      if (!consistencyCheck.allowed && !isFull6of6AgentConsensus) {
+      if (!consistencyCheck.allowed) {
         return {
           generated: false,
           message: `Blocked ${params.symbol} ${params.direction} — ${consistencyCheck.reason}`,
@@ -4252,13 +4674,20 @@ export default function App() {
         orderflowReport: activeOrderflow,
       });
 
-      // Strict Hold & Anti-Slippage Gate (allow 6/6 agent consensus immediate confirmed execution while guarding real SL/TP sanity)
-      const confirmedSetupOverride =
-        isFull6of6AgentConsensus && vip.setupStatus === 'WAIT FOR RETEST / CLOSE'
-          ? params.direction === 'LONG'
-            ? 'CONFIRMED BREAKOUT'
-            : 'CONFIRMED BREAKDOWN'
+      // Strict Hold & Anti-Slippage Gate (allow 6/6 agent consensus immediate confirmed execution while guarding Ichimoku & SL/TP sanity)
+      const ichimokuAboveCloud = activeReport.advancedTech?.ichimoku?.position === 'ABOVE_CLOUD';
+      const sanitizedVipSetup =
+        params.direction === 'LONG' && vip.setupStatus === 'CONFIRMED BREAKOUT' && !ichimokuAboveCloud
+          ? 'CONFIRMED RETEST'
           : vip.setupStatus;
+      const confirmedSetupOverride =
+        isFull6of6AgentConsensus && sanitizedVipSetup === 'WAIT FOR RETEST / CLOSE'
+          ? params.direction === 'LONG'
+            ? ichimokuAboveCloud
+              ? 'CONFIRMED BREAKOUT'
+              : 'CONFIRMED RETEST'
+            : 'CONFIRMED BREAKDOWN'
+          : sanitizedVipSetup;
       const effectiveRiskCheck =
         confirmedSetupOverride !== vip.setupStatus
           ? validateAntiSlippageAndEntryRisk({
@@ -4327,8 +4756,11 @@ export default function App() {
         direction: params.direction,
         symbol: params.symbol,
         atrPct: activeReport.atrPct,
+        candles: targetCandles,
+        volumeRatio: volRatio,
+        marketBreadthBullPct: top20AltBreadthPct,
       });
-      if (!analyticsToggleGate.allowed && !isFull6of6AgentConsensus) {
+      if (!analyticsToggleGate.allowed) {
         return {
           generated: false,
           message: analyticsToggleGate.reason || `Blocked ${params.symbol} ${params.direction} by Indicators tab switchboard.`,
@@ -4353,9 +4785,7 @@ export default function App() {
         signalTier: finalTier,
         signalTierLabel: tierBadgeText,
         livePriceAtSignal: vip.livePriceAtSignal,
-        setupStatus: isFull6of6AgentConsensus && vip.setupStatus === 'WAIT FOR RETEST / CLOSE'
-          ? (params.direction === 'LONG' ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN')
-          : vip.setupStatus,
+        setupStatus: confirmedSetupOverride,
         slBasisLabel: vip.slBasisLabel,
         entryPrice: vip.entryPrice,
         entry: vip.entryPrice,
@@ -4397,7 +4827,7 @@ export default function App() {
       const dispatchOutcome = await dispatchNewSignal(newSig, {
         forceManual: !params.autoTriggered,
         alreadyLocked: true,
-        bypassSecondaryTelemetry: isFull6of6AgentConsensus,
+        bypassSecondaryTelemetry: false,
       });
       if (!dispatchOutcome.sent && !dispatchOutcome.saved) {
         return {
@@ -4593,29 +5023,29 @@ export default function App() {
 
       {/* Compact Institutional Top App Bar */}
       <header className="sticky top-0 z-50 w-full max-w-full border-b border-white/[0.07] bg-[#090D16]/90 backdrop-blur-xl">
-        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-3">
           {/* Left: Brand Logo + Title + VIP Badge */}
           <button
             type="button"
             onClick={() => setActiveTab('dashboard')}
-            className="flex items-center gap-2.5 min-w-0 text-left group cursor-pointer"
+            className="flex items-center gap-2 sm:gap-2.5 min-w-0 text-left group cursor-pointer"
           >
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-500 to-sky-600 p-[2px] shadow-lg shadow-emerald-500/20 shrink-0">
-              <div className="w-full h-full rounded-[14px] bg-[#0A1324] flex items-center justify-center">
-                <Layers className="w-5 h-5 text-emerald-400 group-hover:scale-105 transition-transform" />
+            <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-500 to-sky-600 p-[2px] shadow-lg shadow-emerald-500/20 shrink-0">
+              <div className="w-full h-full rounded-[10px] sm:rounded-[14px] bg-[#0A1324] flex items-center justify-center">
+                <Layers className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-400 group-hover:scale-105 transition-transform" />
               </div>
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 min-w-0">
-                <h1 className="text-[15px] sm:text-base font-extrabold tracking-tight text-white truncate">
+                <h1 className="text-[13px] sm:text-base font-extrabold tracking-tight text-white whitespace-nowrap truncate">
                   Asraful Crypto Signal
                 </h1>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-amber-400 to-yellow-500 text-slate-950 text-[10px] font-extrabold tracking-wide shrink-0 shadow-sm">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-gradient-to-r from-amber-400 to-yellow-500 text-slate-950 text-[10px] font-extrabold tracking-wide shrink-0 shadow-sm">
                   <Crown className="w-3 h-3 stroke-[2.5]" />
                   VIP
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 truncate">
+              <p className="hidden sm:block text-[11px] text-slate-400 truncate">
                 Institutional AI Terminal · 24/7
               </p>
             </div>
@@ -4682,7 +5112,7 @@ export default function App() {
           </nav>
 
           {/* Right: Install PWA + 24/7 Mobile Push Toggle + Alerts ON/OFF Toggle + Bell Button */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <PWAInstallButton />
             <button
               type="button"
@@ -4690,7 +5120,7 @@ export default function App() {
               disabled={pushLoading}
               aria-label="Enable 24/7 Mobile Push Notifications"
               title="Enable 24/7 Mobile Push Notifications (FCM + Service Worker)"
-              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 h-10 rounded-full border text-xs font-bold transition-all active:scale-95 whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+              className={`inline-flex items-center justify-center gap-1.5 w-9 h-9 sm:w-auto sm:px-3 sm:h-10 rounded-full border text-xs font-bold transition-all active:scale-95 whitespace-nowrap cursor-pointer disabled:opacity-60 ${
                 pushEnabled
                   ? 'bg-cyan-950/70 border-cyan-400/50 text-cyan-300 hover:bg-cyan-900/60'
                   : 'bg-[#101829] border-slate-700 text-slate-300 hover:text-white hover:border-cyan-500/50'
@@ -4700,7 +5130,6 @@ export default function App() {
               <span className="hidden sm:inline">
                 {pushLoading ? 'Enabling...' : pushEnabled ? '24/7 Push ON' : 'Enable 24/7 Push'}
               </span>
-              <span className="sm:hidden">{pushEnabled ? 'Push ON' : 'Push'}</span>
             </button>
 
             <button
@@ -4712,7 +5141,7 @@ export default function App() {
                   return next;
                 });
               }}
-              className={`inline-flex items-center gap-1.5 px-3 sm:px-3.5 h-10 rounded-full border text-xs font-bold transition-all active:scale-95 whitespace-nowrap cursor-pointer ${
+              className={`inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 h-9 sm:h-10 rounded-full border text-[11px] sm:text-xs font-bold transition-all active:scale-95 whitespace-nowrap cursor-pointer ${
                 autoScanEnabled
                   ? 'bg-emerald-950/60 border-emerald-500/45 text-emerald-400 hover:bg-emerald-900/50'
                   : 'bg-[#101829] border-slate-700 text-slate-400 hover:text-slate-200'
@@ -4720,7 +5149,8 @@ export default function App() {
               title={autoScanEnabled ? 'Alerts & 24/7 Auto-Scan ON (click to pause)' : 'Alerts & 24/7 Auto-Scan OFF (click to resume)'}
             >
               <BellRing className="w-3.5 h-3.5 shrink-0" />
-              <span>{autoScanEnabled ? 'Alerts ON' : 'Alerts OFF'}</span>
+              <span className="hidden sm:inline">{autoScanEnabled ? 'Alerts ON' : 'Alerts OFF'}</span>
+              <span className="sm:hidden">{autoScanEnabled ? 'ON' : 'OFF'}</span>
             </button>
 
             <button
@@ -4728,27 +5158,27 @@ export default function App() {
               onClick={() =>
                 setActiveTab(activeTab === 'signal-center' ? 'telegram-status' : 'signal-center')
               }
-              className="relative w-10 h-10 rounded-full bg-[#11192B] hover:bg-[#19243D] border border-slate-800 text-slate-200 flex items-center justify-center transition-all active:scale-95 shrink-0 cursor-pointer"
+              className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#11192B] hover:bg-[#19243D] border border-slate-800 text-slate-200 flex items-center justify-center transition-all active:scale-95 shrink-0 cursor-pointer"
               aria-label="Open Signal Alerts & Telegram Status"
               title="Signal Center & Telegram Alerts"
             >
               <Bell className="w-4 h-4" />
               {(autoScanEnabled || isTelegramConnected || signalCenterRecords.length > 0) && (
-                <span className="absolute top-2 right-2.5 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#11192B]" />
+                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#11192B]" />
               )}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Quick Access Horizontal Tab Bar with Icons */}
+      {/* Quick Access Horizontal Tab Bar (avoids duplicating bottom nav tabs on mobile) */}
       <div className="bg-[#090E1B] border-b border-slate-800/80 px-3 py-2 overflow-x-auto scrollbar-none flex items-center gap-2 shrink-0 z-40">
         {[
-          { id: 'dashboard', label: 'Home', icon: Home },
-          { id: 'signal-center', label: 'Signals', icon: Zap, badge: unreadSignalsCount > 0 ? String(unreadSignalsCount) : undefined },
+          { id: 'dashboard', label: 'Home', icon: Home, bottomNavDuplicate: true },
+          { id: 'signal-center', label: 'Signals', icon: Zap, badge: unreadSignalsCount > 0 ? String(unreadSignalsCount) : undefined, bottomNavDuplicate: true },
           { id: 'scanner', label: 'Scanner', icon: Search },
-          { id: 'portfolio-overview', label: 'Portfolio', icon: PieChart },
-          { id: 'technical-analysis', label: 'Analytics', icon: BarChart2 },
+          { id: 'portfolio-overview', label: 'Portfolio', icon: PieChart, bottomNavDuplicate: true },
+          { id: 'technical-analysis', label: 'Analytics', icon: BarChart2, bottomNavDuplicate: true },
           { id: 'auto-trading', label: 'Auto Trading', icon: Bot },
           { id: 'rankings', label: 'ROI', icon: Trophy },
           { id: 'system-monitoring', label: 'W/R', icon: Percent },
@@ -4766,7 +5196,9 @@ export default function App() {
                 if (tab.id === 'portfolio-overview') setPortfolioFilter('all');
                 setActiveTab(tab.id as any);
               }}
-              className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+              className={`${
+                tab.bottomNavDuplicate ? 'hidden lg:inline-flex' : 'inline-flex'
+              } relative items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer shrink-0 ${
                 isActive
                   ? 'bg-sky-500/20 text-sky-300 border border-sky-400/40 shadow-sm'
                   : 'bg-[#101726] text-slate-300 hover:bg-[#162035] hover:text-white border border-slate-800'
@@ -6034,6 +6466,7 @@ export default function App() {
               tpHitSignals={tpHitSignals}
               selectedTpSignalId={tpPostMortemSignalId}
               onSelectTpSignalId={setTpPostMortemSignalId}
+              onCorrectSignalToSlHit={handleCorrectSignalToSlHit}
               livePrices={rtStats.livePrices}
               onSelectSymbol={(sym) => {
                 setSelectedSymbol(sym);
@@ -8959,7 +9392,7 @@ export default function App() {
                       <span className="text-rose-400 font-bold">${sig.stopLoss.toLocaleString()}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Risk / Reward:</span>
+                      <span className="text-slate-400">Risk / Reward (to TP4):</span>
                       <span className="text-purple-400 font-bold">{sig.riskRewardRatio}</span>
                     </div>
                   </div>
@@ -10036,7 +10469,18 @@ export default function App() {
                     ? 'text-amber-300'
                     : 'text-emerald-400'
                 }`}>
-                  {selectedSignalDetail.setupStatus || selectedSignalDetail.telemetry?.setupStatus || (selectedSignalDetail.direction === 'LONG' ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN')}
+                  {(() => {
+                    const rawStatus = selectedSignalDetail.setupStatus || selectedSignalDetail.telemetry?.setupStatus;
+                    const ichiNotAbove =
+                      selectedSignalDetail.direction === 'LONG' &&
+                      /Ichimoku:\s*(Inside Cloud|Below Cloud)/i.test(
+                        selectedSignalDetail.telemetry?.advancedTechLine || ''
+                      );
+                    if (ichiNotAbove && (!rawStatus || rawStatus === 'CONFIRMED BREAKOUT')) {
+                      return 'CONFIRMED RETEST';
+                    }
+                    return rawStatus || (selectedSignalDetail.direction === 'LONG' ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN');
+                  })()}
                 </div>
               </div>
               <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl space-y-1">
@@ -10070,7 +10514,7 @@ export default function App() {
                 </div>
               </div>
               <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl space-y-1">
-                <div className="text-slate-400 text-[10px]">KELLY RISK &amp; R:R</div>
+                <div className="text-slate-400 text-[10px]">KELLY RISK &amp; R:R (TO TP4)</div>
                 <div className="text-purple-400 font-bold">
                   {selectedSignalDetail.sizing?.kellyPercent}% Quarter-Kelly | R:R {selectedSignalDetail.riskRewardRatio}
                 </div>

@@ -46,7 +46,9 @@ export interface InstitutionalHomeDashboardProps {
   signals?: CentralSignalRecord[];
   livePrices?: Record<string, number>;
   globalPortfolioSummary?: GlobalPortfolioSummaryDoc | null;
-  onOpenPortfolioFilter?: (filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss') => void;
+  onOpenPortfolioFilter?: (
+    filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
+  ) => void;
   onInspectSymbol?: (symbol: string) => void;
 }
 
@@ -254,8 +256,8 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
     return map;
   }, [discoveredPairs]);
 
-  // Fetch Today's Portfolio Summary directly from shared global Firestore (`global_portfolio/summary` + `signals` onSnapshot)
-  // using canonical BST (UTC+6) day boundaries so Web Preview and Android APK always match 100%.
+  // Compute Today's Portfolio Summary using the exact shared computeCanonicalPortfolioSummary helper
+  // so Total Coins = 10%+ ROI + Loss Coins + Pending and matches the Portfolio tab 1:1.
   const todayPortfolioSummary = useMemo(() => {
     const { dateKey: todayDateKey } = getCanonicalBstDayBounds();
     const liveFromGlobalSignals = computeCanonicalPortfolioSummary(
@@ -264,27 +266,28 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
       discoveredPriceMap
     );
 
-    if (globalPortfolioSummary && globalPortfolioSummary.dateKey === todayDateKey) {
-      // Use shared global Firestore `/global_portfolio/summary` directly as primary source;
-      // if live global Firestore `signals` snapshot has newer coins or hits not yet written back, stay seamlessly in lockstep.
-      const signalsLoaded = signals.length > 0;
-      const sameTotal = globalPortfolioSummary.totalCoins === liveFromGlobalSignals.totalCoins;
+    if (signals.length > 0) {
       return {
-        totalCoinsToday: signalsLoaded
-          ? liveFromGlobalSignals.totalCoins
-          : globalPortfolioSummary.totalCoins,
-        gainers10Count:
-          signalsLoaded && sameTotal
-            ? Math.max(globalPortfolioSummary.gainers10Count, liveFromGlobalSignals.gainers10Count)
-            : signalsLoaded
-            ? liveFromGlobalSignals.gainers10Count
-            : globalPortfolioSummary.gainers10Count,
-        lossCount:
-          signalsLoaded && !sameTotal
-            ? liveFromGlobalSignals.lossCount
-            : signalsLoaded
-            ? liveFromGlobalSignals.lossCount
-            : globalPortfolioSummary.lossCount,
+        totalCoinsToday: liveFromGlobalSignals.totalCoins,
+        gainers10Count: liveFromGlobalSignals.gainers10Count,
+        lossCount: liveFromGlobalSignals.lossCount,
+        pendingCount: liveFromGlobalSignals.pendingCount,
+      };
+    }
+
+    if (globalPortfolioSummary && globalPortfolioSummary.dateKey === todayDateKey) {
+      const totalCoinsToday = globalPortfolioSummary.totalCoins;
+      const gainers10Count = Math.min(totalCoinsToday, globalPortfolioSummary.gainers10Count);
+      const lossCount = Math.min(
+        Math.max(0, totalCoinsToday - gainers10Count),
+        globalPortfolioSummary.lossCount
+      );
+      const pendingCount = Math.max(0, totalCoinsToday - gainers10Count - lossCount);
+      return {
+        totalCoinsToday,
+        gainers10Count,
+        lossCount,
+        pendingCount,
       };
     }
 
@@ -292,10 +295,13 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
       totalCoinsToday: liveFromGlobalSignals.totalCoins,
       gainers10Count: liveFromGlobalSignals.gainers10Count,
       lossCount: liveFromGlobalSignals.lossCount,
+      pendingCount: liveFromGlobalSignals.pendingCount,
     };
   }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap]);
 
-  const handleSummaryCardClick = (filter: 'today_all' | 'today_gainers_10' | 'today_loss') => {
+  const handleSummaryCardClick = (
+    filter: 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
+  ) => {
     if (onOpenPortfolioFilter) {
       onOpenPortfolioFilter(filter);
     } else {
@@ -329,8 +335,8 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
           </div>
         </div>
 
-        {/* 1. Summary Cards (Top Row - 3 Interactive Columns Opening Filtered Portfolio Tab) */}
-        <div className="grid grid-cols-3 gap-2 sm:gap-4">
+        {/* 1. Summary Cards (Top Row - 4 Interactive Columns Opening Filtered Portfolio Tab) */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
           <button
             type="button"
             onClick={() => handleSummaryCardClick('today_all')}
@@ -364,6 +370,18 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
             <div className="text-lg sm:text-2xl font-black text-rose-400 tabular-nums">{todayPortfolioSummary.lossCount}</div>
             <div className="text-[9px] text-rose-300/80 group-hover:text-rose-300 font-sans truncate transition-colors">
               View Details →
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSummaryCardClick('today_pending')}
+            className="text-left bg-[#151D30] hover:bg-[#262115] border border-amber-500/30 hover:border-amber-400/70 rounded-xl p-3 space-y-1 shadow-lg transition-all active:scale-[0.97] cursor-pointer group"
+          >
+            <div className="text-[10px] text-amber-400 uppercase tracking-wider font-bold truncate">Pending</div>
+            <div className="text-lg sm:text-2xl font-black text-amber-400 tabular-nums">{todayPortfolioSummary.pendingCount}</div>
+            <div className="text-[9px] text-amber-300/80 group-hover:text-amber-300 font-sans truncate transition-colors">
+              View Active →
             </div>
           </button>
         </div>

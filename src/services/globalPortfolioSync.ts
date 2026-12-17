@@ -19,11 +19,37 @@ export const GLOBAL_PORTFOLIO_DOC_ID = 'summary';
 const ADMIN_EMAIL = 'ai8347747@gmail.com';
 const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
 
+export type TodayPortfolioBucket = 'WIN_10' | 'LOSS' | 'PENDING';
+
+export interface PortfolioPriceLookupOptions {
+  livePrices?: Record<string, number>;
+  discoveredPriceMap?: Record<string, number>;
+}
+
+export interface TodayPortfolioClassification {
+  bucket: TodayPortfolioBucket;
+  roiPct: number;
+  peakRoiPct: number;
+  tp10Hit: boolean;
+  slHit: boolean;
+  isClosedLoss: boolean;
+  livePrice: number;
+}
+
+export interface TodayPortfolioPartition {
+  todaySignals: CentralSignalRecord[];
+  gainers10: CentralSignalRecord[];
+  lossCoins: CentralSignalRecord[];
+  pendingCoins: CentralSignalRecord[];
+  classifications: Record<string, TodayPortfolioClassification>;
+}
+
 export interface CanonicalPortfolioMetrics {
   dateKey: string;
   totalCoins: number;
   gainers10Count: number;
   lossCount: number;
+  pendingCount: number;
   totalSignalsAllTime: number;
   activeSignalsCount: number;
   tpHitCount: number;
@@ -59,7 +85,169 @@ export function getCanonicalBstDayBounds(nowMs: number = Date.now()): {
 }
 
 /**
- * Computes canonical Portfolio Summary metrics (Total Coins, 10%+ ROI, Loss Coins,
+ * Classifies a signal into one of 3 strictly mutually exclusive buckets:
+ * 1. WIN_10  (10%+ ROI): Reached >= +10% ROI via TP level >= 10% ROI or peak/closed/live ROI >= 10%.
+ * 2. LOSS    (Loss Coins): Strictly hit SL or closed/stopped out without reaching +10% ROI.
+ *    Active/open/running signals with floating drawdown that have NOT hit SL stay in PENDING.
+ * 3. PENDING (Active / Running): Neither reached +10% ROI nor hit SL / closed out.
+ */
+export function classifyTodayPortfolioSignal(
+  sig: CentralSignalRecord,
+  opts: PortfolioPriceLookupOptions = {}
+): TodayPortfolioClassification {
+  const sym = (sig.symbol || '').toUpperCase();
+  const entry = Number(sig.entryPrice || sig.entry || 0);
+  const stopLoss = Number(sig.stopLoss || 0);
+  const isLong = sig.direction === 'LONG';
+  const leverage = Math.max(1, Number(sig.recommendedLeverage || 10));
+
+  const livePrice = Number(
+    opts.livePrices?.[sym] ||
+      opts.discoveredPriceMap?.[sym] ||
+      sig.livePriceAtSignal ||
+      entry
+  );
+
+  const status = String(sig.signalStatus || 'ACTIVE').toUpperCase().trim();
+  const isExplicitSlOrLoss =
+    status === 'SL HIT' || status === 'SL_HIT' || status === 'LOSS';
+  const isClosedStatus =
+    isExplicitSlOrLoss ||
+    status === 'CLOSED' ||
+    status === 'COMPLETED' ||
+    status === 'EXPIRED' ||
+    status === 'REJECTED';
+  const isExplicitTpHit = status === 'TP HIT' || status === 'TP_HIT';
+
+  const evalPrice =
+    isExplicitSlOrLoss && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
+      ? sig.slHitPrice
+      : isExplicitSlOrLoss && stopLoss > 0
+      ? stopLoss
+      : livePrice;
+
+  const spotDeltaRatio =
+    entry > 0 ? (isLong ? (evalPrice - entry) / entry : (entry - evalPrice) / entry) : 0;
+  const roiPct = spotDeltaRatio * leverage * 100;
+
+  const liveSpotDeltaRatio =
+    entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
+  const liveRoiPct = liveSpotDeltaRatio * leverage * 100;
+
+  const mfeRoiPct =
+    typeof sig.maxFavorableExcursionPct === 'number' && Number.isFinite(sig.maxFavorableExcursionPct)
+      ? sig.maxFavorableExcursionPct * leverage
+      : 0;
+
+  const tp10Hit =
+    isExplicitTpHit ||
+    (sig.tpTargets || []).some((t, idx) => {
+      if (!t || !t.hit) return false;
+      const tPrice = Number(t.price || 0);
+      const tRoi =
+        typeof t.leveragedRoiPct === 'number' && Number.isFinite(t.leveragedRoiPct)
+          ? t.leveragedRoiPct
+          : entry > 0 && tPrice > 0
+          ? (Math.abs(tPrice - entry) / entry) * leverage * 100
+          : idx === 0
+          ? 10
+          : 0;
+      return tRoi >= 10 || idx === 0;
+    });
+
+  const peakRoiPct = isExplicitSlOrLoss
+    ? Math.max(roiPct, mfeRoiPct)
+    : Math.max(roiPct, liveRoiPct, mfeRoiPct);
+
+  const liveSlBreached =
+    !isClosedStatus &&
+    !sig.slTrailedToBreakeven &&
+    stopLoss > 0 &&
+    livePrice > 0 &&
+    (isLong ? livePrice <= stopLoss : livePrice >= stopLoss);
+
+  const slHit = isExplicitSlOrLoss || (!tp10Hit && liveSlBreached);
+  const reached10Pct = tp10Hit || peakRoiPct >= 10;
+
+  if (reached10Pct) {
+    return {
+      bucket: 'WIN_10',
+      roiPct,
+      peakRoiPct,
+      tp10Hit,
+      slHit: false,
+      isClosedLoss: false,
+      livePrice,
+    };
+  }
+
+  if (slHit || isClosedStatus) {
+    return {
+      bucket: 'LOSS',
+      roiPct,
+      peakRoiPct,
+      tp10Hit: false,
+      slHit,
+      isClosedLoss: true,
+      livePrice,
+    };
+  }
+
+  return {
+    bucket: 'PENDING',
+    roiPct: liveRoiPct,
+    peakRoiPct,
+    tp10Hit: false,
+    slHit: false,
+    isClosedLoss: false,
+    livePrice,
+  };
+}
+
+/**
+ * Partitions Today's signals (BST UTC+6) into the 3 mutually exclusive buckets so
+ * Home Summary cards and Portfolio filter tabs always produce identical counts:
+ * gainers10.length + lossCoins.length + pendingCoins.length === todaySignals.length.
+ */
+export function partitionTodayPortfolioSignals(
+  signals: CentralSignalRecord[],
+  opts: PortfolioPriceLookupOptions = {},
+  nowMs: number = Date.now()
+): TodayPortfolioPartition {
+  const { dayStartMs } = getCanonicalBstDayBounds(nowMs);
+  const todaySignals: CentralSignalRecord[] = [];
+  const gainers10: CentralSignalRecord[] = [];
+  const lossCoins: CentralSignalRecord[] = [];
+  const pendingCoins: CentralSignalRecord[] = [];
+  const classifications: Record<string, TodayPortfolioClassification> = {};
+
+  for (const sig of signals || []) {
+    const info = classifyTodayPortfolioSignal(sig, opts);
+    classifications[sig.id] = info;
+
+    if ((sig.createdAt || 0) < dayStartMs) continue;
+    todaySignals.push(sig);
+
+    if (info.bucket === 'WIN_10') {
+      gainers10.push(sig);
+    } else if (info.bucket === 'LOSS') {
+      lossCoins.push(sig);
+    } else {
+      pendingCoins.push(sig);
+    }
+  }
+
+  return {
+    todaySignals,
+    gainers10,
+    lossCoins,
+    pendingCoins,
+    classifications,
+  };
+}
+
+/**
+ * Computes canonical Portfolio Summary metrics (Total Coins, 10%+ ROI, Loss Coins, Pending,
  * Win Rate, Active/TP/SL totals) from the shared global Firestore signals snapshot.
  */
 export function computeCanonicalPortfolioSummary(
@@ -68,37 +256,13 @@ export function computeCanonicalPortfolioSummary(
   discoveredPriceMap: Record<string, number> = {},
   nowMs: number = Date.now()
 ): CanonicalPortfolioMetrics {
-  const { dateKey, dayStartMs } = getCanonicalBstDayBounds(nowMs);
+  const { dateKey } = getCanonicalBstDayBounds(nowMs);
   const allSignals = signals || [];
-  const todaySignals = allSignals.filter((s) => (s.createdAt || 0) >= dayStartMs);
-
-  let gainers10Count = 0;
-  let lossCount = 0;
-
-  for (const sig of todaySignals) {
-    const sym = sig.symbol.toUpperCase();
-    const entry = sig.entryPrice || sig.entry || 1;
-    const livePrice = livePrices[sym] || discoveredPriceMap[sym] || sig.livePriceAtSignal || entry;
-    const isLong = sig.direction === 'LONG';
-    const leverage = sig.recommendedLeverage || 10;
-
-    const spotDeltaRatio =
-      entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-    const roiPct = spotDeltaRatio * leverage * 100;
-    const anyTpHit =
-      sig.signalStatus === 'TP HIT' || (sig.tpTargets || []).some((t) => Boolean(t.hit));
-    const slHit =
-      sig.signalStatus === 'SL HIT' ||
-      (!anyTpHit &&
-        !sig.slTrailedToBreakeven &&
-        (isLong ? livePrice <= sig.stopLoss : livePrice >= sig.stopLoss));
-
-    if (roiPct >= 10 || anyTpHit) {
-      gainers10Count += 1;
-    } else if (!anyTpHit && !sig.slTrailedToBreakeven && (roiPct < 0 || slHit)) {
-      lossCount += 1;
-    }
-  }
+  const partition = partitionTodayPortfolioSignals(
+    allSignals,
+    { livePrices, discoveredPriceMap },
+    nowMs
+  );
 
   const tpHitCount = allSignals.filter(
     (s) => s.signalStatus === 'TP HIT' || Boolean(s.tpTargets?.[0]?.hit)
@@ -113,9 +277,10 @@ export function computeCanonicalPortfolioSummary(
 
   return {
     dateKey,
-    totalCoins: todaySignals.length,
-    gainers10Count,
-    lossCount,
+    totalCoins: partition.todaySignals.length,
+    gainers10Count: partition.gainers10.length,
+    lossCount: partition.lossCoins.length,
+    pendingCount: partition.pendingCoins.length,
     totalSignalsAllTime: allSignals.length,
     activeSignalsCount,
     tpHitCount,
@@ -143,12 +308,21 @@ export function subscribeGlobalPortfolioSummary(
       }
       const data = snap.data() as Record<string, unknown>;
       const rawUpdatedAt = data.updatedAt as { toMillis?: () => number } | undefined;
+      const totalCoins = Math.max(0, Number(data.totalCoins) || 0);
+      const gainers10Count = Math.min(totalCoins, Math.max(0, Number(data.gainers10Count) || 0));
+      const lossCount = Math.min(
+        Math.max(0, totalCoins - gainers10Count),
+        Math.max(0, Number(data.lossCount) || 0)
+      );
+      const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount);
+
       onSummaryReceived({
         id: typeof data.id === 'string' ? data.id : GLOBAL_PORTFOLIO_DOC_ID,
         dateKey: typeof data.dateKey === 'string' ? data.dateKey : getCanonicalBstDayBounds().dateKey,
-        totalCoins: Math.max(0, Number(data.totalCoins) || 0),
-        gainers10Count: Math.max(0, Number(data.gainers10Count) || 0),
-        lossCount: Math.max(0, Number(data.lossCount) || 0),
+        totalCoins,
+        gainers10Count,
+        lossCount,
+        pendingCount,
         totalSignalsAllTime: Math.max(0, Number(data.totalSignalsAllTime) || 0),
         activeSignalsCount: Math.max(0, Number(data.activeSignalsCount) || 0),
         tpHitCount: Math.max(0, Number(data.tpHitCount) || 0),

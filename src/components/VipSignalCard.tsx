@@ -66,7 +66,13 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
     confidence: sig.confidence,
     enforceMacroLock: false,
   });
-  const newsMacroLine = t?.newsMacroLine || liveNewsFallback.newsMacroLine;
+  const hasCountdownInSavedNews = Boolean(
+    t?.newsMacroLine && /\bin\s+\d+[dhm]\s+\d+[hms]/i.test(t.newsMacroLine)
+  );
+  const newsMacroLine =
+    t?.newsMacroLine && !hasCountdownInSavedNews
+      ? t.newsMacroLine
+      : liveNewsFallback.newsMacroLine;
   const bullishCatalystTag = t?.bullishCatalystTag || liveNewsFallback.bullishCatalystTag;
   const ex = sig.exchangeAvailability || {
     binance: true,
@@ -243,15 +249,11 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
           </span>
         </div>
 
-        {/* At-a-Glance Auto-Leverage, Entry, TP1 (+10% ROI), Structural SL Grid */}
+        {/* At-a-Glance Entry Zone, TP1 (+10% ROI), Structural SL Grid */}
         <div className="grid grid-cols-2 gap-1.5 pt-1 text-[10.5px]">
-          <div className="rounded-lg bg-[#0B1019] border border-slate-800 px-2.5 py-1.5">
-            <div className="text-[9px] text-slate-400 uppercase">Leverage (Auto 6% Risk)</div>
-            <div className="text-amber-300 font-extrabold">Leverage: {leverage}x</div>
-          </div>
-          <div className="rounded-lg bg-[#0B1019] border border-slate-800 px-2.5 py-1.5">
-            <div className="text-[9px] text-slate-400 uppercase">Entry Zone</div>
-            <div className="text-white font-bold truncate">{entryStart} - {entryEnd}</div>
+          <div className="col-span-2 rounded-lg bg-[#0B1019] border border-slate-800 px-2.5 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-[9px] text-slate-400 uppercase font-bold">Entry Zone</span>
+            <span className="text-white font-bold truncate">{entryStart} - {entryEnd}</span>
           </div>
           <div className="rounded-lg bg-emerald-950/25 border border-emerald-500/35 px-2.5 py-1.5">
             <div className="text-[9px] text-emerald-300 uppercase font-bold">TP1 (+{tp1RoiPct}% ROI)</div>
@@ -266,19 +268,28 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
         <div className="pt-0.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="text-slate-300">
             🛡️ Setup Status :{' '}
-            <span
-              className={`inline-block px-1.5 py-0.5 rounded font-bold tracking-wide text-[10px] border ${
-                (sig.setupStatus || t?.setupStatus) === 'WAIT FOR RETEST / CLOSE'
-                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                  : isLong
-                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                  : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
-              }`}
-            >
-              {sig.setupStatus ||
-                t?.setupStatus ||
-                (isLong ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN')}
-            </span>
+            {(() => {
+              const rawStatus = sig.setupStatus || t?.setupStatus;
+              const ichimokuInsideOrBelow =
+                isLong && /Ichimoku:\s*(Inside Cloud|Below Cloud)/i.test(t?.advancedTechLine || '');
+              const displayStatus =
+                ichimokuInsideOrBelow && (!rawStatus || rawStatus === 'CONFIRMED BREAKOUT')
+                  ? 'CONFIRMED RETEST'
+                  : rawStatus || (isLong ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN');
+              return (
+                <span
+                  className={`inline-block px-1.5 py-0.5 rounded font-bold tracking-wide text-[10px] border ${
+                    displayStatus === 'WAIT FOR RETEST / CLOSE'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                      : isLong
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
+                  }`}
+                >
+                  {displayStatus}
+                </span>
+              );
+            })()}
           </span>
         </div>
 
@@ -426,7 +437,7 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
             <span className="text-slate-400">({slPercentAbs}% SL)</span>
           </div>
           <div>
-            🎯 Risk / Reward :{' '}
+            🎯 Risk / Reward (to TP4) :{' '}
             <strong className="text-emerald-400">{sizing.rrRatio || sig.riskRewardRatio}</strong>
           </div>
           <div>

@@ -32,6 +32,8 @@ export interface ProIndicatorsSnapshot {
   isChoppyMarket: boolean;
   ker14: number;
   zScore20: number;
+  zScoreVolRatio: number;
+  zScoreStatusLabel: string;
   isOverextendedChase: boolean;
   rsVsBtcPct: number | null;
   rsVsBtcBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
@@ -40,6 +42,8 @@ export interface ProIndicatorsSnapshot {
   lowerWickRatio: number;
   priceActionBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED';
   priceActionLabel: string;
+  rsi14: number;
+  mfi14: number;
 }
 
 function calcWma(values: number[], period: number): number[] {
@@ -90,6 +94,25 @@ function calcRsiSeries(closes: number[], period = 14): number[] {
     out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
+}
+
+function calcMfi14(candles: TechnicalCandle[], period = 14): number {
+  const n = candles.length;
+  if (n <= period) return 50;
+  let posFlow = 0;
+  let negFlow = 0;
+  for (let i = n - period; i < n; i++) {
+    const c = candles[i];
+    const p = candles[i - 1];
+    const tp = (c.high + c.low + c.close) / 3;
+    const prevTp = (p.high + p.low + p.close) / 3;
+    const rmf = tp * (c.volume || 0);
+    if (tp > prevTp) posFlow += rmf;
+    else if (tp < prevTp) negFlow += rmf;
+  }
+  if (negFlow === 0) return posFlow === 0 ? 50 : 100;
+  const ratio = posFlow / negFlow;
+  return Number((100 - 100 / (1 + ratio)).toFixed(1));
 }
 
 export function computeProIndicators(
@@ -209,7 +232,7 @@ export function computeProIndicators(
     ker14 = volSum > 1e-12 ? Math.min(1, Math.max(0, net / volSum)) : 0;
   }
 
-  // 7. Mean-Reversion Z-Score (20) — prevents buying parabolic climax or shorting capitulation wick
+  // 7. Mean-Reversion Z-Score (20) — prevents buying parabolic climax / >+2.0σ + >5x vol exhaustion or shorting capitulation wick
   let zScore20 = 0;
   if (n >= 20) {
     const slice = closes.slice(-20);
@@ -218,7 +241,23 @@ export function computeProIndicators(
     const std = Math.sqrt(Math.max(1e-12, variance));
     zScore20 = (last.close - mean) / std;
   }
-  const isOverextendedChase = Math.abs(zScore20) >= 2.6;
+  const volSlice20 = closed.slice(Math.max(0, n - 21), Math.max(1, n - 1));
+  const avgVol20 = volSlice20.reduce((s, c) => s + (c.volume || 0), 0) / Math.max(1, volSlice20.length);
+  const zScoreVolRatio = avgVol20 > 0 ? last.volume / avgVol20 : 1;
+  const isZPumpExhaustion = zScore20 > 2.0 && zScoreVolRatio > 5.0;
+  const isZDumpExhaustion = zScore20 < -2.0 && zScoreVolRatio > 5.0;
+  const isOverextendedChase = Math.abs(zScore20) >= 2.6 || isZPumpExhaustion || isZDumpExhaustion;
+  const zScoreStatusLabel = isZPumpExhaustion
+    ? 'Overextended Exhausted Pump Warning'
+    : isZDumpExhaustion
+    ? 'Capitulation Flush Exhaustion Warning'
+    : Math.abs(zScore20) >= 2.6
+    ? 'Extreme Climax Block'
+    : Math.abs(zScore20) > 2.0
+    ? 'Extended Beyond 2.0σ Caution'
+    : Math.abs(zScore20) > 0.25
+    ? 'Healthy Trend Band'
+    : 'Equilibrium Band';
 
   // 8. Relative Strength vs BTC (20-bar Alpha)
   let rsVsBtcPct: number | null = null;
@@ -276,6 +315,9 @@ export function computeProIndicators(
     priceActionLabel = 'Bearish Impulse Close';
   }
 
+  const rsi14 = Number((rsiSeries[n - 1] ?? 50).toFixed(1));
+  const mfi14 = calcMfi14(closed, 14);
+
   return {
     hma21,
     hma21Prev,
@@ -292,6 +334,8 @@ export function computeProIndicators(
     isChoppyMarket,
     ker14: Number(ker14.toFixed(2)),
     zScore20: Number(zScore20.toFixed(2)),
+    zScoreVolRatio: Number(zScoreVolRatio.toFixed(2)),
+    zScoreStatusLabel,
     isOverextendedChase,
     rsVsBtcPct,
     rsVsBtcBias,
@@ -300,5 +344,211 @@ export function computeProIndicators(
     lowerWickRatio,
     priceActionBias,
     priceActionLabel,
+    rsi14,
+    mfi14,
   };
 }
+
+export interface ClimaxExhaustionGateResult {
+  blocked: boolean;
+  code?: 'CLIMAX_EXHAUSTION_BLOCKED';
+  flags: string[];
+  flagCount: number;
+  volumeRatio: number;
+  isClimaxVolume: boolean;
+  rsi14: number;
+  mfi14: number;
+  cci20: number;
+  williamsR14: number;
+  stochRsiK: number;
+  reason?: string;
+}
+
+/**
+ * Rule 3: Climax Exhaustion Veto (Oversold SHORT / Overbought LONG)
+ * Flags:
+ *   SHORT (Oversold): RSI < 32, WR < -80, CCI < -120, MFI < 32, StochRSI %K < 15
+ *   LONG (Overbought): RSI > 68, WR > -20, CCI > 120, MFI > 68, StochRSI %K > 85
+ * Blocks entry immediately as CLIMAX_EXHAUSTION_BLOCKED if >= 2 exhaustion flags
+ * are active AND Volume >= 2.0 * SMA(20).
+ */
+export function evaluateClimaxExhaustionGate(params: {
+  direction: 'LONG' | 'SHORT';
+  candles?: TechnicalCandle[];
+  rsi14?: number | null;
+  mfi14?: number | null;
+  cci20?: number | null;
+  williamsR14?: number | null;
+  stochRsiK?: number | null;
+  volumeRatio?: number | null;
+}): ClimaxExhaustionGateResult {
+  const { direction, candles } = params;
+  const needSnap =
+    candles &&
+    candles.length >= 22 &&
+    (typeof params.rsi14 !== 'number' ||
+      !Number.isFinite(params.rsi14) ||
+      typeof params.mfi14 !== 'number' ||
+      !Number.isFinite(params.mfi14) ||
+      typeof params.cci20 !== 'number' ||
+      !Number.isFinite(params.cci20) ||
+      typeof params.williamsR14 !== 'number' ||
+      !Number.isFinite(params.williamsR14) ||
+      typeof params.stochRsiK !== 'number' ||
+      !Number.isFinite(params.stochRsiK) ||
+      typeof params.volumeRatio !== 'number' ||
+      !Number.isFinite(params.volumeRatio));
+
+  const snap = needSnap && candles ? computeProIndicators(candles) : null;
+
+  const rsi14 =
+    typeof params.rsi14 === 'number' && Number.isFinite(params.rsi14)
+      ? params.rsi14
+      : snap?.rsi14 ?? 50;
+  const mfi14 =
+    typeof params.mfi14 === 'number' && Number.isFinite(params.mfi14)
+      ? params.mfi14
+      : snap?.mfi14 ?? 50;
+  const cci20 =
+    typeof params.cci20 === 'number' && Number.isFinite(params.cci20)
+      ? params.cci20
+      : snap?.cci20 ?? 0;
+  const williamsR14 =
+    typeof params.williamsR14 === 'number' && Number.isFinite(params.williamsR14)
+      ? params.williamsR14
+      : snap?.williamsR14 ?? -50;
+  const stochRsiK =
+    typeof params.stochRsiK === 'number' && Number.isFinite(params.stochRsiK)
+      ? params.stochRsiK
+      : snap?.stochRsiK ?? 50;
+  const volumeRatio =
+    typeof params.volumeRatio === 'number' && Number.isFinite(params.volumeRatio)
+      ? params.volumeRatio
+      : snap?.zScoreVolRatio ?? 1;
+
+  const flags: string[] = [];
+  if (direction === 'SHORT') {
+    if (rsi14 < 32) flags.push(`RSI ${rsi14.toFixed(1)} < 32`);
+    if (williamsR14 < -80) flags.push(`WR ${williamsR14.toFixed(1)} < -80`);
+    if (cci20 < -120) flags.push(`CCI ${cci20.toFixed(1)} < -120`);
+    if (mfi14 < 32) flags.push(`MFI ${mfi14.toFixed(1)} < 32`);
+    if (stochRsiK < 15) flags.push(`StochRSI %K ${stochRsiK.toFixed(1)} < 15`);
+  } else {
+    if (rsi14 > 68) flags.push(`RSI ${rsi14.toFixed(1)} > 68`);
+    if (williamsR14 > -20) flags.push(`WR ${williamsR14.toFixed(1)} > -20`);
+    if (cci20 > 120) flags.push(`CCI ${cci20.toFixed(1)} > 120`);
+    if (mfi14 > 68) flags.push(`MFI ${mfi14.toFixed(1)} > 68`);
+    if (stochRsiK > 85) flags.push(`StochRSI %K ${stochRsiK.toFixed(1)} > 85`);
+  }
+
+  const isClimaxVolume = volumeRatio >= 2.0;
+  const blocked = flags.length >= 2 && isClimaxVolume;
+  const code = blocked ? ('CLIMAX_EXHAUSTION_BLOCKED' as const) : undefined;
+  const reason = blocked
+    ? `CLIMAX_EXHAUSTION_BLOCKED (${direction}): ${flags.join(', ')} with ${volumeRatio.toFixed(2)}x climax volume (>=2.0x SMA20)`
+    : undefined;
+
+  return {
+    blocked,
+    code,
+    flags,
+    flagCount: flags.length,
+    volumeRatio: Number(volumeRatio.toFixed(2)),
+    isClimaxVolume,
+    rsi14,
+    mfi14,
+    cci20,
+    williamsR14,
+    stochRsiK,
+    reason,
+  };
+}
+
+export interface MarketBreadthSnapshot {
+  bullPct: number;
+  bearPct: number | null;
+  longCount?: number;
+  shortCount?: number;
+  total?: number;
+  updatedAt: number;
+}
+
+let globalMarketBreadthSnapshot: MarketBreadthSnapshot | null = null;
+
+export function setGlobalMarketBreadthSnapshot(snapshot: {
+  bullPct: number;
+  bearPct?: number | null;
+  longCount?: number;
+  shortCount?: number;
+  total?: number;
+}): void {
+  if (!Number.isFinite(snapshot.bullPct)) return;
+  const clampedBull = Math.max(0, Math.min(100, snapshot.bullPct));
+  const clampedBear =
+    typeof snapshot.bearPct === 'number' && Number.isFinite(snapshot.bearPct)
+      ? Math.max(0, Math.min(100, snapshot.bearPct))
+      : null;
+  globalMarketBreadthSnapshot = {
+    bullPct: Number(clampedBull.toFixed(1)),
+    bearPct: clampedBear !== null ? Number(clampedBear.toFixed(1)) : null,
+    longCount: snapshot.longCount,
+    shortCount: snapshot.shortCount,
+    total: snapshot.total,
+    updatedAt: Date.now(),
+  };
+}
+
+export function getGlobalMarketBreadthSnapshot(maxAgeMs = 15 * 60 * 1000): MarketBreadthSnapshot | null {
+  if (!globalMarketBreadthSnapshot) return null;
+  if (Date.now() - globalMarketBreadthSnapshot.updatedAt > maxAgeMs) return null;
+  return globalMarketBreadthSnapshot;
+}
+
+/**
+ * Rule 2: Market Breadth Conflict Guard
+ * - Do NOT open SHORT when overall Market Breadth >= 70% Bull.
+ * - Do NOT open LONG when overall Market Breadth >= 70% Bear.
+ */
+export function evaluateMarketBreadthConflict(params: {
+  direction: 'LONG' | 'SHORT';
+  bullPct?: number | null;
+  bearPct?: number | null;
+}): {
+  blocked: boolean;
+  bullPct: number | null;
+  bearPct: number | null;
+  reason?: string;
+} {
+  const cached = getGlobalMarketBreadthSnapshot();
+  const bullPct =
+    typeof params.bullPct === 'number' && Number.isFinite(params.bullPct)
+      ? params.bullPct
+      : cached?.bullPct ?? null;
+  const explicitBear =
+    typeof params.bearPct === 'number' && Number.isFinite(params.bearPct)
+      ? params.bearPct
+      : typeof params.bullPct === 'number' && Number.isFinite(params.bullPct)
+      ? null
+      : cached?.bearPct ?? null;
+  const bearPct = explicitBear !== null ? explicitBear : bullPct !== null ? Math.max(0, 100 - bullPct) : null;
+
+  if (params.direction === 'SHORT' && bullPct !== null && bullPct >= 70) {
+    return {
+      blocked: true,
+      bullPct,
+      bearPct,
+      reason: `Market Breadth Conflict Guard: ${bullPct.toFixed(0)}% Bullish (>=70% Bull blocks SHORT)`,
+    };
+  }
+  if (params.direction === 'LONG' && bearPct !== null && bearPct >= 70) {
+    return {
+      blocked: true,
+      bullPct,
+      bearPct,
+      reason: `Market Breadth Conflict Guard: ${bearPct.toFixed(0)}% Bearish (>=70% Bear blocks LONG)`,
+    };
+  }
+  return { blocked: false, bullPct, bearPct };
+}
+
+

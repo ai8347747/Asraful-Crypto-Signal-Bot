@@ -1,11 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart2,
   CheckCircle2,
   RefreshCw,
+  ShieldAlert,
   TrendingUp,
   Trophy,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   CentralSignalRecord,
@@ -26,6 +29,7 @@ export interface TpPostMortemCardProps {
   enabledMap: Record<string, boolean>;
   livePrices?: Record<string, number>;
   onSelectSignalId: (id: string | null) => void;
+  onCorrectSignalToSlHit?: (signalId: string, slHitAt?: number, slHitPrice?: number) => void;
   onClose: () => void;
   onOpenIndicatorsTab?: () => void;
 }
@@ -46,6 +50,12 @@ function getSignalBadgeStyle(sig: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED')
   if (sig === 'BEARISH') return 'bg-rose-500/12 border-rose-500/35 text-rose-300';
   if (sig === 'BLOCKED') return 'bg-amber-500/15 border-amber-500/40 text-amber-300';
   return 'bg-slate-800/70 border-slate-700/80 text-slate-300';
+}
+
+function getReliabilityBadgeStyle(pct: number): string {
+  if (pct >= 70) return 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300';
+  if (pct >= 50) return 'bg-sky-500/12 border-sky-500/35 text-sky-300';
+  return 'bg-rose-500/12 border-rose-500/35 text-rose-300';
 }
 
 const TpTrajectoryChart: React.FC<{
@@ -116,7 +126,6 @@ const TpTrajectoryChart: React.FC<{
           className="w-full h-44 overflow-visible"
           onMouseLeave={() => setHoverIdx(null)}
         >
-          {/* Entry & TP reference horizontal lines */}
           <line
             x1={padX}
             x2={width - padX}
@@ -138,7 +147,6 @@ const TpTrajectoryChart: React.FC<{
             opacity="0.85"
           />
 
-          {/* High-Low wicks */}
           {path.map((pt, i) => {
             const x = toX(i);
             const yHigh = toY(pt.high);
@@ -150,14 +158,21 @@ const TpTrajectoryChart: React.FC<{
                 x2={x}
                 y1={yHigh}
                 y2={yLow}
-                stroke={pt.isHighestTpHit || pt.isTp1Hit ? '#10b981' : pt.isEntry ? '#38bdf8' : '#334155'}
-                strokeWidth={pt.isHighestTpHit || pt.isEntry ? 2 : 1.2}
-                opacity={pt.isHighestTpHit || pt.isEntry ? 0.95 : 0.7}
+                stroke={
+                  pt.isSlBreach
+                    ? '#f43f5e'
+                    : pt.isHighestTpHit || pt.isTp1Hit
+                    ? '#10b981'
+                    : pt.isEntry
+                    ? '#38bdf8'
+                    : '#334155'
+                }
+                strokeWidth={pt.isHighestTpHit || pt.isEntry || pt.isSlBreach ? 2 : 1.2}
+                opacity={pt.isHighestTpHit || pt.isEntry || pt.isSlBreach ? 0.95 : 0.7}
               />
             );
           })}
 
-          {/* Close path */}
           <polyline
             fill="none"
             stroke="#cbd5e1"
@@ -167,7 +182,6 @@ const TpTrajectoryChart: React.FC<{
             points={linePoints}
           />
 
-          {/* Markers for Entry & TP Hit */}
           {path.map((pt, i) => {
             const x = toX(i);
             const y = toY(pt.close);
@@ -237,23 +251,54 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
   enabledMap,
   livePrices = {},
   onSelectSignalId,
+  onCorrectSignalToSlHit,
   onClose,
   onOpenIndicatorsTab,
 }) => {
+  // Deduplicate selector options strictly by unique signal ID AND (symbol + direction + timeframe + timestamp bucket)
+  const dedupedSignals = useMemo(() => {
+    const seenIds = new Set<string>();
+    const seenFingerprints = new Set<string>();
+    const result: CentralSignalRecord[] = [];
+
+    // Ensure currently selected signal (if valid) is preserved first in case of fingerprint collision
+    const ordered = selectedSignalId
+      ? [
+          ...tpHitSignals.filter((s) => s.id === selectedSignalId),
+          ...tpHitSignals.filter((s) => s.id !== selectedSignalId),
+        ]
+      : tpHitSignals;
+
+    for (const sig of ordered) {
+      if (!sig?.id || seenIds.has(sig.id)) continue;
+      const tf = (sig.timeframe || '15m').toLowerCase();
+      const tsSec = Math.round((sig.createdAt || 0) / 1000);
+      const fp = `${sig.symbol.toUpperCase()}_${sig.direction}_${tf}_${tsSec}`;
+      if (seenFingerprints.has(fp)) continue;
+
+      seenIds.add(sig.id);
+      seenFingerprints.add(fp);
+      result.push(sig);
+    }
+
+    return result.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }, [tpHitSignals, selectedSignalId]);
+
   const activeSignal = useMemo(() => {
-    if (tpHitSignals.length === 0) return null;
+    if (dedupedSignals.length === 0) return null;
     if (selectedSignalId) {
-      const exact = tpHitSignals.find((s) => s.id === selectedSignalId);
+      const exact = dedupedSignals.find((s) => s.id === selectedSignalId);
       if (exact) return exact;
     }
-    return tpHitSignals[0];
-  }, [tpHitSignals, selectedSignalId]);
+    return dedupedSignals[0];
+  }, [dedupedSignals, selectedSignalId]);
 
   const [report, setReport] = useState<TpPostMortemReport | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [auditTab, setAuditTab] = useState<'CONFIRMED' | 'OPPOSED' | 'ALL'>('CONFIRMED');
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
+  const correctedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!activeSignal) {
@@ -274,6 +319,10 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
         if (cancelled) return;
         setReport(res);
         applyTpPostMortemSelfLearningWeights(res);
+        if (res.slBreachedBeforeTp1 && onCorrectSignalToSlHit && !correctedIdsRef.current.has(activeSignal.id)) {
+          correctedIdsRef.current.add(activeSignal.id);
+          onCorrectSignalToSlHit(activeSignal.id, res.slBreachAt, res.slBreachPrice);
+        }
         if (res.confirmedIndicators.length > 0) setAuditTab('CONFIRMED');
         else if (res.opposedIndicators.length > 0) setAuditTab('OPPOSED');
         else setAuditTab('ALL');
@@ -292,6 +341,13 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
     };
   }, [activeSignal?.id, enabledMap, refreshNonce]);
 
+  const visibleAuditRows: WinningIndicatorAuditItem[] = useMemo(() => {
+    if (!report) return [];
+    if (auditTab === 'CONFIRMED') return report.confirmedIndicators;
+    if (auditTab === 'OPPOSED') return report.opposedIndicators;
+    return report.allActiveIndicators;
+  }, [report, auditTab]);
+
   if (!activeSignal) return null;
 
   const pairLabel = activeSignal.symbol.endsWith('USDT')
@@ -300,13 +356,6 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
 
   const hitTps = (activeSignal.tpTargets || []).filter((t) => Boolean(t.hit));
   const badgeTpLevel = hitTps.length > 0 ? Math.max(...hitTps.map((t) => Number(t.level) || 1)) : 1;
-
-  const visibleAuditRows: WinningIndicatorAuditItem[] = useMemo(() => {
-    if (!report) return [];
-    if (auditTab === 'CONFIRMED') return report.confirmedIndicators;
-    if (auditTab === 'OPPOSED') return report.opposedIndicators;
-    return report.allActiveIndicators;
-  }, [report, auditTab]);
 
   return (
     <section
@@ -324,8 +373,14 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
               <h3 className="text-base sm:text-lg font-extrabold text-white tracking-tight">
                 TP Post-Mortem Analysis
               </h3>
-              <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-mono font-bold uppercase">
-                TP{report?.highestTpLevel || badgeTpLevel} HIT · {pairLabel}
+              <span
+                className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold uppercase ${
+                  report?.slBreachedBeforeTp1
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                    : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                }`}
+              >
+                {report?.slBreachedBeforeTp1 ? 'SL HIT FIRST' : `TP${report?.highestTpLevel || badgeTpLevel} HIT`} · {pairLabel}
               </span>
               <span
                 className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold uppercase ${
@@ -346,18 +401,24 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {tpHitSignals.length > 1 && (
+          {dedupedSignals.length > 1 && (
             <select
               value={activeSignal.id}
               onChange={(e) => onSelectSignalId(e.target.value)}
               aria-label="Select Winning Signal"
-              className="px-2.5 py-1.5 rounded-xl bg-[#070B14] border border-slate-700/80 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-400"
+              className="px-2.5 py-1.5 rounded-xl bg-[#070B14] border border-slate-700/80 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-400 max-w-[260px]"
             >
-              {tpHitSignals.map((sig) => (
-                <option key={sig.id} value={sig.id}>
-                  {sig.symbol.replace(/USDT$/, '/USDT')} {sig.direction} ({(sig.timeframe || '15m').toUpperCase()})
-                </option>
-              ))}
+              {dedupedSignals.map((sig) => {
+                const maxHitLevel = Math.max(
+                  1,
+                  ...(sig.tpTargets || []).filter((t) => Boolean(t.hit)).map((t) => Number(t.level) || 1)
+                );
+                return (
+                  <option key={sig.id} value={sig.id}>
+                    {sig.symbol.replace(/USDT$/, '/USDT')} {sig.direction} ({(sig.timeframe || '15m').toUpperCase()}) · TP{maxHitLevel} · {formatDhakaTimestamp(sig.createdAt).shortTimeStr}
+                  </option>
+                );
+              })}
             </select>
           )}
           <button
@@ -386,7 +447,7 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
         <div className="py-10 text-center space-y-2 font-mono">
           <RefreshCw className="w-6 h-6 text-emerald-400 animate-spin mx-auto" />
           <div className="text-xs text-slate-300">
-            Replaying Entry vs. TP Hit candles and auditing all active indicators for {pairLabel}...
+            Replaying post-entry candles and running hybrid indicator audit for {pairLabel}...
           </div>
         </div>
       )}
@@ -399,67 +460,98 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
 
       {!loading && !error && report && (
         <div className="space-y-5">
+          {report.slBreachedBeforeTp1 && (
+            <div className="rounded-xl bg-rose-950/40 border border-rose-500/50 p-3.5 flex items-start gap-3 text-xs font-mono text-rose-200">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-rose-300">
+                  Chronological SL Breach Detected Prior to TP1 — Marked as SL HIT
+                </div>
+                <p className="text-rose-200/80 mt-0.5">
+                  Strict post-entry candle verification confirmed price touched Structural SL ($
+                  {formatSignalPrice(report.stopLoss)}) before hitting TP1 ($
+                  {formatSignalPrice(report.tp1Price)}).
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* 1. Key Trade Execution Telemetry Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 font-mono tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 font-mono tabular-nums">
             <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
-              <div className="text-[10px] text-slate-400 uppercase">Entry Price</div>
+              <div className="text-[10px] text-slate-400 uppercase">Entry &amp; SL</div>
               <div className="text-sm font-bold text-white mt-0.5">
                 ${formatSignalPrice(report.entryPrice)}
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {formatDhakaTimestamp(report.createdAt).shortTimeStr}
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                SL ${formatSignalPrice(report.stopLoss)} (-{report.riskDistancePct.toFixed(2)}%)
               </div>
             </div>
 
             <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
               <div className="text-[10px] text-emerald-300 uppercase">
-                TP{report.highestTpLevel} Hit Price
+                TP{report.highestTpLevel} / MFE
               </div>
               <div className="text-sm font-bold text-emerald-400 mt-0.5">
                 ${formatSignalPrice(report.highestTpPrice)}
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                TP1 ${formatSignalPrice(report.tp1Price)}
+              <div className="text-[10px] text-emerald-300/85 mt-0.5">
+                MFE +{report.mfePct.toFixed(2)}% · TP1 ${formatSignalPrice(report.tp1Price)}
               </div>
             </div>
 
             <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
-              <div className="text-[10px] text-slate-400 uppercase">Gain / ROI</div>
+              <div className="text-[10px] text-slate-400 uppercase">Gross vs Net ROI</div>
               <div className="text-sm font-bold text-emerald-400 mt-0.5">
-                +{report.actualGainPct.toFixed(2)}%
+                {report.actualGainPct >= 0 ? '+' : ''}
+                {report.actualGainPct.toFixed(2)}% ({report.leveragedGainRoiPct >= 0 ? '+' : ''}
+                {report.leveragedGainRoiPct.toFixed(1)}%)
               </div>
-              <div className="text-[10px] text-emerald-300/80 mt-0.5">
-                +{report.leveragedGainRoiPct.toFixed(1)}% ROI ({report.leverage}x)
+              <div className="text-[10px] text-sky-300 mt-0.5">
+                Net ROI: {report.netLeveragedRoiPct >= 0 ? '+' : ''}
+                {report.netLeveragedRoiPct.toFixed(1)}% (after ~0.1% fees/slippage)
               </div>
             </div>
 
             <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
-              <div className="text-[10px] text-slate-400 uppercase">Max Drawdown</div>
+              <div className="text-[10px] text-slate-400 uppercase">Drawdown &amp; Edge</div>
               <div className="text-sm font-bold text-amber-300 mt-0.5">
-                -{report.maePct.toFixed(2)}%
+                -{report.maePct.toFixed(2)}% MAE · {report.achievedRr.toFixed(2)}R
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {report.achievedRr.toFixed(2)}R achieved
-              </div>
-            </div>
-
-            <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
-              <div className="text-[10px] text-slate-400 uppercase">ATR Shift</div>
-              <div className="text-sm font-bold text-sky-300 mt-0.5">
-                {report.atrExpansionRatio.toFixed(2)}x
-              </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {report.entryAtrPct.toFixed(2)}% → {report.tpAtrPct.toFixed(2)}%
+              <div className="mt-1">
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/35 text-[10px] font-bold text-emerald-300">
+                  Edge Ratio (MFE/MAE): {report.edgeRatio.toFixed(2)}x
+                </span>
               </div>
             </div>
 
             <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
-              <div className="text-[10px] text-slate-400 uppercase">Time to TP</div>
+              <div className="text-[10px] text-slate-400 uppercase">Impulse Velocity</div>
+              <div className="text-sm font-bold text-white mt-0.5 flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>{report.impulseVelocity.toFixed(2)}</span>
+              </div>
+              <div className="mt-1">
+                <span
+                  className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                    report.velocityClass === 'FAST_IMPULSE'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-sky-500/12 border-sky-500/35 text-sky-300'
+                  }`}
+                >
+                  {report.velocityLabel}
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#070B14] border border-slate-800/80 p-3">
+              <div className="text-[10px] text-slate-400 uppercase">Time &amp; ATR Shift</div>
               <div className="text-sm font-bold text-white mt-0.5">
-                {formatDurationCompact(report.durationMs)}
+                {formatDurationCompact(report.durationMs)} · {report.candlesToTp} bar
+                {report.candlesToTp === 1 ? '' : 's'}
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {report.candlesToTp} bar{report.candlesToTp === 1 ? '' : 's'}
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                ATR {report.atrExpansionRatio.toFixed(2)}x
                 {report.btcMovePct !== null
                   ? ` · BTC ${report.btcMovePct >= 0 ? '+' : ''}${report.btcMovePct.toFixed(2)}%`
                   : ''}
@@ -528,18 +620,24 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
             </div>
           </div>
 
-          {/* 3. Winning Indicators Audit (Entry vs. TP Hit) */}
+          {/* 3. Hybrid Quantitative Indicator Audit (Entry vs. TP Hit) */}
           <div className="space-y-3 pt-4 border-t border-slate-800/70">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <BarChart2 className="w-4 h-4 text-emerald-400 shrink-0" />
                   <h4 className="text-sm font-bold text-white">
-                    Winning Indicators Audit ({report.activeIndicatorCount} Active Indicators)
+                    Hybrid Quantitative Indicator Audit ({report.activeIndicatorCount} Active Indicators)
                   </h4>
+                  {report.needsCalibrationCount > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-mono font-bold">
+                      <ShieldAlert className="w-3 h-3" />
+                      {report.needsCalibrationCount} Needs Calibration (Soft Warning)
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Exact indicator readings at Entry vs. TP{report.highestTpLevel} Hit across all active indicators.
+                  Hybrid Weight = (0.6 × Historical Accuracy) + (0.4 × Regime Fit) · Indicators with &gt;40% False Veto rate convert to soft warnings.
                 </p>
               </div>
 
@@ -604,17 +702,39 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
                 <table className="w-full text-left text-xs">
                   <thead className="bg-[#0B111E] text-[10px] font-mono uppercase text-slate-400 border-b border-slate-800/80">
                     <tr>
-                      <th className="py-2.5 px-3">Indicator &amp; Verdict</th>
+                      <th className="py-2.5 px-3">Indicator &amp; Reliability</th>
                       <th className="py-2.5 px-3">At Entry</th>
-                      <th className="py-2.5 px-3">At TP Hit</th>
+                      <th className="py-2.5 px-3">At Exit</th>
                       <th className="py-2.5 px-3">Audit Finding</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {visibleAuditRows.map((item) => (
                       <tr key={item.id} className="hover:bg-[#0D1526]/70 transition-colors align-top">
-                        <td className="py-3 px-3 min-w-[200px]">
-                          <div className="font-bold text-white leading-snug">{item.name}</div>
+                        <td className="py-3 px-3 min-w-[240px]">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-white leading-snug whitespace-normal break-words">
+                              {item.id === 'smc_zones'
+                                ? 'SMC Order Blocks & Fair Value Gaps (FVG)'
+                                : item.name}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold tabular-nums ${getReliabilityBadgeStyle(
+                                item.reliabilityPct
+                              )}`}
+                              title={`Historical: ${item.historicalAccuracyPct}% (${item.wins + item.correctVetoes}W/${item.losses + item.falseVetoes}L) · Regime Fit: ${item.currentRegimeFitPct}% · Hybrid Weight: ${item.hybridWeightScorePct}%`}
+                            >
+                              Reliability {item.reliabilityPct}%
+                            </span>
+                            {item.needsCalibration && (
+                              <span
+                                className="px-1.5 py-0.5 rounded border bg-amber-500/15 border-amber-500/45 text-amber-300 font-mono text-[10px] font-bold"
+                                title={`False Veto Rate: ${item.falseVetoRatePct}% (>40% threshold). Hard veto converted to soft warning.`}
+                              >
+                                Needs Calibration
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center gap-2 mt-1 flex-wrap font-mono text-[10px]">
                             <span className="text-slate-500">{item.category}</span>
                             <span
@@ -627,6 +747,9 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
                               }`}
                             >
                               {item.auditVerdict}
+                            </span>
+                            <span className="text-slate-400 tabular-nums">
+                              Wt {item.hybridWeightScorePct.toFixed(0)}%
                             </span>
                           </div>
                         </td>
@@ -657,8 +780,27 @@ export const TpPostMortemCard: React.FC<TpPostMortemCardProps> = ({
                           </div>
                         </td>
 
-                        <td className="py-3 px-3 text-[11px] text-slate-300 leading-relaxed min-w-[220px]">
-                          {item.auditReason}
+                        <td className="py-3 px-3 text-[11px] text-slate-300 leading-relaxed min-w-[300px]">
+                          <div className="rounded-lg bg-[#0B111E] border border-slate-800/80 p-2.5 space-y-1.5">
+                            <div className="leading-relaxed">
+                              <span className="font-bold text-sky-300 mr-1.5">কী ঘটেছিল:</span>
+                              <span className="text-slate-200">
+                                {item.breakdown?.whatHappened || item.auditReason}
+                              </span>
+                            </div>
+                            {item.breakdown?.whyHappened && (
+                              <div className="leading-relaxed">
+                                <span className="font-bold text-amber-300 mr-1.5">কেন এমন হলো:</span>
+                                <span className="text-slate-300">{item.breakdown.whyHappened}</span>
+                              </div>
+                            )}
+                            {item.breakdown?.actionFix && (
+                              <div className="leading-relaxed pt-1 border-t border-slate-800/70">
+                                <span className="font-bold text-emerald-300 mr-1.5">এখন কী করা উচিত:</span>
+                                <span className="text-emerald-200/90">{item.breakdown.actionFix}</span>
+                              </div>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

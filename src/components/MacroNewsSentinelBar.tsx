@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import {
   NewsSentinelSnapshot,
-  formatMacroCountdown,
+  formatDhakaMacroTime,
   getLiveFundingSkew,
 } from '../services/freeNewsEngine';
 
@@ -37,9 +37,9 @@ export const MacroNewsSentinelBar: React.FC<MacroNewsSentinelBarProps> = ({
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Live 1-second countdown ticker for Next USD High-Impact Event & ±30m NEWS LOCK window
+  // Check ±30m NEWS LOCK window every 30 seconds without ticking countdown
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
 
@@ -109,13 +109,12 @@ export const MacroNewsSentinelBar: React.FC<MacroNewsSentinelBarProps> = ({
             )}
           </div>
 
-          {/* 2. Next USD High-Impact Event + Live Countdown (Asia/Dhaka) */}
+          {/* 2. Next USD High-Impact Event (Fixed Local Asia/Dhaka Timestamp) */}
           {macroLockActive && lockEvent ? (
             <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border bg-rose-600/25 border-rose-500/70 text-rose-200 text-[11px] font-extrabold animate-pulse">
               <Lock className="w-3.5 h-3.5 text-rose-400 shrink-0" />
               <span>
-                NEWS LOCK (±30m): USD {lockEvent.title} • {lockEvent.dhakaTime} (
-                {formatMacroCountdown(lockEvent.timestampMs, nowMs)})
+                NEWS LOCK (±30m): USD {lockEvent.title} • {lockEvent.dhakaTime || formatDhakaMacroTime(lockEvent.timestampMs)}
               </span>
             </div>
           ) : nextEvent ? (
@@ -127,9 +126,8 @@ export const MacroNewsSentinelBar: React.FC<MacroNewsSentinelBarProps> = ({
               <span>
                 Next USD High: <strong className="text-white">{nextEvent.title}</strong> •{' '}
                 <span className="text-amber-300 font-bold">
-                  {formatMacroCountdown(nextEvent.timestampMs, nowMs)}
-                </span>{' '}
-                <span className="text-slate-400">({nextEvent.dhakaTime})</span>
+                  {nextEvent.dhakaTime || formatDhakaMacroTime(nextEvent.timestampMs)}
+                </span>
               </span>
             </div>
           ) : (

@@ -56,6 +56,8 @@ import {
   aggregateIndicatorsWithEnabledMap,
   analyzeCoinWithAllIndicators,
   buildEvaluatedIndicatorItems,
+  evaluateMarketBreadthConflict,
+  setGlobalMarketBreadthSnapshot,
   sharedMarketScanCache,
 } from '../utils/indicatorEvaluator';
 import { computeProIndicators } from '../utils/proIndicators';
@@ -107,6 +109,7 @@ export interface AnalyticsIndicatorsPanelProps {
   tpHitSignals?: CentralSignalRecord[];
   selectedTpSignalId?: string | null;
   onSelectTpSignalId?: (id: string | null) => void;
+  onCorrectSignalToSlHit?: (signalId: string, slHitAt?: number, slHitPrice?: number) => void;
   livePrices?: Record<string, number>;
   onSelectSymbol: (symbol: string) => void;
   onSelectTimeframe: (tf: string) => void;
@@ -180,6 +183,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   tpHitSignals = [],
   selectedTpSignalId = null,
   onSelectTpSignalId,
+  onCorrectSignalToSlHit,
   livePrices,
   onSelectSymbol,
   onSelectTimeframe,
@@ -568,7 +572,12 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
       const { enabledIndicators, aggregate } = aggregateIndicatorsWithEnabledMap(
         bundle.allIndicators,
         enabledMap,
-        { symbol: pair.symbol, atrPct: bundle.report?.atrPct }
+        {
+          symbol: pair.symbol,
+          atrPct: bundle.report?.atrPct,
+          candles: bundle.candles,
+          volumeRatio: bundle.report?.volumeRatio,
+        }
       );
       map.set(pair.symbol, {
         symbol: pair.symbol,
@@ -586,12 +595,14 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
 
     // 2. Always ensure the live active symbol from App is represented with freshest chart data
     const activePairMeta = sortedMarketUniverse.find((p) => p.symbol === symbol);
+    const existingBundle = globalMarketScanCache.get(`${symbol}_${timeframe}`);
     const { enabledIndicators: activeEnabled, aggregate: activeAgg } =
       aggregateIndicatorsWithEnabledMap(activeSelectedEvaluated, enabledMap, {
         symbol,
         atrPct: report?.atrPct,
+        candles: existingBundle?.candles,
+        volumeRatio: report?.volumeRatio,
       });
-    const existingBundle = globalMarketScanCache.get(`${symbol}_${timeframe}`);
     map.set(symbol, {
       symbol,
       pairLabel: symbol.replace(/USDT$/, '/USDT'),
@@ -656,6 +667,18 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
     };
   }, [rankedCoins]);
 
+  useEffect(() => {
+    if (marketPulse.total >= 5) {
+      setGlobalMarketBreadthSnapshot({
+        bullPct: marketPulse.bullPct,
+        bearPct: marketPulse.bearPct,
+        longCount: marketPulse.longCount,
+        shortCount: marketPulse.shortCount,
+        total: marketPulse.total,
+      });
+    }
+  }, [marketPulse.bullPct, marketPulse.bearPct, marketPulse.longCount, marketPulse.shortCount, marketPulse.total]);
+
   // Auto-generate live signal immediately whenever score >= 74% AND 6/6 Agents / 0 Veto pass
   useEffect(() => {
     if (!autoSignalEnabled) return;
@@ -671,6 +694,22 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
         const alreadyActive = Boolean(dispatchedSymbols[key] || activeSignalKeySet.has(key));
         if (alreadyActive) {
           reasonUpdates[key] = null;
+          return false;
+        }
+        if (c.aggregate.vetoCode) {
+          reasonUpdates[key] = c.aggregate.vetoCode;
+          return false;
+        }
+        const breadthGuard =
+          marketPulse.total >= 5
+            ? evaluateMarketBreadthConflict({
+                direction: c.aggregate.direction,
+                bullPct: marketPulse.bullPct,
+                bearPct: marketPulse.bearPct,
+              })
+            : { blocked: false };
+        if (breadthGuard.blocked) {
+          reasonUpdates[key] = `Breadth Guard (${marketPulse.bullPct}%B/${marketPulse.bearPct}%S)`;
           return false;
         }
         if (c.quoteVolume24h > 0 && c.quoteVolume24h < 25000) {
@@ -1201,6 +1240,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
             enabledMap={enabledMap}
             livePrices={livePrices}
             onSelectSignalId={(id) => onSelectTpSignalId?.(id)}
+            onCorrectSignalToSlHit={onCorrectSignalToSlHit}
             onClose={() => onSelectTpSignalId?.(null)}
             onOpenIndicatorsTab={onOpenIndicatorsTab}
           />

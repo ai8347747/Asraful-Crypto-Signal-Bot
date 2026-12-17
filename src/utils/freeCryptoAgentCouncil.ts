@@ -11,7 +11,11 @@
  */
 
 import { TechnicalConfluenceReport } from './technicalEngine';
-import { ProIndicatorsSnapshot } from './proIndicators';
+import {
+  evaluateClimaxExhaustionGate,
+  evaluateMarketBreadthConflict,
+  ProIndicatorsSnapshot,
+} from './proIndicators';
 import { FreeCryptoProIntel } from '../services/freeCryptoIntelApi';
 import { OrderflowFootprintReport } from './orderflowFootprintEngine';
 import { NewsSentinelSnapshot } from '../services/freeNewsEngine';
@@ -45,6 +49,11 @@ export function evaluateFreeCryptoAgentCouncil(params: {
   bullVotes: number;
   bearVotes: number;
   blockedVotes: number;
+  warnedAgainstCount?: number;
+  supertrendWarned?: boolean;
+  btcGuardWarned?: boolean;
+  marketBreadthBullPct?: number | null;
+  marketBreadthBearPct?: number | null;
   report: TechnicalConfluenceReport;
   proIndicators: ProIndicatorsSnapshot;
   orderflowReport?: OrderflowFootprintReport;
@@ -59,6 +68,11 @@ export function evaluateFreeCryptoAgentCouncil(params: {
     bullVotes,
     bearVotes,
     blockedVotes,
+    warnedAgainstCount,
+    supertrendWarned,
+    btcGuardWarned,
+    marketBreadthBullPct,
+    marketBreadthBearPct,
     report,
     proIndicators,
     orderflowReport,
@@ -96,6 +110,34 @@ export function evaluateFreeCryptoAgentCouncil(params: {
     const fngScore = newsSentinel?.fng?.score ?? null;
     const isAlt = symbol !== 'BTCUSDT';
 
+    const btcGuard = report.advancedTech?.btcGuard;
+    const isBtcDumpBlock = Boolean(
+      btcGuard &&
+        (btcGuard.regime === 'BTC_DUMP' ||
+          /DUMP\s*BLOCK/i.test(btcGuard.label) ||
+          btcGuard.blocksAltLong)
+    );
+    const btcGuardOpposes = Boolean(
+      btcGuardWarned ||
+        (isAlt &&
+          btcGuard &&
+          ((isLong && (isBtcDumpBlock || btcGuard.regime === 'BTC_BEAR')) ||
+            (!isLong &&
+              (btcGuard.blocksAltShort ||
+                btcGuard.regime === 'BTC_PUMP' ||
+                btcGuard.regime === 'BTC_BULL'))))
+    );
+
+    const breadthConflict = evaluateMarketBreadthConflict({
+      direction,
+      bullPct:
+        marketBreadthBullPct ??
+        report.marketBreadthBullPct ??
+        report.advancedTech?.altBreadth?.altBreadthPct ??
+        null,
+      bearPct: marketBreadthBearPct,
+    });
+
     const counterBtcHard =
       isAlt &&
       ((isLong && btcTrendBias === 'BEAR' && (proIndicators.rsVsBtcPct ?? 0) < 0.75) ||
@@ -110,6 +152,40 @@ export function evaluateFreeCryptoAgentCouncil(params: {
         verdict: 'VETO',
         score: 20,
         reason: 'High-impact USD macro event within ±30m window.',
+      });
+    } else if (breadthConflict.blocked) {
+      vetoReasons.push(breadthConflict.reason || 'Market Breadth Conflict Guard veto');
+      agents.push({
+        id: 'agent_macro',
+        name: 'Macro & BTC Sentinel',
+        role: 'Macro / BTC Guard',
+        verdict: 'VETO',
+        score: 18,
+        reason: breadthConflict.reason || `Market Breadth opposes ${direction}.`,
+      });
+    } else if (isLong && isBtcDumpBlock) {
+      vetoReasons.push(
+        `BTC Guard DUMP BLOCK active (${btcGuard?.detail || 'BTC dump'}) — all LONG signals strictly vetoed`
+      );
+      agents.push({
+        id: 'agent_macro',
+        name: 'Macro & BTC Sentinel',
+        role: 'Macro / BTC Guard',
+        verdict: 'VETO',
+        score: 12,
+        reason: `BTC Guard is in DUMP BLOCK status (${btcGuard?.label || 'BTC_DUMP'}) — all LONG signals blocked regardless of TA score.`,
+      });
+    } else if (btcGuardOpposes) {
+      vetoReasons.push(
+        `NO_TRADE / VETOED: BTC Correlation & Dominance Guard warned against ${direction} (${btcGuard?.label || 'BTC conflict'})`
+      );
+      agents.push({
+        id: 'agent_macro',
+        name: 'Macro & BTC Sentinel',
+        role: 'Macro / BTC Guard',
+        verdict: 'VETO',
+        score: 20,
+        reason: `BTC Correlation & Dominance Guard (${btcGuard?.label || 'Conflict'}) warned against ${direction}.`,
       });
     } else if (isLong && securityAlert) {
       vetoReasons.push(`Security/exploit alert active on ${baseCoin}`);
@@ -172,7 +248,24 @@ export function evaluateFreeCryptoAgentCouncil(params: {
       : (isLong && htf1h === 'BEAR') || (!isLong && htf1h === 'BULL');
     const adxOk = report.adx14 >= 17 && (isLong ? report.diPlus14 >= report.diMinus14 : report.diMinus14 >= report.diPlus14);
 
-    if (htfConflict) {
+    const supertrendDir = report.advancedTech?.supertrend?.direction;
+    const supertrendOpposes = Boolean(
+      supertrendWarned ||
+        (supertrendDir &&
+          ((isLong && supertrendDir !== 'BULLISH') || (!isLong && supertrendDir !== 'BEARISH')))
+    );
+
+    if (supertrendOpposes) {
+      vetoReasons.push(`NO_TRADE / VETOED: Supertrend(10,3) (${supertrendDir || 'OPPOSING'}) warns against ${direction}`);
+      agents.push({
+        id: 'agent_trend',
+        name: 'Trend & HTF Architect',
+        role: 'EMA / HMA / 1H MTF',
+        verdict: 'VETO',
+        score: 22,
+        reason: `Supertrend(10,3) is ${supertrendDir || 'opposing'}; strictly refusing counter-Supertrend ${direction}.`,
+      });
+    } else if (htfConflict) {
       vetoReasons.push(`1H Higher-Timeframe bias (${htf1h}) opposes ${direction}`);
       agents.push({
         id: 'agent_trend',
@@ -215,6 +308,15 @@ export function evaluateFreeCryptoAgentCouncil(params: {
   // AGENT 3: Momentum & Anti-Chase Agent
   {
     const rsi = report.rsi14;
+    const climaxGate = evaluateClimaxExhaustionGate({
+      direction,
+      rsi14: rsi,
+      mfi14: proIndicators.mfi14,
+      cci20: proIndicators.cci20,
+      williamsR14: proIndicators.williamsR14,
+      stochRsiK: proIndicators.stochRsiK,
+      volumeRatio: report.volumeRatio,
+    });
     const overextendedLong = isLong && (rsi > 76 || proIndicators.zScore20 > 2.6 || proIndicators.cci20 > 245);
     const overextendedShort = !isLong && (rsi < 24 || proIndicators.zScore20 < -2.6 || proIndicators.cci20 < -245);
     const wickTrap = proIndicators.priceActionBias === 'BLOCKED';
@@ -224,7 +326,17 @@ export function evaluateFreeCryptoAgentCouncil(params: {
       proIndicators.cciBias === targetBias ||
       proIndicators.williamsBias === targetBias;
 
-    if (overextendedLong || overextendedShort) {
+    if (climaxGate.blocked) {
+      vetoReasons.push(climaxGate.reason || 'CLIMAX_EXHAUSTION_BLOCKED');
+      agents.push({
+        id: 'agent_momentum',
+        name: 'Momentum & Anti-Chase',
+        role: 'RSI / StochRSI / Z-Score',
+        verdict: 'VETO',
+        score: 18,
+        reason: climaxGate.reason || 'CLIMAX_EXHAUSTION_BLOCKED: multi-oscillator climax on >=2.0x volume.',
+      });
+    } else if (overextendedLong || overextendedShort) {
       vetoReasons.push(
         `Anti-Chase veto: RSI ${rsi.toFixed(1)}, Z-Score ${proIndicators.zScore20.toFixed(2)}, CCI ${proIndicators.cci20.toFixed(0)}`
       );
@@ -416,21 +528,28 @@ export function evaluateFreeCryptoAgentCouncil(params: {
     const voteLead = Math.abs(bullVotes - bearVotes);
     const totalVotes = Math.max(1, bullVotes + bearVotes);
     const voteDominance = Math.round((Math.max(bullVotes, bearVotes) / totalVotes) * 100);
+    const effectiveWarnedCount =
+      typeof warnedAgainstCount === 'number'
+        ? warnedAgainstCount
+        : (isLong ? bearVotes : bullVotes) + blockedVotes;
     const strongConsensus =
       indicatorConfidence >= 72 &&
       voteLead >= 4 &&
       blockedVotes <= 2 &&
+      effectiveWarnedCount < 3 &&
       (report.corePillarsPassed >= 3 || indicatorConfidence >= 76);
 
-    if (blockedVotes >= 3) {
-      vetoReasons.push(`${blockedVotes} indicator safety blocks active`);
+    if (effectiveWarnedCount >= 3 || blockedVotes >= 3) {
+      vetoReasons.push(
+        `NO_TRADE / VETOED: ${effectiveWarnedCount} active indicators warned against ${direction} (limit < 3)`
+      );
       agents.push({
         id: 'agent_risk',
         name: 'Risk & Win-Rate Chief',
         role: 'All-Indicator Consensus',
         verdict: 'VETO',
-        score: 25,
-        reason: `${blockedVotes} pro indicators triggered hard safety blocks.`,
+        score: 20,
+        reason: `NO_TRADE / VETOED: ${effectiveWarnedCount} active indicators warned against ${direction} (${blockedVotes} hard blocks).`,
       });
     } else if (strongConsensus) {
       agents.push({

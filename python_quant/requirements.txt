@@ -1,0 +1,7 @@
+# Core FastAPI + Quantitative Pandas-TA Engine dependencies
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0
+numpy>=2.0.0,<3.0.0
+pandas>=2.0.0,<3.0.0
+pandas-ta-classic>=0.9.0

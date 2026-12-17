@@ -5,6 +5,15 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { Server247ScannerWorker } from './serverScannerWorker.ts';
+import {
+  startPythonQuantService,
+  stopPythonQuantService,
+  getPythonQuantHealth,
+  callPythonAnalyze,
+  callPythonPostMortem,
+  loadServerIndicatorWeights,
+  mergeServerIndicatorWeights,
+} from './serverPythonBridge.ts';
 
 dotenv.config();
 
@@ -12,7 +21,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   const getAiClient = () =>
     new GoogleGenAI({
@@ -2409,6 +2418,200 @@ Rules:
     }
   });
 
+  // Helper: fetch historical OHLCV klines anchored around [entryTimestamp - lookback .. hitTimestamp]
+  const tfToMs = (tf: string): number => {
+    const m = tf.trim().toLowerCase();
+    if (m === '1m') return 60_000;
+    if (m === '3m') return 3 * 60_000;
+    if (m === '5m') return 5 * 60_000;
+    if (m === '15m') return 15 * 60_000;
+    if (m === '30m') return 30 * 60_000;
+    if (m === '1h') return 60 * 60_000;
+    if (m === '2h') return 2 * 60 * 60_000;
+    if (m === '4h') return 4 * 60 * 60_000;
+    if (m === '1d') return 24 * 60 * 60_000;
+    return 15 * 60_000;
+  };
+
+  const fetchAnchoredHistoricalKlines = async (
+    symbol: string,
+    timeframe: string,
+    entryTimestamp: number,
+    hitTimestamp: number
+  ): Promise<Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }>> => {
+    const tfLower = String(timeframe || '15m').toLowerCase();
+    const binanceMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1h', '2h': '2h', '4h': '4h', '1d': '1d' };
+    const bybitMap: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D' };
+    const tf = binanceMap[tfLower] ? tfLower : '15m';
+    const intervalMs = tfToMs(tf);
+    const startTime = Math.max(0, entryTimestamp - 120 * intervalMs);
+    const endTime = Math.min(Date.now(), Math.max(hitTimestamp + 10 * intervalMs, entryTimestamp + 60 * intervalMs));
+
+    const fetchT = async (url: string) => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const r = await fetch(url, { signal: ctrl.signal });
+        if (!r.ok) return null;
+        return await r.json();
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+
+    const fapi = await fetchT(
+      `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${binanceMap[tf]}&startTime=${startTime}&endTime=${endTime}&limit=1000`
+    );
+    if (Array.isArray(fapi) && fapi.length >= 40) {
+      return fapi
+        .map((k: any) => ({
+          time: Number(k[0]),
+          open: parseFloat(k[1]),
+          high: parseFloat(k[2]),
+          low: parseFloat(k[3]),
+          close: parseFloat(k[4]),
+          volume: parseFloat(k[5]),
+        }))
+        .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+        .sort((a, b) => a.time - b.time);
+    }
+
+    const bybit = await fetchT(
+      `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitMap[tf]}&start=${startTime}&end=${endTime}&limit=1000`
+    );
+    const bList = bybit?.result?.list;
+    if (Array.isArray(bList) && bList.length >= 40) {
+      return bList
+        .map((k: any) => ({
+          time: Number(k[0]),
+          open: parseFloat(k[1]),
+          high: parseFloat(k[2]),
+          low: parseFloat(k[3]),
+          close: parseFloat(k[4]),
+          volume: parseFloat(k[5]),
+        }))
+        .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0)
+        .sort((a, b) => a.time - b.time);
+    }
+
+    return [];
+  };
+
+  // Python FastAPI Quantitative & Post-Mortem Endpoints
+  app.get('/api/quant/health', async (_req, res) => {
+    const health = await getPythonQuantHealth();
+    res.status(health.healthy ? 200 : 503).json(health);
+  });
+
+  app.get('/api/quant/weights', (_req, res) => {
+    res.json({
+      success: true,
+      weights: loadServerIndicatorWeights(),
+      updatedAt: Date.now(),
+    });
+  });
+
+  app.post('/api/quant/weights', (req, res) => {
+    const incoming = req.body?.weights;
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      return res.status(400).json({ success: false, error: 'Invalid weights object' });
+    }
+    const merged = mergeServerIndicatorWeights(incoming);
+    res.json({ success: true, count: Object.keys(merged).length, weights: merged });
+  });
+
+  app.post('/api/quant/analyze', async (req, res) => {
+    const symbol = String(req.body?.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+    const candles = Array.isArray(req.body?.candles) ? req.body.candles : [];
+    if (candles.length < 35) {
+      return res.status(400).json({ error: 'At least 35 candles are required for Python quant analysis' });
+    }
+    const pyRes = await callPythonAnalyze({
+      symbol,
+      timeframe: String(req.body?.timeframe || '15m'),
+      direction: req.body?.direction === 'SHORT' ? 'SHORT' : req.body?.direction === 'LONG' ? 'LONG' : undefined,
+      candles,
+      btc_candles: Array.isArray(req.body?.btcCandles) ? req.body.btcCandles : undefined,
+      orderflow: req.body?.orderflow && typeof req.body.orderflow === 'object' ? req.body.orderflow : undefined,
+    });
+    if (!pyRes) {
+      return res.status(503).json({ error: 'Python quant engine temporarily unavailable' });
+    }
+    res.json(pyRes);
+  });
+
+  app.post('/api/quant/post-mortem', async (req, res) => {
+    const symbol = String(req.body?.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+
+    const timeframe = String(req.body?.timeframe || '15m');
+    const entryTimestamp = Number(req.body?.entryTimestamp || Date.now());
+    const hitTimestamp = Number(req.body?.hitTimestamp || Date.now());
+    let candles = Array.isArray(req.body?.candles) ? req.body.candles : [];
+    let btcCandles = Array.isArray(req.body?.btcCandles) ? req.body.btcCandles : [];
+
+    const firstTime = candles.length > 0 ? Number(candles[0].time) : Infinity;
+    const lastTime = candles.length > 0 ? Number(candles[candles.length - 1].time) : 0;
+    const needsAnchoredFetch =
+      candles.length < 60 ||
+      entryTimestamp < firstTime + 35 * tfToMs(timeframe) ||
+      hitTimestamp > lastTime;
+
+    if (needsAnchoredFetch) {
+      const anchored = await fetchAnchoredHistoricalKlines(symbol, timeframe, entryTimestamp, hitTimestamp);
+      if (anchored.length >= 40) {
+        candles = anchored;
+      }
+      if (symbol !== 'BTCUSDT' && (btcCandles.length < 40 || needsAnchoredFetch)) {
+        const anchoredBtc = await fetchAnchoredHistoricalKlines('BTCUSDT', timeframe, entryTimestamp, hitTimestamp);
+        if (anchoredBtc.length >= 40) {
+          btcCandles = anchoredBtc;
+        }
+      }
+    }
+
+    if (candles.length < 40) {
+      return res.status(422).json({ error: `Insufficient historical candles (${candles.length}) for ${symbol}` });
+    }
+
+    const pyRes = await callPythonPostMortem({
+      symbol,
+      mode: req.body?.mode === 'SL' ? 'SL' : 'TP',
+      direction: req.body?.direction === 'SHORT' ? 'SHORT' : 'LONG',
+      timeframe,
+      entry_price: Number(req.body?.entryPrice) || 1,
+      stop_loss: Number(req.body?.stopLoss) || 1,
+      original_stop_loss: req.body?.originalStopLoss ? Number(req.body.originalStopLoss) : undefined,
+      tp_targets: Array.isArray(req.body?.tpTargets) ? req.body.tpTargets : undefined,
+      tp1: req.body?.tp1 ? Number(req.body.tp1) : undefined,
+      entry_timestamp: entryTimestamp,
+      hit_timestamp: hitTimestamp,
+      hit_price: req.body?.hitPrice ? Number(req.body.hitPrice) : undefined,
+      leverage: Number(req.body?.leverage) || 5,
+      candles,
+      btc_candles: btcCandles.length >= 20 ? btcCandles : undefined,
+      entry_indicator_snapshot: Array.isArray(req.body?.entryIndicatorSnapshot)
+        ? req.body.entryIndicatorSnapshot
+        : undefined,
+      orderflow_snapshot:
+        req.body?.orderflowSnapshot && typeof req.body.orderflowSnapshot === 'object'
+          ? req.body.orderflowSnapshot
+          : undefined,
+    });
+
+    if (!pyRes) {
+      return res.status(503).json({ error: 'Python post-mortem engine temporarily unavailable' });
+    }
+    res.json({ ...pyRes, serverWeights: loadServerIndicatorWeights() });
+  });
+
   // Real-time live upstream infrastructure & exchange latency probe (zero hardcoded/mock statuses)
   app.get('/api/system/live-health', async (_req, res) => {
     const probeUrl = async (url: string) => {
@@ -2425,10 +2628,11 @@ Rules:
       }
     };
 
-    const [binanceProbe, bybitProbe, okxProbe] = await Promise.all([
+    const [binanceProbe, bybitProbe, okxProbe, pythonHealth] = await Promise.all([
       probeUrl('https://fapi.binance.com/fapi/v1/ping'),
       probeUrl('https://api.bybit.com/v5/market/time'),
       probeUrl('https://www.okx.com/api/v5/public/time'),
+      getPythonQuantHealth(),
     ]);
 
     const now = Date.now();
@@ -2473,6 +2677,17 @@ Rules:
           uptimePercent: 100,
           lastChecked: now,
           errorMessage: `PID ${process.pid} • ${liveStats.scansCompleted} scans • ${uptimeHours}h uptime`,
+        },
+        {
+          serviceName: 'Python FastAPI Quant Microservice',
+          category: 'BACKEND',
+          status: pythonHealth.healthy ? 'ONLINE' : 'DISCONNECTED',
+          latencyMs: 2,
+          uptimePercent: pythonHealth.healthy ? 100 : 0,
+          lastChecked: now,
+          errorMessage: pythonHealth.healthy
+            ? `PID ${pythonHealth.pid ?? 'active'} • Port ${pythonHealth.port} • Pandas-TA 18-Indicator Engine`
+            : pythonHealth.lastError || 'Starting Python FastAPI quant engine...',
         },
         {
           serviceName: 'Binance USDT-M Futures Live Feed',
@@ -2601,11 +2816,14 @@ Rules:
     });
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const liveStats = getLiveWorkerStats();
+    const pythonHealth = await getPythonQuantHealth();
     res.json({
       status: 'HEALTHY',
       scannerActive: true,
+      pythonQuantHealthy: pythonHealth.healthy,
+      pythonQuantPid: pythonHealth.pid,
       scansCompleted: liveStats.scansCompleted,
       pairsAnalyzed: liveStats.pairsAnalyzed,
       signalsCount: serverScanner.getSignals().length,
@@ -2669,6 +2887,8 @@ Rules:
   const PORT = Number(process.env.PORT) || 3000;
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT} (${isDevMode ? 'development' : 'production'})`);
+    // Start supervised Python FastAPI Quant/ML microservice on 127.0.0.1:8001
+    startPythonQuantService();
     // Start 24/7 autonomous market scanner after Express binds PORT
     serverScanner.start();
   });
@@ -2680,6 +2900,7 @@ Rules:
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down cleanly...`);
     serverScanner.stop();
+    stopPythonQuantService();
     clearInterval(telegramQueueTimer);
     const forceTimer = setTimeout(() => process.exit(0), 3000);
     forceTimer.unref();

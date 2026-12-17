@@ -120,6 +120,36 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidIndicatorWeight(data) {
+      return data.keys().hasAll([
+          'indicatorId', 'wins', 'losses', 'falseVetoes', 'correctVetoes',
+          'historicalWinRatePct', 'regimeFitPct', 'hybridWeightScore',
+          'falseVetoRatePct', 'needsCalibration', 'voteWeight',
+          'sharedFeed', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'indicatorId', 'wins', 'losses', 'falseVetoes', 'correctVetoes',
+          'historicalWinRatePct', 'regimeFitPct', 'hybridWeightScore',
+          'falseVetoRatePct', 'needsCalibration', 'voteWeight',
+          'sharedFeed', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.indicatorId is string && data.indicatorId.size() >= 2 && data.indicatorId.size() <= 64 && isValidId(data.indicatorId)
+        && data.wins is number && data.wins >= 0 && data.wins <= 1000000
+        && data.losses is number && data.losses >= 0 && data.losses <= 1000000
+        && data.falseVetoes is number && data.falseVetoes >= 0 && data.falseVetoes <= 1000000
+        && data.correctVetoes is number && data.correctVetoes >= 0 && data.correctVetoes <= 1000000
+        && data.historicalWinRatePct is number && data.historicalWinRatePct >= 0 && data.historicalWinRatePct <= 100
+        && data.regimeFitPct is number && data.regimeFitPct >= 0 && data.regimeFitPct <= 100
+        && data.hybridWeightScore is number && data.hybridWeightScore >= 0 && data.hybridWeightScore <= 100
+        && data.falseVetoRatePct is number && data.falseVetoRatePct >= 0 && data.falseVetoRatePct <= 100
+        && data.needsCalibration is bool
+        && data.voteWeight is number && data.voteWeight >= 0.5 && data.voteWeight <= 5.0
+        && data.sharedFeed is bool && data.sharedFeed == true
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // FCM Device Tokens Collection
     match /device_tokens/{tokenId} {
       allow get: if isValidId(tokenId) && isVerifiedUser() && (resource == null || existing().ownerId == request.auth.uid || isAdmin());
@@ -194,6 +224,36 @@ service cloud.firestore {
           ])
         );
       allow delete: if isValidId(summaryId) && isAdmin();
+    }
+
+    // Self-Learning Hybrid Indicator Weights & Accuracy Collection
+    match /indicator_weights/{indicatorId} {
+      allow get: if isValidId(indicatorId) && (resource == null || existing().sharedFeed == true || isAdmin());
+      allow list: if existing().sharedFeed == true || isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(indicatorId)
+        && isValidIndicatorWeight(incoming())
+        && incoming().indicatorId == indicatorId
+        && (incoming().ownerId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(indicatorId)
+        && isValidIndicatorWeight(incoming())
+        && (isAdmin() || existing().ownerId == request.auth.uid)
+        && incoming().indicatorId == existing().indicatorId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'wins', 'losses', 'falseVetoes', 'correctVetoes',
+            'historicalWinRatePct', 'regimeFitPct', 'hybridWeightScore',
+            'falseVetoRatePct', 'needsCalibration', 'voteWeight', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(indicatorId) && isAdmin();
     }
   }
 }

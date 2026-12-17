@@ -459,7 +459,10 @@ export function computeInstitutionalAiModules(
     | 'Balanced Basis' = 'Balanced Basis';
   let basisVote: InstitutionalAiVote = 'NEUTRAL';
 
-  if (basisBps > 1.5 && fundingRatePct < 0.035 && lastPrice >= vwapProxy) {
+  if (basisBps < -5) {
+    backingLabel = 'Spot Distribution';
+    basisVote = 'BEAR';
+  } else if (basisBps > 1.5 && fundingRatePct < 0.035 && lastPrice >= vwapProxy) {
     backingLabel = 'Spot-Backed Demand';
     basisVote = 'BULL';
   } else if (fundingRatePct >= 0.035 && basisBps > 12) {

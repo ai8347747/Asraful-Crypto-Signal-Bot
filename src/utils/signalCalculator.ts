@@ -843,8 +843,18 @@ export function calculateVipSignalPackage(params: {
       : undefined);
 
   // 2. Determine confirmed breakout/breakdown/retest vs wait-for-retest/close relative to live price
+  const ichimokuPos = resolvedTechReport?.advancedTech?.ichimoku?.position;
+  const fallbackSetupStatus: 'CONFIRMED BREAKDOWN' | 'CONFIRMED BREAKOUT' | 'CONFIRMED RETEST' | 'WAIT FOR RETEST / CLOSE' =
+    isLong
+      ? ichimokuPos && ichimokuPos !== 'ABOVE_CLOUD'
+        ? 'CONFIRMED RETEST'
+        : 'CONFIRMED BREAKOUT'
+      : 'CONFIRMED BREAKDOWN';
   let setupStatus: 'CONFIRMED BREAKDOWN' | 'CONFIRMED BREAKOUT' | 'CONFIRMED RETEST' | 'WAIT FOR RETEST / CLOSE' =
-    resolvedTechReport?.setupStatus ?? (isLong ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN');
+    resolvedTechReport?.setupStatus ?? fallbackSetupStatus;
+  if (isLong && setupStatus === 'CONFIRMED BREAKOUT' && ichimokuPos && ichimokuPos !== 'ABOVE_CLOUD') {
+    setupStatus = 'CONFIRMED RETEST';
+  }
   let setupStatusReason = resolvedTechReport?.setupStatusReason || 'Confirmed closed candle trigger';
   if (resolvedTechReport) {
     if (!isLong && safePrice > resolvedTechReport.closePrice + effectiveAtr * 0.65) {

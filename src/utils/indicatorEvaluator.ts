@@ -21,7 +21,15 @@ import { formatSignalPrice } from './signalCenterStore';
 import { isIndicatorEnabled, loadEnabledIndicators } from './indicatorRegistry';
 import { loadAllIndicatorConfigs } from './indicatorConfigStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
-import { computeProIndicators, ProIndicatorsSnapshot } from './proIndicators';
+import {
+  computeProIndicators,
+  evaluateClimaxExhaustionGate,
+  evaluateMarketBreadthConflict,
+  getGlobalMarketBreadthSnapshot,
+  setGlobalMarketBreadthSnapshot,
+  type MarketBreadthSnapshot,
+  ProIndicatorsSnapshot,
+} from './proIndicators';
 import { evaluateFreeCryptoAgentCouncil, FreeAgentCouncilVerdict } from './freeCryptoAgentCouncil';
 import { FreeCryptoProIntel, getCachedFreeProIntel } from '../services/freeCryptoIntelApi';
 import { NewsSentinelSnapshot, getCachedNewsSentinelSnapshot } from '../services/freeNewsEngine';
@@ -34,6 +42,11 @@ import {
   applyCorrelationClusterDeduplication,
   computeBayesianAdaptiveMultiplier,
 } from './advancedMathCore';
+import {
+  downgradeCalibratedVetoes,
+  getIndicatorHybridMetrics,
+  loadHybridReliabilityState,
+} from './hybridIndicatorReliability';
 
 export type IndicatorCategoryName =
   | 'Trend & Moving Averages'
@@ -69,6 +82,7 @@ export interface EvaluatedIndicatorItem {
   badge: string;
   reading: string;
   detail: string;
+  softWarning?: boolean;
 }
 
 export interface CategoryConsensus {
@@ -97,7 +111,19 @@ export interface IndicatorAggregateResult {
   categorySummary: CategoryConsensus[];
   topDrivers: EvaluatedIndicatorItem[];
   highBetaProfile?: HighBetaWeightingProfile;
+  warnedAgainstCount?: number;
+  supertrendWarned?: boolean;
+  btcGuardWarned?: boolean;
+  vetoCode?: 'NO_TRADE / VETOED' | 'CLIMAX_EXHAUSTION_BLOCKED';
+  vetoReason?: string;
 }
+
+export {
+  setGlobalMarketBreadthSnapshot,
+  getGlobalMarketBreadthSnapshot,
+  evaluateMarketBreadthConflict,
+  type MarketBreadthSnapshot,
+};
 
 export interface ScannedCoinRawBundle {
   symbol: string;
@@ -135,8 +161,17 @@ export function buildEvaluatedIndicatorItems(params: {
   smcResult?: SMCAnalysisResult;
   orderflowReport?: OrderflowFootprintReport;
   proIndicators?: ProIndicatorsSnapshot;
+  preserveRawVetoes?: boolean;
 }): EvaluatedIndicatorItem[] {
-  const { report, institutionalData, aiSuite, smcResult, orderflowReport, proIndicators } = params;
+  const {
+    report,
+    institutionalData,
+    aiSuite,
+    smcResult,
+    orderflowReport,
+    proIndicators,
+    preserveRawVetoes = false,
+  } = params;
   const items: EvaluatedIndicatorItem[] = [];
   const checks = report?.advancedTech?.checks || [];
   const pillars = report?.pillars || [];
@@ -459,22 +494,28 @@ export function buildEvaluatedIndicatorItems(params: {
       detail: 'Fibonacci regime filter (≥61.8 consolidation, ≥62.5 low-KER blocks sideways chop traps).',
     });
 
+    const effectiveZVol = Math.max(volRatio, proIndicators.zScoreVolRatio || 0);
+    const zPumpExhaustion = proIndicators.zScore20 > 2.0 && effectiveZVol > 5.0;
+    const zDumpExhaustion = proIndicators.zScore20 < -2.0 && effectiveZVol > 5.0;
+    const zBlocked = proIndicators.isOverextendedChase || zPumpExhaustion || zDumpExhaustion;
     items.push({
       id: 'zscore_20',
       name: 'Mean-Reversion Z-Score (20) Anti-Chase',
       category: 'Oscillators & Volatility',
-      signal: proIndicators.isOverextendedChase
+      signal: zBlocked
         ? 'BLOCKED'
-        : proIndicators.zScore20 > 0.25 && proIndicators.zScore20 < 2.35
+        : proIndicators.zScore20 > 0.25 && proIndicators.zScore20 <= 2.0
         ? 'BULLISH'
-        : proIndicators.zScore20 < -0.25 && proIndicators.zScore20 > -2.35
+        : proIndicators.zScore20 < -0.25 && proIndicators.zScore20 >= -2.0
         ? 'BEARISH'
         : 'NEUTRAL',
-      badge: `Z ${proIndicators.zScore20 >= 0 ? '+' : ''}${proIndicators.zScore20.toFixed(2)}σ`,
-      reading: `${proIndicators.zScore20.toFixed(2)}σ from 20-bar mean (${
-        proIndicators.isOverextendedChase ? 'Extreme Climax Block' : 'Healthy Trend Band'
-      })`,
-      detail: 'Prevents entering extreme parabolic climax spikes (>±2.60σ) that snap back into SL.',
+      badge: `Z ${proIndicators.zScore20 >= 0 ? '+' : ''}${proIndicators.zScore20.toFixed(2)}σ · ${effectiveZVol.toFixed(1)}x`,
+      reading: zPumpExhaustion
+        ? `+${proIndicators.zScore20.toFixed(2)}σ · ${effectiveZVol.toFixed(1)}x Vol (Overextended Exhausted Pump Warning)`
+        : zDumpExhaustion
+        ? `${proIndicators.zScore20.toFixed(2)}σ · ${effectiveZVol.toFixed(1)}x Vol (Capitulation Flush Exhaustion Warning)`
+        : `${proIndicators.zScore20.toFixed(2)}σ from 20-bar mean (${proIndicators.zScoreStatusLabel})`,
+      detail: 'Flags Z-Score >+2.0σ with >5x volume as an exhausted pump warning and blocks chasing ±2.60σ extremes.',
     });
   }
 
@@ -705,13 +746,217 @@ export function buildEvaluatedIndicatorItems(params: {
     });
   }
 
+  // Downgrade hard 'BLOCKED' vetoes to soft warnings for indicators with >40% False Veto Rate
+  if (!preserveRawVetoes) {
+    const reliabilityState = loadHybridReliabilityState();
+    return downgradeCalibratedVetoes(items, reliabilityState).map((item) => {
+      if (/SOFT WARN/i.test(item.badge)) {
+        return { ...item, softWarning: true };
+      }
+      return item;
+    });
+  }
+
   return items;
+}
+
+function resolveEffectiveMarketBreadth(
+  explicitBullPct?: number | null,
+  explicitBearPct?: number | null
+): { bullPct: number | null; bearPct: number | null } {
+  if (typeof explicitBullPct === 'number' && Number.isFinite(explicitBullPct)) {
+    return {
+      bullPct: explicitBullPct,
+      bearPct: typeof explicitBearPct === 'number' && Number.isFinite(explicitBearPct) ? explicitBearPct : null,
+    };
+  }
+  const snap = getGlobalMarketBreadthSnapshot();
+  if (snap) {
+    return { bullPct: snap.bullPct, bearPct: snap.bearPct };
+  }
+  if (sharedMarketScanCache.size >= 10) {
+    let longCount = 0;
+    let shortCount = 0;
+    let total = 0;
+    for (const bundle of sharedMarketScanCache.values()) {
+      total += 1;
+      if (bundle.report?.direction === 'LONG' || bundle.report?.emaAlignment === 'BULLISH') longCount += 1;
+      else if (bundle.report?.direction === 'SHORT' || bundle.report?.emaAlignment === 'BEARISH') shortCount += 1;
+    }
+    if (total >= 10) {
+      const bullPct = Math.round((longCount / total) * 100);
+      const bearPct = Math.round((shortCount / total) * 100);
+      setGlobalMarketBreadthSnapshot({ bullPct, bearPct, longCount, shortCount, total });
+      return { bullPct, bearPct };
+    }
+  }
+  return { bullPct: null, bearPct: null };
+}
+
+function extractNumericFromIndicator(item: EvaluatedIndicatorItem | undefined, regex: RegExp): number | null {
+  if (!item) return null;
+  const hay = `${item.badge || ''} ${item.reading || ''}`;
+  const m = hay.match(regex);
+  if (!m) return null;
+  const v = parseFloat(m[1]);
+  return Number.isFinite(v) ? v : null;
+}
+
+function evaluateWarningAndExhaustionVetoes(params: {
+  enabledIndicators: EvaluatedIndicatorItem[];
+  direction: 'LONG' | 'SHORT';
+  symbol?: string | null;
+  candles?: TechnicalCandle[];
+  volumeRatio?: number | null;
+  marketBreadthBullPct?: number | null;
+  marketBreadthBearPct?: number | null;
+}): {
+  warnedAgainstCount: number;
+  supertrendWarned: boolean;
+  btcGuardWarned: boolean;
+  vetoCode?: 'NO_TRADE / VETOED' | 'CLIMAX_EXHAUSTION_BLOCKED';
+  vetoReason?: string;
+} {
+  const { enabledIndicators, direction, symbol, candles } = params;
+  const opposingSignal = direction === 'LONG' ? 'BEARISH' : 'BULLISH';
+  const isBtcPair = (symbol || '').toUpperCase() === 'BTCUSDT';
+
+  const warnedItems = enabledIndicators.filter(
+    (ind) => ind.signal === 'BLOCKED' || ind.signal === opposingSignal
+  );
+  const warnedAgainstCount = warnedItems.length;
+
+  const supertrendInd = enabledIndicators.find((ind) => ind.id === 'supertrend');
+  const supertrendWarned = Boolean(
+    supertrendInd && (supertrendInd.signal === 'BLOCKED' || supertrendInd.signal === opposingSignal)
+  );
+
+  const btcGuardInd = enabledIndicators.find(
+    (ind) => ind.id === 'check_btc_guard' || ind.id === 'btc_guard'
+  );
+  const btcGuardWarned = Boolean(
+    !isBtcPair &&
+      btcGuardInd &&
+      (btcGuardInd.signal === 'BLOCKED' || btcGuardInd.signal === opposingSignal)
+  );
+
+  // Rule 3: Climax Exhaustion Check (RSI, WR, CCI, MFI, StochRSI %K + Volume >= 2.0x)
+  const rsiVal = extractNumericFromIndicator(
+    enabledIndicators.find((i) => i.id === 'rsi_14'),
+    /RSI(?:\(14\))?\s*([\d.]+)/i
+  );
+  const mfiVal = extractNumericFromIndicator(
+    enabledIndicators.find((i) => i.id === 'mfi_14'),
+    /MFI\s*([\d.]+)/i
+  );
+  const cciVal = extractNumericFromIndicator(
+    enabledIndicators.find((i) => i.id === 'cci_20'),
+    /CCI(?:\(20\))?\s*([+-]?[\d.]+)/i
+  );
+  const wrVal = extractNumericFromIndicator(
+    enabledIndicators.find((i) => i.id === 'williams_r'),
+    /%R(?:\(14\))?\s*([+-]?[\d.]+)/i
+  );
+  const stochKVal = extractNumericFromIndicator(
+    enabledIndicators.find((i) => i.id === 'stoch_rsi'),
+    /K\s*([\d.]+)/i
+  );
+  const vwapVolVal = extractNumericFromIndicator(
+    enabledIndicators.find((i) => i.id === 'vwap_vol'),
+    /([\d.]+)x/i
+  );
+  const climaxCheck = evaluateClimaxExhaustionGate({
+    direction,
+    candles,
+    rsi14: rsiVal,
+    mfi14: mfiVal,
+    cci20: cciVal,
+    williamsR14: wrVal,
+    stochRsiK: stochKVal,
+    volumeRatio:
+      typeof params.volumeRatio === 'number' && Number.isFinite(params.volumeRatio)
+        ? params.volumeRatio
+        : vwapVolVal,
+  });
+
+  if (climaxCheck.blocked) {
+    return {
+      warnedAgainstCount,
+      supertrendWarned,
+      btcGuardWarned,
+      vetoCode: 'CLIMAX_EXHAUSTION_BLOCKED',
+      vetoReason: climaxCheck.reason,
+    };
+  }
+
+  // Rule 1: Warning Veto (Supertrend OR BTC Guard warning OR >= 3 active indicators warned against)
+  if (supertrendWarned) {
+    return {
+      warnedAgainstCount,
+      supertrendWarned,
+      btcGuardWarned,
+      vetoCode: 'NO_TRADE / VETOED',
+      vetoReason: `NO_TRADE / VETOED: Supertrend warned against ${direction} (${supertrendInd?.badge || opposingSignal})`,
+    };
+  }
+  if (btcGuardWarned) {
+    return {
+      warnedAgainstCount,
+      supertrendWarned,
+      btcGuardWarned,
+      vetoCode: 'NO_TRADE / VETOED',
+      vetoReason: `NO_TRADE / VETOED: BTC Correlation & Dominance Guard warned against ${direction} (${btcGuardInd?.badge || opposingSignal})`,
+    };
+  }
+  if (warnedAgainstCount >= 3) {
+    const names = warnedItems.slice(0, 4).map((i) => i.name).join(', ');
+    return {
+      warnedAgainstCount,
+      supertrendWarned,
+      btcGuardWarned,
+      vetoCode: 'NO_TRADE / VETOED',
+      vetoReason: `NO_TRADE / VETOED: ${warnedAgainstCount} active indicators warned against ${direction} (${names})`,
+    };
+  }
+
+  // Rule 2: Market Breadth Conflict Guard
+  const breadth = resolveEffectiveMarketBreadth(
+    params.marketBreadthBullPct,
+    params.marketBreadthBearPct
+  );
+  const breadthConflict = evaluateMarketBreadthConflict({
+    direction,
+    bullPct: breadth.bullPct,
+    bearPct: breadth.bearPct,
+  });
+  if (breadthConflict.blocked) {
+    return {
+      warnedAgainstCount,
+      supertrendWarned,
+      btcGuardWarned,
+      vetoCode: 'NO_TRADE / VETOED',
+      vetoReason: `NO_TRADE / VETOED: ${breadthConflict.reason}`,
+    };
+  }
+
+  return {
+    warnedAgainstCount,
+    supertrendWarned,
+    btcGuardWarned,
+  };
 }
 
 export function aggregateIndicatorsWithEnabledMap(
   allIndicators: EvaluatedIndicatorItem[],
   enabledMap: Record<string, boolean>,
-  dynamicContext?: { symbol?: string | null; atrPct?: number | null }
+  dynamicContext?: {
+    symbol?: string | null;
+    atrPct?: number | null;
+    candles?: TechnicalCandle[];
+    volumeRatio?: number | null;
+    marketBreadthBullPct?: number | null;
+    marketBreadthBearPct?: number | null;
+  }
 ): {
   enabledIndicators: EvaluatedIndicatorItem[];
   aggregate: IndicatorAggregateResult;
@@ -738,16 +983,25 @@ export function aggregateIndicatorsWithEnabledMap(
     atr15mPct: resolvedAtrPct,
   });
 
+  const reliabilityState = loadHybridReliabilityState();
+  const indCategoryMap = new Map(enabledIndicators.map((i) => [i.id, i.category]));
+
   const weightOf = (id: string): number => {
     const w = savedConfigs[id]?.voteWeight;
     const baseWeight = typeof w === 'number' && Number.isFinite(w) ? Math.max(1, Math.min(5, Math.round(w))) : 1;
     const dynMult = getDynamicIndicatorWeightMultiplier(id, highBetaProfile);
+    const hybridMetrics = getIndicatorHybridMetrics({
+      indicatorId: id,
+      category: indCategoryMap.get(id),
+      regimeContext: { atrPct: resolvedAtrPct },
+      stateOverride: reliabilityState,
+    });
     const bayesMult = computeBayesianAdaptiveMultiplier({
       indicatorId: id,
-      historicalWinRate: 0.68,
+      historicalWinRate: hybridMetrics.historicalAccuracyPct / 100,
       volatilityRegimeFactor: resolvedAtrPct ? Math.max(0.7, resolvedAtrPct / 1.1) : 1.0,
     });
-    return Number((baseWeight * dynMult * bayesMult).toFixed(2));
+    return Number((baseWeight * dynMult * bayesMult * hybridMetrics.hybridWeightMultiplier).toFixed(2));
   };
 
   const deduplicated = applyCorrelationClusterDeduplication(enabledIndicators, weightOf);
@@ -785,20 +1039,36 @@ export function aggregateIndicatorsWithEnabledMap(
     confidence = Math.max(0, Math.min(98, Math.round(rawScore - blockedPenalty)));
   }
 
+  const vetoEval =
+    direction === 'LONG' || direction === 'SHORT'
+      ? evaluateWarningAndExhaustionVetoes({
+          enabledIndicators,
+          direction,
+          symbol: dynamicContext?.symbol,
+          candles: dynamicContext?.candles,
+          volumeRatio: dynamicContext?.volumeRatio,
+          marketBreadthBullPct: dynamicContext?.marketBreadthBullPct,
+          marketBreadthBearPct: dynamicContext?.marketBreadthBearPct,
+        })
+      : { warnedAgainstCount: 0, supertrendWarned: false, btcGuardWarned: false };
+
   const voteLead = Math.abs(weightedBull - weightedBear);
+  const hardVetoActive = Boolean(vetoEval.vetoCode);
   const isSniperTier =
+    !hardVetoActive &&
     confidence >= SNIPER_CONFIDENCE_THRESHOLD &&
     voteLead >= 3 &&
     blockedVotes <= 2 &&
     (direction === 'LONG' || direction === 'SHORT') &&
     enabledIndicators.length > 0;
   const isHighProbTier =
+    !hardVetoActive &&
     confidence >= SIGNAL_CONFIDENCE_THRESHOLD &&
     voteLead >= 2 &&
     blockedVotes <= 2 &&
     (direction === 'LONG' || direction === 'SHORT') &&
     enabledIndicators.length > 0;
-  const qualifiesOver65 = isSniperTier || isHighProbTier;
+  const qualifiesOver65 = !hardVetoActive && (isSniperTier || isHighProbTier);
   const tier: 'SNIPER' | 'HIGH_PROBABILITY' | 'WAIT' = isSniperTier
     ? 'SNIPER'
     : isHighProbTier
@@ -854,12 +1124,17 @@ export function aggregateIndicatorsWithEnabledMap(
       categorySummary,
       topDrivers,
       highBetaProfile,
+      warnedAgainstCount: vetoEval.warnedAgainstCount,
+      supertrendWarned: vetoEval.supertrendWarned,
+      btcGuardWarned: vetoEval.btcGuardWarned,
+      vetoCode: vetoEval.vetoCode,
+      vetoReason: vetoEval.vetoReason,
     },
   };
 }
 
 /**
- * Enforces the user's live Indicators tab ON/OFF switchboard in all signal generation pipelines.
+ * Enforces the user's live Indicators tab ON/OFF switchboard + Warning/Breadth/Exhaustion vetoes in all signal pipelines.
  */
 export function evaluateEnabledIndicatorsGate(params: {
   allIndicators: EvaluatedIndicatorItem[];
@@ -868,15 +1143,34 @@ export function evaluateEnabledIndicatorsGate(params: {
   minConfidence?: number;
   symbol?: string;
   atrPct?: number;
+  candles?: TechnicalCandle[];
+  volumeRatio?: number | null;
+  marketBreadthBullPct?: number | null;
+  marketBreadthBearPct?: number | null;
 }): {
   allowed: boolean;
   reason?: string;
   aggregate: IndicatorAggregateResult;
 } {
-  const { allIndicators, enabledMap, direction, minConfidence = 58, symbol, atrPct } = params;
-  const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, enabledMap, {
+  const {
+    allIndicators,
+    enabledMap,
+    direction,
+    minConfidence = 58,
     symbol,
     atrPct,
+    candles,
+    volumeRatio,
+    marketBreadthBullPct,
+    marketBreadthBearPct,
+  } = params;
+  const { enabledIndicators, aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, enabledMap, {
+    symbol,
+    atrPct,
+    candles,
+    volumeRatio,
+    marketBreadthBullPct,
+    marketBreadthBearPct,
   });
 
   if (aggregate.enabledCount === 0) {
@@ -884,6 +1178,32 @@ export function evaluateEnabledIndicatorsGate(params: {
       allowed: false,
       aggregate,
       reason: 'All indicators are toggled OFF in Indicators tab',
+    };
+  }
+
+  const dirVetoes = evaluateWarningAndExhaustionVetoes({
+    enabledIndicators,
+    direction,
+    symbol,
+    candles,
+    volumeRatio,
+    marketBreadthBullPct,
+    marketBreadthBearPct,
+  });
+  if (dirVetoes.vetoCode) {
+    return {
+      allowed: false,
+      aggregate: {
+        ...aggregate,
+        qualifiesOver65: false,
+        tier: 'WAIT',
+        warnedAgainstCount: dirVetoes.warnedAgainstCount,
+        supertrendWarned: dirVetoes.supertrendWarned,
+        btcGuardWarned: dirVetoes.btcGuardWarned,
+        vetoCode: dirVetoes.vetoCode,
+        vetoReason: dirVetoes.vetoReason,
+      },
+      reason: dirVetoes.vetoReason || dirVetoes.vetoCode,
     };
   }
 
@@ -1054,9 +1374,14 @@ export function analyzeCoinWithAllIndicators(params: {
   });
 
   const activeEnabledMap = enabledMap ?? loadEnabledIndicators();
+  const breadthResolved = resolveEffectiveMarketBreadth(altBreadthPct);
   const { aggregate } = aggregateIndicatorsWithEnabledMap(allIndicators, activeEnabledMap, {
     symbol: pair.symbol,
     atrPct: report.atrPct,
+    candles,
+    volumeRatio: report.volumeRatio,
+    marketBreadthBullPct: breadthResolved.bullPct,
+    marketBreadthBearPct: breadthResolved.bearPct,
   });
   const agentVerdict = evaluateFreeCryptoAgentCouncil({
     symbol: pair.symbol,
@@ -1065,6 +1390,11 @@ export function analyzeCoinWithAllIndicators(params: {
     bullVotes: aggregate.bullVotes,
     bearVotes: aggregate.bearVotes,
     blockedVotes: aggregate.blockedVotes,
+    warnedAgainstCount: aggregate.warnedAgainstCount,
+    supertrendWarned: aggregate.supertrendWarned,
+    btcGuardWarned: aggregate.btcGuardWarned,
+    marketBreadthBullPct: breadthResolved.bullPct,
+    marketBreadthBearPct: breadthResolved.bearPct,
     report,
     proIndicators,
     orderflowReport,

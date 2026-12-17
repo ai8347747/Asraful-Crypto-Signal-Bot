@@ -56,7 +56,7 @@ import {
   analyzeOrderflowFootprint,
   fetchOrderflowSnapshot,
 } from './orderflowFootprintEngine';
-import { computeProIndicators } from './proIndicators';
+import { computeProIndicators, setGlobalMarketBreadthSnapshot } from './proIndicators';
 import { evaluateFreeCryptoAgentCouncil } from './freeCryptoAgentCouncil';
 import { fetchFreeCryptoProIntel } from '../services/freeCryptoIntelApi';
 import { calculateInstitutionalIndicators } from './institutionalIndicators';
@@ -221,6 +221,30 @@ export class RealtimeTickEngine {
     if (alts.length === 0) return null;
     const positiveCount = alts.filter((p) => p.change24hPct > 0).length;
     return Number(((positiveCount / alts.length) * 100).toFixed(1));
+  }
+
+  private computeLiveMarketBreadth(): { bullPct: number | null; bearPct: number | null } {
+    let longCount = 0;
+    let shortCount = 0;
+    let total = 0;
+    const activeTf = this.getEffectiveStreamTf();
+    for (const s of this.latestScores.values()) {
+      if (s.timeframe !== activeTf) continue;
+      total += 1;
+      if (s.direction === 'LONG') longCount += 1;
+      else if (s.direction === 'SHORT') shortCount += 1;
+    }
+    if (total >= 10) {
+      const bullPct = Math.round((longCount / total) * 100);
+      const bearPct = Math.round((shortCount / total) * 100);
+      setGlobalMarketBreadthSnapshot({ bullPct, bearPct, longCount, shortCount, total });
+      return { bullPct, bearPct };
+    }
+    const top20Bull = this.computeTop20AltBreadthPct();
+    if (top20Bull !== null) {
+      setGlobalMarketBreadthSnapshot({ bullPct: top20Bull });
+    }
+    return { bullPct: top20Bull, bearPct: null };
   }
 
   private applyCoveragePartition(allPairs: DiscoveredPair[]): void {
@@ -1375,12 +1399,17 @@ export class RealtimeTickEngine {
         orderflowReport,
         proIndicators: proInds,
       });
+      const liveBreadth = this.computeLiveMarketBreadth();
       const rtToggleGate = evaluateEnabledIndicatorsGate({
         allIndicators: rtEvaluatedAtEntry,
         enabledMap: rtEnabledMap,
         direction: baseSignal.direction,
         symbol: baseSignal.symbol,
         atrPct: enrichedReport.atrPct,
+        candles: candlesSnapshot,
+        volumeRatio: enrichedReport.volumeRatio,
+        marketBreadthBullPct: liveBreadth.bullPct,
+        marketBreadthBearPct: liveBreadth.bearPct,
       });
       if (!rtToggleGate.allowed) {
         return;
@@ -1405,6 +1434,11 @@ export class RealtimeTickEngine {
         bullVotes: rtToggleGate.aggregate.bullVotes,
         bearVotes: rtToggleGate.aggregate.bearVotes,
         blockedVotes: rtToggleGate.aggregate.blockedVotes,
+        warnedAgainstCount: rtToggleGate.aggregate.warnedAgainstCount,
+        supertrendWarned: rtToggleGate.aggregate.supertrendWarned,
+        btcGuardWarned: rtToggleGate.aggregate.btcGuardWarned,
+        marketBreadthBullPct: liveBreadth.bullPct,
+        marketBreadthBearPct: liveBreadth.bearPct,
         report: enrichedReport,
         proIndicators: proInds,
         orderflowReport,

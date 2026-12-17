@@ -20,6 +20,50 @@ import {
   formatDhakaTimestamp,
   formatSignalPrice,
 } from './signalCenterStore';
+import {
+  IndicatorAuditVoteOutcome,
+  mergeExternalHybridWeights,
+  recordTradeIndicatorsReliability,
+} from './hybridIndicatorReliability';
+import {
+  PythonQuantAuditItem,
+  fetchPythonQuantPostMortem,
+} from '../services/pythonQuantApi';
+import {
+  IndicatorAuditBreakdown,
+  generateIndicatorAuditBreakdown,
+} from './indicatorAuditExplainer';
+
+const CORE_INDICATOR_DISPLAY_NAMES: Record<string, string> = {
+  ema_ribbon: 'EMA Ribbon (20 / 50 / 200)',
+  supertrend: 'Supertrend (10, 3)',
+  ichimoku: 'Ichimoku Kumo Cloud & TK Cross (9/26/52)',
+  rsi_14: 'Relative Strength Index (RSI 14)',
+  macd_12_26_9: 'MACD Momentum (12 / 26 / 9)',
+  adx_filter: 'ADX / DMI Trend Strength (14)',
+  atr_sizing: 'Average True Range (ATR 14)',
+  vwap_vol: 'Session VWAP Fair Value',
+  volume_spike: 'Volume Spike vs 20-SMA',
+  cvd_obv: 'CVD / OBV Aggressive Flow',
+  check_open_interest: 'Open Interest & Capital Flow',
+  vpvr_profile: 'Volume Profile (VPVR POC / VAH / VAL)',
+  smc_zones: 'SMC Order Blocks & Fair Value Gaps (FVG)',
+  check_chandelier_exit: 'Chandelier Exit (ATR 22, 3.0x)',
+  check_spot_perp_basis: 'Spot vs. Perp Basis Premium',
+  check_btc_guard: 'BTC Dump Guard (Correlation Filter)',
+  zscore_20: 'Mean-Reversion Z-Score (20) Anti-Chase',
+  mtf_ensemble: 'Multi-Timeframe Momentum Ensemble (1x-8x)',
+};
+
+const ALLOWED_POST_MORTEM_IDS = new Set(Object.keys(CORE_INDICATOR_DISPLAY_NAMES));
+
+function mapSlPythonId(rawId: string): string {
+  return rawId === 'ai_mtf_ensemble' ? 'mtf_ensemble' : rawId;
+}
+
+function resolveCanonicalName(id: string, fallbackName?: string): string {
+  return CORE_INDICATOR_DISPLAY_NAMES[id] || fallbackName || id;
+}
 
 export interface SlPricePathPoint {
   index: number;
@@ -54,6 +98,7 @@ export interface FaultyIndicatorAuditItem {
   slReading: string;
   auditVerdict: string;
   auditReason: string;
+  breakdown: IndicatorAuditBreakdown;
 }
 
 export interface SlPostMortemReport {
@@ -89,7 +134,8 @@ export interface SlPostMortemReport {
   neutralIndicators: FaultyIndicatorAuditItem[];
   allActiveIndicators: FaultyIndicatorAuditItem[];
   activeIndicatorCount: number;
-  reconstructionMode: 'STORED_SNAPSHOT' | 'EXACT_CANDLE_REPLAY' | 'NEAREST_LOOKBACK';
+  reconstructionMode: 'PYTHON_PANDAS_ML' | 'STORED_SNAPSHOT' | 'EXACT_CANDLE_REPLAY' | 'NEAREST_LOOKBACK';
+  quantEngineLabel?: string;
   dataNote: string;
   pricePath: SlPricePathPoint[];
 }
@@ -174,51 +220,59 @@ function classifyAndExplainIndicator(params: {
   direction: 'LONG' | 'SHORT';
   entryItem: EvaluatedIndicatorItem;
   slItem: EvaluatedIndicatorItem;
+  context?: {
+    entryAtrPct?: number | null;
+    exitAtrPct?: number | null;
+    atrExpansionRatio?: number | null;
+    btcMovePct?: number | null;
+    mfePct?: number | null;
+    maePct?: number | null;
+    candlesToExit?: number | null;
+    entryRsiVal?: number | null;
+    entryAdxVal?: number | null;
+    entryVolRatio?: number | null;
+  };
 }): FaultyIndicatorAuditItem {
-  const { direction, entryItem, slItem } = params;
+  const { direction, entryItem, slItem, context } = params;
   const favorableSignal: 'BULLISH' | 'BEARISH' = direction === 'LONG' ? 'BULLISH' : 'BEARISH';
   const opposingSignal: 'BULLISH' | 'BEARISH' = direction === 'LONG' ? 'BEARISH' : 'BULLISH';
 
   const id = slItem.id || entryItem.id;
+  const resolvedName = resolveCanonicalName(id, slItem.name || entryItem.name);
   const flipped = entryItem.signal !== slItem.signal;
 
   if (entryItem.signal === favorableSignal) {
-    let verdict = 'False / Misleading Signal';
+    let verdict = 'Lagged Fast SL Reversal';
     let reason = '';
 
-    if (id === 'ema_ribbon' || id === 'supertrend' || id === 'ichimoku' || id === 'hma_trend') {
+    if (slItem.signal === 'NEUTRAL') {
+      verdict = 'Confirmed -> Weakened to Neutral';
+      reason = `Confirmed ${direction} (${entryItem.badge}) at Entry, weakened to NEUTRAL by SL Hit (${slItem.badge}).`;
+    } else if (slItem.signal === opposingSignal || slItem.signal === 'BLOCKED') {
+      verdict = 'Confirmed -> Reversed at SL';
+      reason = `Confirmed ${direction} (${entryItem.badge}) at Entry, flipped to ${slItem.signal} (${slItem.badge}) at SL Hit.`;
+    } else if (id === 'ema_ribbon' || id === 'supertrend' || id === 'ichimoku') {
       verdict = flipped ? 'Trend Lag -> Reversed' : 'Lagged Fast Reversal';
       reason = flipped
-        ? `Signaled ${entryItem.badge} at Entry, then flipped to ${slItem.badge} only after price hit SL.`
+        ? `Signaled ${entryItem.badge} at Entry, then flipped to ${slItem.badge} at SL Hit.`
         : `Moving average structure (${entryItem.badge}) lagged behind sudden counter-move and stayed ${slItem.badge} through SL.`;
-    } else if (id === 'rsi_14' || id === 'stoch_rsi' || id === 'cci_20' || id === 'williams_r' || id === 'mfi_14') {
-      verdict = flipped ? 'Momentum Exhaustion / Flip' : 'False Momentum Continuation';
-      reason = flipped
-        ? direction === 'SHORT'
-          ? `Oscillator backed SHORT (${entryItem.badge}) near stretched levels before squeezing higher to ${slItem.badge} by SL Hit.`
-          : `Momentum looked supportive (${entryItem.badge}) at Entry before collapsing to ${slItem.badge} by SL Hit.`
-        : `Oscillator failed to warn of reversal (${entryItem.badge} -> ${slItem.badge}) while price broke structure.`;
-    } else if (id === 'rsi_macd_div' || id === 'macd_12_26_9') {
-      verdict = 'False Momentum Confirmation';
-      reason = `Printed ${entryItem.badge} at Entry, but histogram/momentum rolled over to ${slItem.badge} at SL Hit.`;
-    } else if (id === 'vwap_vol' || id === 'vpvr_profile' || id === 'cvd_obv' || id === 'delta_river' || id === 'footprint_imbalance' || id === 'footprint_absorption') {
-      verdict = flipped ? 'Orderflow / Volume Reversal' : 'Absorption Failure';
-      reason = flipped
-        ? `Flow favored ${direction} (${entryItem.badge}) at Entry before aggressive counter-flow flipped it to ${slItem.badge}.`
-        : `Volume/POC thesis (${entryItem.badge}) failed to hold support/resistance as price swept SL (${slItem.badge}).`;
-    } else if (id === 'smc_structure' || id === 'smc_zones' || id === 'daily_weekly_pivots' || id === 'price_action_sweep') {
-      verdict = 'Structure Sweep / Failed Level';
-      reason = `SMC/Price Action read ${entryItem.badge} at Entry, but liquidity sweep invalidated the level (${slItem.badge} at SL).`;
-    } else if (id.startsWith('ai_')) {
-      verdict = flipped ? 'Quant Model Flipped' : 'Model Misread Regime';
-      reason = `AI/Quant score backed ${direction} (${entryItem.badge}) at Entry; shifted to ${slItem.badge} by SL Hit.`;
+    } else if (id === 'rsi_14' || id === 'macd_12_26_9') {
+      verdict = 'Lagged Fast SL Reversal';
+      reason = `Oscillator confirmed ${direction} (${entryItem.badge}) at Entry and stayed ${slItem.signal} (${slItem.badge}) through SL Hit.`;
+    } else if (id === 'vwap_vol' || id === 'vpvr_profile' || id === 'cvd_obv' || id === 'volume_spike') {
+      verdict = 'Volume / VWAP Lagged Reversal';
+      reason = `Volume/VWAP thesis (${entryItem.badge}) stayed ${slItem.signal} (${slItem.badge}) as price swept SL.`;
+    } else if (id === 'smc_zones') {
+      verdict = 'Unmitigated Zone Swept';
+      reason = `SMC Order Blocks/FVG read ${entryItem.badge} at Entry, remaining ${slItem.badge} through SL Hit.`;
     } else {
-      reason = `Confirmed ${direction} (${entryItem.badge}) at Entry, but failed to protect against SL move (${slItem.badge}).`;
+      verdict = 'Lagged Fast SL Reversal';
+      reason = `Confirmed ${direction} (${entryItem.badge}) at Entry and lagged in ${slItem.signal} (${slItem.badge}) through SL Hit.`;
     }
 
     return {
       id,
-      name: slItem.name || entryItem.name,
+      name: resolvedName,
       category: slItem.category || entryItem.category,
       classification: 'MISLEADING',
       entrySignal: entryItem.signal,
@@ -229,6 +283,21 @@ function classifyAndExplainIndicator(params: {
       slReading: slItem.reading,
       auditVerdict: verdict,
       auditReason: reason,
+      breakdown: generateIndicatorAuditBreakdown({
+        id,
+        name: resolvedName,
+        category: slItem.category || entryItem.category,
+        direction,
+        outcome: 'SL',
+        classification: 'MISLEADING',
+        entrySignal: entryItem.signal,
+        entryBadge: entryItem.badge,
+        entryReading: entryItem.reading,
+        exitSignal: slItem.signal,
+        exitBadge: slItem.badge,
+        exitReading: slItem.reading,
+        ...context,
+      }),
     };
   }
 
@@ -244,7 +313,7 @@ function classifyAndExplainIndicator(params: {
 
     return {
       id,
-      name: slItem.name || entryItem.name,
+      name: resolvedName,
       category: slItem.category || entryItem.category,
       classification: 'WARNED',
       entrySignal: entryItem.signal,
@@ -255,6 +324,21 @@ function classifyAndExplainIndicator(params: {
       slReading: slItem.reading,
       auditVerdict: verdict,
       auditReason: reason,
+      breakdown: generateIndicatorAuditBreakdown({
+        id,
+        name: resolvedName,
+        category: slItem.category || entryItem.category,
+        direction,
+        outcome: 'SL',
+        classification: 'WARNED',
+        entrySignal: entryItem.signal,
+        entryBadge: entryItem.badge,
+        entryReading: entryItem.reading,
+        exitSignal: slItem.signal,
+        exitBadge: slItem.badge,
+        exitReading: slItem.reading,
+        ...context,
+      }),
     };
   }
 
@@ -268,7 +352,7 @@ function classifyAndExplainIndicator(params: {
   if (isNeutralCaution) {
     return {
       id,
-      name: slItem.name || entryItem.name,
+      name: resolvedName,
       category: slItem.category || entryItem.category,
       classification: 'WARNED',
       entrySignal: entryItem.signal,
@@ -279,12 +363,27 @@ function classifyAndExplainIndicator(params: {
       slReading: slItem.reading,
       auditVerdict: 'Weak Trend / Chop Caution',
       auditReason: `Remained ${entryItem.badge} (non-trending/coiling) at Entry rather than confirming breakout conviction; read ${slItem.badge} at SL.`,
+      breakdown: generateIndicatorAuditBreakdown({
+        id,
+        name: resolvedName,
+        category: slItem.category || entryItem.category,
+        direction,
+        outcome: 'SL',
+        classification: 'WARNED',
+        entrySignal: entryItem.signal,
+        entryBadge: entryItem.badge,
+        entryReading: entryItem.reading,
+        exitSignal: slItem.signal,
+        exitBadge: slItem.badge,
+        exitReading: slItem.reading,
+        ...context,
+      }),
     };
   }
 
   return {
     id,
-    name: slItem.name || entryItem.name,
+    name: resolvedName,
     category: slItem.category || entryItem.category,
     classification: 'NEUTRAL',
     entrySignal: entryItem.signal,
@@ -295,6 +394,21 @@ function classifyAndExplainIndicator(params: {
     slReading: slItem.reading,
     auditVerdict: 'Neutral / Uncommitted',
     auditReason: `Neutral stance at Entry (${entryItem.badge}); shifted to ${slItem.badge} (${slItem.signal}) at SL Hit.`,
+    breakdown: generateIndicatorAuditBreakdown({
+      id,
+      name: resolvedName,
+      category: slItem.category || entryItem.category,
+      direction,
+      outcome: 'SL',
+      classification: 'NEUTRAL',
+      entrySignal: entryItem.signal,
+      entryBadge: entryItem.badge,
+      entryReading: entryItem.reading,
+      exitSignal: slItem.signal,
+      exitBadge: slItem.badge,
+      exitReading: slItem.reading,
+      ...context,
+    }),
   };
 }
 
@@ -355,12 +469,21 @@ export async function analyzeSlPostMortem(params: {
     }
   }
 
-  // 2. Locate SL Breach Candle Index after Entry
+  // 2. Locate SL Breach Candle Index strictly AFTER Entry timestamp
   let slIdx = candles.length > 0 ? candles.length - 1 : 0;
   let detectedBreach = false;
+  let postEntryStartIdx = entryIdx;
+  if (candles.length > 0) {
+    const strictNextIdx = candles.findIndex((c, idx) => idx > entryIdx && c.time > createdAt);
+    if (strictNextIdx !== -1) {
+      postEntryStartIdx = strictNextIdx;
+    } else if (entryIdx + 1 < candles.length) {
+      postEntryStartIdx = entryIdx + 1;
+    }
+  }
 
   if (candles.length > 0) {
-    const searchStart = Math.min(candles.length - 1, entryIdx);
+    const searchStart = Math.min(candles.length - 1, postEntryStartIdx);
     for (let i = searchStart; i < candles.length; i++) {
       const c = candles[i];
       if (signal.slHitAt && c.time > signal.slHitAt + 60_000 && detectedBreach) break;
@@ -386,6 +509,10 @@ export async function analyzeSlPostMortem(params: {
     }
   }
 
+  if (candles.length > entryIdx + 1 && slIdx <= entryIdx) {
+    slIdx = Math.min(candles.length - 1, entryIdx + 1);
+  }
+
   const slCandle = candles[slIdx];
   const entryCandle = candles[entryIdx];
   const slHitAt =
@@ -398,9 +525,237 @@ export async function analyzeSlPostMortem(params: {
       ? stopLoss
       : slCandle?.close || fallbackLivePrice || stopLoss);
 
-  // 3. Measure Price Path between Entry and SL Hit (MFE, MAE, Wick vs Close, Swing Sweep)
-  const windowStart = Math.min(entryIdx, slIdx);
-  const windowEnd = Math.max(entryIdx, slIdx);
+  // Attempt Python FastAPI Quantitative & Pandas-TA SL Post-Mortem Engine first
+  const pySlReport = await fetchPythonQuantPostMortem({
+    symbol,
+    mode: 'SL',
+    direction: signal.direction,
+    timeframe,
+    entryPrice,
+    stopLoss,
+    originalStopLoss: signal.originalStopLoss,
+    entryTimestamp: createdAt,
+    hitTimestamp: slHitAt,
+    hitPrice: slHitPrice,
+    leverage,
+    candles,
+    btcCandles: btcCandles.length >= 20 ? btcCandles : undefined,
+    entryIndicatorSnapshot: signal.entryIndicatorSnapshot?.map((s) => ({
+      id: s.id,
+      name: s.name,
+      category: s.category,
+      signal: s.signal,
+      badge: s.badge,
+      reading: s.reading,
+    })),
+  });
+
+  if (pySlReport) {
+    if (pySlReport.updatedWeights) {
+      mergeExternalHybridWeights(pySlReport.updatedWeights);
+    }
+
+    const pyMap = new Map<string, PythonQuantAuditItem>();
+    for (const item of pySlReport.auditItems || []) {
+      const mappedId = mapSlPythonId(item.id);
+      if (!ALLOWED_POST_MORTEM_IDS.has(mappedId)) continue;
+      pyMap.set(mappedId, {
+        ...item,
+        id: mappedId,
+        name: resolveCanonicalName(mappedId, item.name),
+      });
+    }
+
+    const enabledIdSet = signal.enabledIndicatorIdsAtEntry?.length
+      ? new Set(signal.enabledIndicatorIdsAtEntry)
+      : null;
+
+    const combinedAudit: FaultyIndicatorAuditItem[] = [];
+    const votesByIndicator: Record<string, IndicatorAuditVoteOutcome> = {};
+
+    for (const [mappedId, pyItem] of pyMap.entries()) {
+      const isCurrentlyEnabled = isIndicatorEnabled(enabledMap, mappedId);
+      const wasEnabledAtEntry = enabledIdSet ? enabledIdSet.has(mappedId) : isCurrentlyEnabled;
+      if (!isCurrentlyEnabled && !wasEnabledAtEntry) continue;
+
+      const classification: FaultyIndicatorAuditItem['classification'] =
+        pyItem.classification === 'MISLEADING' || pyItem.classification === 'WARNED'
+          ? pyItem.classification
+          : pyItem.classification === 'CONFIRMED'
+          ? 'MISLEADING'
+          : pyItem.classification === 'OPPOSED'
+          ? 'WARNED'
+          : 'NEUTRAL';
+
+      const resolvedName = resolveCanonicalName(mappedId, pyItem.name);
+      combinedAudit.push({
+        id: mappedId,
+        name: resolvedName,
+        category: pyItem.category,
+        classification,
+        entrySignal: pyItem.entrySignal,
+        entryBadge: pyItem.entryBadge,
+        entryReading: pyItem.entryReading,
+        slSignal: pyItem.hitSignal,
+        slBadge: pyItem.hitBadge,
+        slReading: pyItem.hitReading,
+        auditVerdict: pyItem.auditVerdict,
+        auditReason: pyItem.auditReason,
+        breakdown: generateIndicatorAuditBreakdown({
+          id: mappedId,
+          name: resolvedName,
+          category: pyItem.category,
+          direction: signal.direction,
+          outcome: 'SL',
+          classification,
+          entrySignal: pyItem.entrySignal,
+          entryBadge: pyItem.entryBadge,
+          entryReading: pyItem.entryReading,
+          exitSignal: pyItem.hitSignal,
+          exitBadge: pyItem.hitBadge,
+          exitReading: pyItem.hitReading,
+          entryAtrPct: pySlReport.entryAtrPct,
+          exitAtrPct: pySlReport.hitAtrPct,
+          atrExpansionRatio: pySlReport.atrExpansionRatio,
+          btcMovePct: pySlReport.btcMovePct,
+          mfePct: pySlReport.mfePct,
+          maePct: pySlReport.maePct,
+          candlesToExit: pySlReport.candlesToHit,
+        }),
+      });
+
+      votesByIndicator[mappedId] =
+        classification === 'MISLEADING' ? 'LOSS' : classification === 'WARNED' ? 'CORRECT_VETO' : 'NEUTRAL';
+    }
+
+    if (combinedAudit.length > 0) {
+      recordTradeIndicatorsReliability({
+        signalId: signal.id,
+        outcome: 'SL',
+        votesByIndicator,
+      });
+    }
+
+    const misleadingIndicators = combinedAudit.filter((a) => a.classification === 'MISLEADING');
+    const warnedIndicators = combinedAudit.filter((a) => a.classification === 'WARNED');
+    const neutralIndicators = combinedAudit.filter((a) => a.classification === 'NEUTRAL');
+
+    const pyPath: SlPricePathPoint[] = (pySlReport.pricePath || []).map((p) => ({
+      index: p.index,
+      time: p.time,
+      timeLabel: formatCompactTime(p.time),
+      open: p.open,
+      high: p.high,
+      low: p.low,
+      close: p.close,
+      isEntry: p.isEntry,
+      isSlBreach: p.isSlBreach,
+    }));
+
+    const pyBreachCandle = pyPath.find((p) => p.isSlBreach);
+    let wickRatio = 0;
+    let closedBeyond = false;
+    if (pyBreachCandle) {
+      const rng = Math.max(pyBreachCandle.high - pyBreachCandle.low, 1e-9);
+      if (isLong) {
+        wickRatio = Math.max(0, (Math.min(pyBreachCandle.open, pyBreachCandle.close) - pyBreachCandle.low) / rng);
+        closedBeyond = pyBreachCandle.close <= pySlReport.stopLoss;
+      } else {
+        wickRatio = Math.max(0, (pyBreachCandle.high - Math.max(pyBreachCandle.open, pyBreachCandle.close)) / rng);
+        closedBeyond = pyBreachCandle.close >= pySlReport.stopLoss;
+      }
+    }
+
+    const pyDrivers: SlFailureDriver[] = [];
+    if (wickRatio >= 0.42 && !closedBeyond) {
+      pyDrivers.push({
+        id: 'liquidity_sweep',
+        title: isLong ? 'Liquidity Sweep Below Swing Low' : 'Liquidity Sweep Above Swing High',
+        severity: 'HIGH',
+        metricLabel: `${(wickRatio * 100).toFixed(0)}% Wick`,
+        explanation: `Python candle scan detected a ${(wickRatio * 100).toFixed(0)}% rejection wick piercing Structural SL ($${formatSignalPrice(pySlReport.stopLoss)}) without holding close beyond SL.`,
+      });
+    }
+    if (pySlReport.atrExpansionRatio >= 1.25 || pySlReport.hitAtrPct >= 1.8) {
+      pyDrivers.push({
+        id: 'volatility_spike',
+        title: 'High Volatility / ATR Expansion Spike',
+        severity: pySlReport.atrExpansionRatio >= 1.5 ? 'HIGH' : 'MEDIUM',
+        metricLabel: `${pySlReport.atrExpansionRatio.toFixed(2)}x ATR`,
+        explanation: `ATR expanded from ${pySlReport.entryAtrPct.toFixed(2)}% at Entry to ${pySlReport.hitAtrPct.toFixed(2)}% at SL Hit (${pySlReport.atrExpansionRatio.toFixed(2)}x).`,
+      });
+    }
+    if (pySlReport.candlesToHit <= 4 || (pySlReport.mfePct < 0.25 && pySlReport.maePct >= pySlReport.riskDistancePct)) {
+      pyDrivers.push({
+        id: 'momentum_reversal',
+        title: 'Sudden Momentum Reversal After Entry',
+        severity: 'HIGH',
+        metricLabel: `${pySlReport.candlesToHit} bar${pySlReport.candlesToHit === 1 ? '' : 's'} · +${pySlReport.mfePct.toFixed(2)}% MFE`,
+        explanation: `Position stalled at +${pySlReport.mfePct.toFixed(2)}% MFE and reversed ${pySlReport.maePct.toFixed(2)}% into SL within ${pySlReport.candlesToHit} ${timeframe} bars.`,
+      });
+    }
+    if (warnedIndicators.length >= 2) {
+      pyDrivers.push({
+        id: 'ignored_warnings',
+        title: 'Ignored Pre-Entry Indicator Warnings',
+        severity: warnedIndicators.length >= 4 ? 'HIGH' : 'MEDIUM',
+        metricLabel: `${warnedIndicators.length} Warnings`,
+        explanation: `${warnedIndicators.length} active indicators (${warnedIndicators.slice(0, 3).map((w) => w.name.split(' (')[0]).join(', ')}) already warned against this ${signal.direction} entry.`,
+      });
+    }
+    if (pyDrivers.length === 0) {
+      pyDrivers.push({
+        id: 'structural_invalidation',
+        title: 'Trend Structure Invalidation',
+        severity: 'MEDIUM',
+        metricLabel: `-${pySlReport.riskDistancePct.toFixed(2)}% SL`,
+        explanation: `Price broke Structural SL ($${formatSignalPrice(pySlReport.stopLoss)}) across ${pySlReport.candlesToHit} candles while ${misleadingIndicators.length} confirming indicators lagged.`,
+      });
+    }
+
+    return {
+      signalId: signal.id,
+      symbol,
+      pairLabel,
+      direction: signal.direction,
+      timeframe,
+      leverage,
+      entryPrice: pySlReport.entryPrice,
+      stopLoss: pySlReport.stopLoss,
+      slHitPrice: pySlReport.hitPrice,
+      createdAt,
+      slHitAt: pySlReport.hitCandleTime || slHitAt,
+      durationMs: Math.max(0, (pySlReport.hitCandleTime || slHitAt) - createdAt),
+      candlesToSl: pySlReport.candlesToHit,
+      mfePct: pySlReport.mfePct,
+      maePct: pySlReport.maePct,
+      actualLossPct: pySlReport.actualChangePct,
+      leveragedLossRoiPct: pySlReport.leveragedRoiPct,
+      riskDistancePct: pySlReport.riskDistancePct,
+      entryAtrPct: pySlReport.entryAtrPct,
+      slAtrPct: pySlReport.hitAtrPct,
+      atrExpansionRatio: pySlReport.atrExpansionRatio,
+      btcMovePct: pySlReport.btcMovePct,
+      breachCandleWickRatio: wickRatio,
+      closedBeyondSl: closedBeyond,
+      primaryFailureTitle: pyDrivers[0].title,
+      primaryFailureSummary: `${pairLabel} ${signal.direction} (${timeframe.toUpperCase()}) hit SL at $${formatSignalPrice(pySlReport.hitPrice)} (${pySlReport.actualChangePct.toFixed(2)}% spot / ${pySlReport.leveragedRoiPct.toFixed(1)}% ROI at ${leverage}x) after +${pySlReport.mfePct.toFixed(2)}% MFE. ${pyDrivers[0].explanation}`,
+      failureDrivers: pyDrivers,
+      misleadingIndicators,
+      warnedIndicators,
+      neutralIndicators,
+      allActiveIndicators: combinedAudit,
+      activeIndicatorCount: combinedAudit.length,
+      reconstructionMode: 'PYTHON_PANDAS_ML',
+      quantEngineLabel: 'Python FastAPI · Pandas-TA 18-Indicator Engine',
+      dataNote: `Python Pandas-TA sliced independently at Entry (${formatCompactTime(pySlReport.entryCandleTime)}) vs SL Hit (${formatCompactTime(pySlReport.hitCandleTime)}).`,
+      pricePath: pyPath,
+    };
+  }
+
+  // 3. Measure Price Path strictly post-Entry between postEntryStartIdx and SL Hit
+  const windowStart = Math.min(postEntryStartIdx, slIdx);
+  const windowEnd = Math.max(postEntryStartIdx, slIdx);
   const tradeWindow = candles.slice(windowStart, windowEnd + 1);
 
   let highestInTrade = entryPrice;
@@ -501,45 +856,50 @@ export async function analyzeSlPostMortem(params: {
     }
   }
 
-  // 5. Cross-Reference All Active Indicators (from Indicators tab enabledMap)
-  const storedSnapshotMap = new Map(
-    (signal.entryIndicatorSnapshot || []).map((s) => [s.id, s])
-  );
-  const slItemsList = slEval?.items || entryEval?.items || [];
+  // 5. Cross-Reference Strictly the 18 Verifiable Core Indicators (Entry Slice vs SL Hit Slice)
+  const slItemsList = (slEval?.items || entryEval?.items || []).map((it) => ({
+    ...it,
+    id: mapSlPythonId(it.id),
+    name: resolveCanonicalName(mapSlPythonId(it.id), it.name),
+  }));
   const entryReplayMap = new Map(
-    (entryEval?.items || []).map((item) => [item.id, item])
+    (entryEval?.items || []).map((item) => {
+      const mapped = mapSlPythonId(item.id);
+      return [mapped, { ...item, id: mapped, name: resolveCanonicalName(mapped, item.name) }];
+    })
   );
 
   const enabledIdSet = signal.enabledIndicatorIdsAtEntry?.length
     ? new Set(signal.enabledIndicatorIdsAtEntry)
     : null;
 
+  const candlesToSlForAudit = Math.max(1, windowEnd - windowStart + 1);
   const activeAuditItems: FaultyIndicatorAuditItem[] = [];
   for (const slItem of slItemsList) {
+    if (!ALLOWED_POST_MORTEM_IDS.has(slItem.id)) continue;
     const isCurrentlyEnabled = isIndicatorEnabled(enabledMap, slItem.id);
     const wasEnabledAtEntry = enabledIdSet ? enabledIdSet.has(slItem.id) : isCurrentlyEnabled;
     if (!isCurrentlyEnabled && !wasEnabledAtEntry) continue;
 
-    const stored = storedSnapshotMap.get(slItem.id);
-    const replayEntry = entryReplayMap.get(slItem.id);
-
-    const entryItem: EvaluatedIndicatorItem = stored
-      ? {
-          id: stored.id,
-          name: stored.name || slItem.name,
-          category: (stored.category as EvaluatedIndicatorItem['category']) || slItem.category,
-          signal: stored.signal,
-          badge: stored.badge,
-          reading: stored.reading,
-          detail: replayEntry?.detail || slItem.detail,
-        }
-      : replayEntry || slItem;
+    const entryItem = entryReplayMap.get(slItem.id) || slItem;
 
     activeAuditItems.push(
       classifyAndExplainIndicator({
         direction: signal.direction,
         entryItem,
         slItem,
+        context: {
+          entryAtrPct,
+          exitAtrPct: slAtrPct,
+          atrExpansionRatio,
+          btcMovePct,
+          mfePct,
+          maePct,
+          candlesToExit: candlesToSlForAudit,
+          entryRsiVal: entryEval?.report.rsi14,
+          entryAdxVal: entryEval?.report.adx14,
+          entryVolRatio: entryEval?.report.volumeRatio,
+        },
       })
     );
   }
@@ -553,6 +913,21 @@ export async function analyzeSlPostMortem(params: {
   const neutralIndicators = activeAuditItems.filter(
     (a) => a.classification === 'NEUTRAL'
   );
+
+  // Record historical win/loss/veto reliability across all audited active indicators for this SL trade
+  if (activeAuditItems.length > 0) {
+    const votesByIndicator: Record<string, IndicatorAuditVoteOutcome> = {};
+    for (const item of activeAuditItems) {
+      if (item.classification === 'MISLEADING') votesByIndicator[item.id] = 'LOSS';
+      else if (item.classification === 'WARNED') votesByIndicator[item.id] = 'CORRECT_VETO';
+      else votesByIndicator[item.id] = 'NEUTRAL';
+    }
+    recordTradeIndicatorsReliability({
+      signalId: signal.id,
+      outcome: 'SL',
+      votesByIndicator,
+    });
+  }
 
   // 6. Diagnose "Why the Signal Failed" from real price action & indicator shifts
   const failureDrivers: SlFailureDriver[] = [];

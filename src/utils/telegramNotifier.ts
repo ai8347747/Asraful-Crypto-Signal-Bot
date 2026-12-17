@@ -269,17 +269,24 @@ export function formatTelegramMessage(rawSignal: CentralSignalRecord): string {
     confidence: signal.confidence,
     enforceMacroLock: false,
   });
-  const newsMacroLine = t.newsMacroLine || newsMacroFallback.newsMacroLine;
+  const hasSavedCountdown = Boolean(
+    t.newsMacroLine && /\bin\s+\d+[dhm]\s+\d+[hms]/i.test(t.newsMacroLine)
+  );
+  const newsMacroLine =
+    t.newsMacroLine && !hasSavedCountdown ? t.newsMacroLine : newsMacroFallback.newsMacroLine;
 
   const livePxDisplay = formatSignalPrice(
     signal.livePriceAtSignal && signal.livePriceAtSignal > 0
       ? signal.livePriceAtSignal
       : signal.entryPrice
   );
+  const rawSetupStatus = signal.setupStatus || t.setupStatus;
+  const ichimokuNotAboveCloud =
+    direction === 'LONG' && /Ichimoku:\s*(Inside Cloud|Below Cloud)/i.test(advancedTechLine);
   const setupStatus =
-    signal.setupStatus ||
-    t.setupStatus ||
-    (direction === 'LONG' ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN');
+    ichimokuNotAboveCloud && (!rawSetupStatus || rawSetupStatus === 'CONFIRMED BREAKOUT')
+      ? 'CONFIRMED RETEST'
+      : rawSetupStatus || (direction === 'LONG' ? 'CONFIRMED BREAKOUT' : 'CONFIRMED BREAKDOWN');
   const slBasis = signal.slBasisLabel || t.slBasisLabel || (direction === 'LONG' ? 'Swing Low + 0.3x ATR' : 'Swing High + 0.3x ATR');
 
   const tradeLinks: string[] = [];
@@ -324,7 +331,7 @@ export function formatTelegramMessage(rawSignal: CentralSignalRecord): string {
     `Target 7 - <code>${tpPrice(6)}</code> (+${tpSpot(6)}% Spot | +${tpRoi(6)}% ROI${tpTag(6)})\n` +
     `Target 8 - <code>${tpPrice(7)}</code> (+${tpSpot(7)}% Spot | +${tpRoi(7)}% ROI${tpTag(7)})\n\n` +
     `💼 Margin : $${margin} (Risk $${riskUsd} / ${riskPercent}%) 📊 Position Size : $${positionSize} (${slPercentAbs}% SL)\n` +
-    `🎯 Risk / Reward : ${rrRatio}\n` +
+    `🎯 Risk / Reward (to TP4) : ${rrRatio}\n` +
     `📐 Kelly Risk : ${kellyPercent}% (Quarter-Kelly · ATR Vol Scaled)\n\n` +
     `📊 Trend & Structure : <b>${trendStructureLine}</b>\n` +
     `📈 Momentum : <b>${momentumLine}</b>\n` +
@@ -479,3 +486,116 @@ export async function sendTelegramAlert(
     };
   }
 }
+
+const TIMESTOP_SENT_STORAGE_KEY = 'asraful_tg_timestop_sent_v1';
+const timeStopSentInMemory = new Set<string>();
+
+export async function sendStaleTradeTelegramAlert(
+  signal: CentralSignalRecord,
+  reason: string,
+  options: { force?: boolean } = {}
+): Promise<TelegramDispatchResult> {
+  const pairLabel = signal.symbol.endsWith('USDT')
+    ? signal.symbol.replace(/USDT$/, '/USDT')
+    : signal.symbol;
+  const ageHrs = ((Date.now() - signal.createdAt) / 3600000).toFixed(1);
+  const formattedMessage =
+    `⏳ <b>EARLY_EXIT / STALE_TRADE Alert</b>\n` +
+    `🪙 Pair : <code>${pairLabel}</code> (${signal.timeframe || '15m'} · ${signal.direction})\n` +
+    `⏱️ Age : <b>${ageHrs}h</b> (> 24 bars / 6h without TP1)\n` +
+    `🛡️ Action : <code>${reason}</code>\n` +
+    `📌 Entry : <code>${formatSignalPrice(signal.entryPrice)}</code> → Tightened SL : <code>${formatSignalPrice(signal.stopLoss)}</code>`;
+
+  if (timeStopSentInMemory.has(signal.id)) {
+    return { success: false, error: 'Time-Stop alert already sent for this signal.', formattedMessage };
+  }
+  try {
+    const raw = localStorage.getItem(TIMESTOP_SENT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.includes(signal.id)) {
+        timeStopSentInMemory.add(signal.id);
+        return { success: false, error: 'Time-Stop alert already dispatched.', formattedMessage };
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  const stored = getTelegramConfigFromStorage();
+  if (!options.force && !stored.autoBroadcastEnabled) {
+    return {
+      success: false,
+      skippedReason: 'AUTO_BROADCAST_DISABLED',
+      error: 'Auto-Forward is OFF in Telegram settings.',
+      formattedMessage,
+    };
+  }
+  if (!stored.telegramBotToken || !stored.telegramChatId) {
+    return {
+      success: false,
+      skippedReason: 'MISSING_CREDENTIALS',
+      error: 'Telegram Bot Token or Chat ID is missing.',
+      formattedMessage,
+    };
+  }
+
+  const markSent = () => {
+    timeStopSentInMemory.add(signal.id);
+    try {
+      const raw = localStorage.getItem(TIMESTOP_SENT_STORAGE_KEY);
+      const list = raw ? (JSON.parse(raw) as string[]) : [];
+      const next = Array.isArray(list) ? [...new Set([...list, signal.id])].slice(-250) : [signal.id];
+      localStorage.setItem(TIMESTOP_SENT_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage write error
+    }
+  };
+
+  try {
+    const proxyRes = await fetch('/api/telegram/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        botToken: stored.telegramBotToken,
+        chatId: stored.telegramChatId,
+        message: formattedMessage,
+      }),
+    });
+    const contentType = proxyRes.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const proxyData = await proxyRes.json();
+      if (proxyData.success) {
+        markSent();
+        return {
+          success: true,
+          messageId: proxyData.messageId ?? proxyData.data?.result?.message_id,
+          formattedMessage,
+        };
+      }
+    }
+  } catch {
+    // Fall through to direct Telegram Bot API
+  }
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(stored.telegramBotToken)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: stored.telegramChatId,
+        text: formattedMessage,
+        parse_mode: 'HTML',
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      markSent();
+      return { success: true, messageId: data.result?.message_id, formattedMessage };
+    }
+    return { success: false, error: data.description || 'Telegram API error', formattedMessage };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Telegram dispatch failed', formattedMessage };
+  }
+}
+
