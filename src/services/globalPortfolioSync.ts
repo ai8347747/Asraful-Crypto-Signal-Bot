@@ -98,6 +98,7 @@ export function classifyTodayPortfolioSignal(
   const sym = (sig.symbol || '').toUpperCase();
   const entry = Number(sig.entryPrice || sig.entry || 0);
   const stopLoss = Number(sig.stopLoss || 0);
+  const originalStopLoss = Number(sig.originalStopLoss || 0);
   const isLong = sig.direction === 'LONG';
   const leverage = Math.max(1, Number(sig.recommendedLeverage || 10));
 
@@ -109,21 +110,42 @@ export function classifyTodayPortfolioSignal(
   );
 
   const status = String(sig.signalStatus || 'ACTIVE').toUpperCase().trim();
-  const isExplicitSlOrLoss =
+  const isBreakevenActive =
+    Boolean(sig.slTrailedToBreakeven) ||
+    /breakeven|BE\s*✓/i.test(String(sig.slBasisLabel || ''));
+
+  const isExplicitSlStatus =
     status === 'SL HIT' || status === 'SL_HIT' || status === 'LOSS';
-  const isClosedStatus =
-    isExplicitSlOrLoss ||
+  const isExplicitTpHit = status === 'TP HIT' || status === 'TP_HIT';
+  const isExplicitClosedStatus =
     status === 'CLOSED' ||
     status === 'COMPLETED' ||
     status === 'EXPIRED' ||
     status === 'REJECTED';
-  const isExplicitTpHit = status === 'TP HIT' || status === 'TP_HIT';
+
+  // Real Stop-Loss price (ignores BE-trailed entry/fee level)
+  const realStopLoss = !isBreakevenActive
+    ? stopLoss
+    : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
+    ? originalStopLoss
+    : 0;
+
+  // Verify any explicit SL_HIT actually crossed the real Stop-Loss price when slHitPrice is present
+  const slHitCrossedRealSl = !(
+    typeof sig.slHitPrice === 'number' &&
+    sig.slHitPrice > 0 &&
+    realStopLoss > 0 &&
+    (isLong ? sig.slHitPrice > realStopLoss * 1.0001 : sig.slHitPrice < realStopLoss * 0.9999)
+  );
+  const validExplicitSlHit = isExplicitSlStatus && !isBreakevenActive && slHitCrossedRealSl;
 
   const evalPrice =
-    isExplicitSlOrLoss && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
+    validExplicitSlHit && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
       ? sig.slHitPrice
-      : isExplicitSlOrLoss && stopLoss > 0
-      ? stopLoss
+      : validExplicitSlHit && realStopLoss > 0
+      ? realStopLoss
+      : isExplicitClosedStatus && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
+      ? sig.slHitPrice
       : livePrice;
 
   const spotDeltaRatio =
@@ -155,24 +177,25 @@ export function classifyTodayPortfolioSignal(
       return tRoi >= 10 || idx === 0;
     });
 
-  const peakRoiPct = isExplicitSlOrLoss
+  const peakRoiPct = validExplicitSlHit
     ? Math.max(roiPct, mfeRoiPct)
     : Math.max(roiPct, liveRoiPct, mfeRoiPct);
 
+  // Only mark live SL breach if BE is NOT active and price actually crossed realStopLoss
   const liveSlBreached =
-    !isClosedStatus &&
-    !sig.slTrailedToBreakeven &&
-    stopLoss > 0 &&
+    !isBreakevenActive &&
+    !isExplicitClosedStatus &&
+    realStopLoss > 0 &&
     livePrice > 0 &&
-    (isLong ? livePrice <= stopLoss : livePrice >= stopLoss);
+    (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
 
-  const slHit = isExplicitSlOrLoss || (!tp10Hit && liveSlBreached);
+  const slHit = validExplicitSlHit || (!tp10Hit && liveSlBreached);
   const reached10Pct = tp10Hit || peakRoiPct >= 10;
 
   if (reached10Pct) {
     return {
       bucket: 'WIN_10',
-      roiPct,
+      roiPct: liveRoiPct,
       peakRoiPct,
       tp10Hit,
       slHit: false,
@@ -181,7 +204,18 @@ export function classifyTodayPortfolioSignal(
     };
   }
 
-  if (slHit || isClosedStatus) {
+  // Strictly include in LOSS ONLY if:
+  // 1) Real SL_HIT occurred (`slHit === true`), OR
+  // 2) Explicitly `CLOSED` (not `COMPLETED` / BE-active / active) with a confirmed negative exit loss (< -0.25% ROI) and non-positive live ROI.
+  const closedWithRealNegativeLoss =
+    !isBreakevenActive &&
+    status === 'CLOSED' &&
+    typeof sig.slHitPrice === 'number' &&
+    sig.slHitPrice > 0 &&
+    roiPct < -0.25 &&
+    liveRoiPct <= 0;
+
+  if (slHit || closedWithRealNegativeLoss) {
     return {
       bucket: 'LOSS',
       roiPct,
@@ -267,10 +301,10 @@ export function computeCanonicalPortfolioSummary(
   const tpHitCount = allSignals.filter(
     (s) => s.signalStatus === 'TP HIT' || Boolean(s.tpTargets?.[0]?.hit)
   ).length;
-  const slHitCount = allSignals.filter(
-    (s) => s.signalStatus === 'SL HIT' && !s.slTrailedToBreakeven && !s.tpTargets?.[0]?.hit
+  const slHitCount = allSignals.filter((s) => Boolean(partition.classifications[s.id]?.slHit)).length;
+  const activeSignalsCount = allSignals.filter(
+    (s) => s.signalStatus === 'ACTIVE' || (s.signalStatus === 'COMPLETED' && Boolean(s.slTrailedToBreakeven))
   ).length;
-  const activeSignalsCount = allSignals.filter((s) => s.signalStatus === 'ACTIVE').length;
   const resolvedCount = tpHitCount + slHitCount;
   const winRatePct =
     resolvedCount > 0 ? Number(((tpHitCount / resolvedCount) * 100).toFixed(1)) : 0;

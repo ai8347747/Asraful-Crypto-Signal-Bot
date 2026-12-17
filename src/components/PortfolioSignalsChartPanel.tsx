@@ -538,7 +538,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     for (const sig of signals) {
       const info = partition.classifications[sig.id];
       const anyTpHit = Boolean(info?.tp10Hit) || (sig.tpTargets || []).some((t) => Boolean(t.hit));
-      if (entryHitMap[sig.id] || anyTpHit || info?.slHit) {
+      if (entryHitMap[sig.id] || anyTpHit || info?.slHit || Boolean(sig.slTrailedToBreakeven)) {
         entryHitSignals.push(sig);
       }
     }
@@ -971,11 +971,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const highestTpHit = tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
             const canonicalInfo = filterStats.classifications[sig.id];
             const normalizedStatus = String(sig.signalStatus || '').toUpperCase().trim();
-            const slHit =
-              Boolean(canonicalInfo?.slHit) ||
-              normalizedStatus === 'SL HIT' ||
-              normalizedStatus === 'SL_HIT' ||
-              normalizedStatus === 'LOSS';
+            const slHit = Boolean(canonicalInfo?.slHit);
             const isClosedNonWin =
               !slHit &&
               highestTpHit === 0 &&
@@ -990,7 +986,13 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 trackedExtreme.low <= entryZoneEnd &&
                 trackedExtreme.high >= entryZoneStart);
 
-            const entryHit = Boolean(storedEntryHit) || highestTpHit > 0 || slHit || isClosedNonWin || liveTouchedEntry;
+            const entryHit =
+              Boolean(storedEntryHit) ||
+              Boolean(sig.slTrailedToBreakeven) ||
+              highestTpHit > 0 ||
+              slHit ||
+              isClosedNonWin ||
+              liveTouchedEntry;
             const entryHitAt = storedEntryHit?.hitAt ?? (entryHit ? sig.createdAt || nowMs : null);
             const entryHitPrice = storedEntryHit?.hitPrice ?? (entryHit ? sig.livePriceAtSignal || entry : null);
             const entryHitTimeFmt = entryHitAt ? formatEntryHitTimeBst(entryHitAt) : null;

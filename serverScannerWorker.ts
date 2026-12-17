@@ -857,13 +857,14 @@ export async function evaluateSignalAgainstLiveMarket(
 
     const hitSlBar =
       status === 'ACTIVE' &&
-      Number.isFinite(effectiveSl) &&
-      effectiveSl > 0 &&
-      (isLong ? bar.low <= effectiveSl : bar.high >= effectiveSl);
+      !effectiveSlTrailed &&
+      Number.isFinite(initialSl) &&
+      initialSl > 0 &&
+      (isLong ? bar.low <= initialSl : bar.high >= initialSl);
 
     if (status === 'ACTIVE' && hitTp1Bar && hitSlBar) {
       const distTp = Math.abs(bar.open - (tp1 || entry));
-      const distSl = Math.abs(bar.open - effectiveSl);
+      const distSl = Math.abs(bar.open - initialSl);
       if (distTp <= distSl) {
         status = 'TP HIT';
         tpLevelsHit.add(1);
@@ -871,15 +872,9 @@ export async function evaluateSignalAgainstLiveMarket(
         if (hitTp3Bar) tpLevelsHit.add(3);
         hitPrice = tp1 || bar.high;
         hitAt = bar.time;
-      } else if (effectiveSlTrailed) {
-        status = 'COMPLETED';
-        hitPrice = effectiveSl;
-        hitAt = bar.time;
-        earlyExitReason = 'Breakeven+Fees Lock Hit (Protected MFE >= 1.2% / 50% TP1)';
-        break;
       } else {
         status = 'SL HIT';
-        hitPrice = effectiveSl;
+        hitPrice = initialSl;
         hitAt = bar.time;
         break;
       }
@@ -899,16 +894,9 @@ export async function evaluateSignalAgainstLiveMarket(
       if (hitTp2Bar) tpLevelsHit.add(2);
       if (hitTp3Bar) tpLevelsHit.add(3);
     } else if (hitSlBar) {
-      if (effectiveSlTrailed) {
-        status = 'COMPLETED';
-        hitPrice = effectiveSl;
-        hitAt = bar.time;
-        earlyExitReason = 'Breakeven+Fees Lock Hit (Protected MFE >= 1.2% / 50% TP1)';
-      } else {
-        status = 'SL HIT';
-        hitPrice = effectiveSl;
-        hitAt = bar.time;
-      }
+      status = 'SL HIT';
+      hitPrice = initialSl;
+      hitAt = bar.time;
       break;
     }
   }
@@ -955,9 +943,10 @@ export async function evaluateSignalAgainstLiveMarket(
     const hitTp3Now = tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3);
     const hitSlNow =
       status === 'ACTIVE' &&
-      Number.isFinite(effectiveSl) &&
-      effectiveSl > 0 &&
-      (isLong ? livePrice <= effectiveSl : livePrice >= effectiveSl);
+      !effectiveSlTrailed &&
+      Number.isFinite(initialSl) &&
+      initialSl > 0 &&
+      (isLong ? livePrice <= initialSl : livePrice >= initialSl);
 
     if (hitTp1Now) {
       if (status === 'ACTIVE') {
@@ -975,16 +964,9 @@ export async function evaluateSignalAgainstLiveMarket(
       if (hitTp2Now) tpLevelsHit.add(2);
       if (hitTp3Now) tpLevelsHit.add(3);
     } else if (hitSlNow) {
-      if (effectiveSlTrailed) {
-        status = 'COMPLETED';
-        hitPrice = livePrice;
-        hitAt = now;
-        earlyExitReason = earlyExitReason || 'Breakeven+Fees Lock Hit (Protected MFE >= 1.2% / 50% TP1)';
-      } else {
-        status = 'SL HIT';
-        hitPrice = livePrice;
-        hitAt = now;
-      }
+      status = 'SL HIT';
+      hitPrice = livePrice;
+      hitAt = now;
     }
   }
 
@@ -1406,9 +1388,9 @@ export class Server247ScannerWorker {
               updatedCount += 1;
               void this.triggerBackgroundPythonPostMortem(sig, 'TP', evalRes.hitAt, evalRes.hitPrice);
             } else if (evalRes.signalStatus === 'COMPLETED') {
-              sig.signalStatus = 'COMPLETED';
+              sig.signalStatus = 'ACTIVE';
               sig.slTrailedToBreakeven = true;
-              sig.earlyExitReason = evalRes.earlyExitReason || 'Breakeven+Fees Lock Hit';
+              sig.earlyExitReason = evalRes.earlyExitReason || sig.earlyExitReason;
               sig.updatedAt = Date.now();
               updatedCount += 1;
             } else if (evalRes.signalStatus === 'SL HIT') {

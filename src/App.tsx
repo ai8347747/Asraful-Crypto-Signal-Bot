@@ -1366,13 +1366,22 @@ export default function App() {
                   )
                 : cloudSig.tpTargets;
 
-            // Preserve a resolved TP/SL state if local/server already confirmed a real exchange hit
-            const resolvedStatus =
-              cloudSig.signalStatus === 'TP HIT' || cloudSig.signalStatus === 'SL HIT'
-                ? cloudSig.signalStatus
-                : existing && (existing.signalStatus === 'TP HIT' || existing.signalStatus === 'SL HIT')
-                ? existing.signalStatus
+            // Preserve a resolved TP/SL state if local/server already confirmed a real exchange hit;
+            // keep BE-trailed COMPLETED signals ACTIVE until TP1 or real SL hits.
+            const rawCloudStatus =
+              cloudSig.signalStatus === 'COMPLETED' && Boolean(cloudSig.slTrailedToBreakeven)
+                ? 'ACTIVE'
                 : cloudSig.signalStatus;
+            const rawExistingStatus =
+              existing && existing.signalStatus === 'COMPLETED' && Boolean(existing.slTrailedToBreakeven)
+                ? 'ACTIVE'
+                : existing?.signalStatus;
+            const resolvedStatus =
+              rawCloudStatus === 'TP HIT' || rawCloudStatus === 'SL HIT'
+                ? rawCloudStatus
+                : existing && (rawExistingStatus === 'TP HIT' || rawExistingStatus === 'SL HIT')
+                ? rawExistingStatus
+                : rawCloudStatus;
 
             const normalized = normalizeSignalRecord(
               existing
@@ -2264,7 +2273,7 @@ export default function App() {
             signalStatus:
               raw.signalStatus === 'TP HIT' ||
               raw.signalStatus === 'SL HIT' ||
-              raw.signalStatus === 'COMPLETED'
+              (raw.signalStatus === 'COMPLETED' && !raw.slTrailedToBreakeven)
                 ? raw.signalStatus
                 : 'ACTIVE',
             telegramStatus:
@@ -2315,11 +2324,13 @@ export default function App() {
                 const incomingResolved =
                   incoming.signalStatus === 'TP HIT' ||
                   incoming.signalStatus === 'SL HIT' ||
-                  incoming.signalStatus === 'COMPLETED';
+                  (incoming.signalStatus === 'COMPLETED' && !incoming.slTrailedToBreakeven);
+                const existingBeCompleted =
+                  existing.signalStatus === 'COMPLETED' && Boolean(existing.slTrailedToBreakeven);
                 const existingResolved =
                   existing.signalStatus === 'TP HIT' ||
                   existing.signalStatus === 'SL HIT' ||
-                  existing.signalStatus === 'COMPLETED';
+                  (existing.signalStatus === 'COMPLETED' && !existing.slTrailedToBreakeven);
                 if (incomingResolved && !existingResolved) {
                   const merged: CentralSignalRecord = {
                     ...existing,
@@ -2355,9 +2366,10 @@ export default function App() {
                     incoming.maxFavorableExcursionPct ?? 0
                   );
                   const mfeUpdated = nextMfe > (existing.maxFavorableExcursionPct ?? 0);
-                  if (beUpdated || tsUpdated || mfeUpdated) {
+                  if (beUpdated || tsUpdated || mfeUpdated || existingBeCompleted) {
                     map.set(incoming.id, {
                       ...existing,
+                      signalStatus: existingBeCompleted ? 'ACTIVE' : existing.signalStatus,
                       slTrailedToBreakeven:
                         existing.slTrailedToBreakeven || incoming.slTrailedToBreakeven,
                       originalStopLoss: existing.originalStopLoss ?? existing.stopLoss,
@@ -2523,25 +2535,24 @@ export default function App() {
             }
 
             if (evalRes.signalStatus === 'COMPLETED') {
+              // Enabling or touching BE protection must keep the trade ACTIVE/PENDING until TP1 or real SL hits
               anyChanged = true;
               const updatedSig: CentralSignalRecord = {
                 ...sig,
-                signalStatus: 'COMPLETED',
+                signalStatus: 'ACTIVE',
                 slTrailedToBreakeven: true,
                 originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
                 stopLoss: roundCalcPrice(evalRes.updatedStopLoss ?? entry),
-                slBasisLabel: evalRes.slBasisLabel || 'Breakeven+Fees Lock Hit',
+                slBasisLabel: evalRes.slBasisLabel || 'Breakeven+Fees ✓',
                 slPercent: '0.00',
                 slPercentAbs: '0.00',
                 slRoiPercent: '0.0',
-                slHitAt: evalRes.hitAt || now,
-                slHitPrice: evalRes.hitPrice || evalRes.livePrice || evalRes.updatedStopLoss || entry,
                 maxFavorableExcursionPct: Math.max(
                   sig.maxFavorableExcursionPct ?? 0,
                   Number(evalRes.maxFavorableExcursionPct) || 0
                 ),
                 timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
-                earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason || 'Breakeven+Fees Lock Hit',
+                earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason,
               };
               changedSignals.push(updatedSig);
               return updatedSig;
@@ -2693,7 +2704,8 @@ export default function App() {
     setSignalCenterRecords((prev) => {
       let anyChanged = false;
       const next = prev.map((sig) => {
-        if (sig.signalStatus !== 'ACTIVE' && sig.signalStatus !== 'TP HIT') {
+        const isRecoverableBe = sig.signalStatus === 'COMPLETED' && Boolean(sig.slTrailedToBreakeven);
+        if (sig.signalStatus !== 'ACTIVE' && sig.signalStatus !== 'TP HIT' && !isRecoverableBe) {
           return sig;
         }
         const sym = sig.symbol.toUpperCase();
@@ -2730,7 +2742,10 @@ export default function App() {
 
         const tp1JustOrAlreadyHit = Boolean(updatedTargets[0]?.hit) || liveRoiPct >= 10;
         const anyTpHit = updatedTargets.some((t) => Boolean(t.hit));
-        let nextStatus: CentralSignalRecord['signalStatus'] = sig.signalStatus;
+        let nextStatus: CentralSignalRecord['signalStatus'] =
+          sig.signalStatus === 'COMPLETED' && Boolean(sig.slTrailedToBreakeven)
+            ? 'ACTIVE'
+            : sig.signalStatus;
         let slTrailedToBreakeven = Boolean(sig.slTrailedToBreakeven);
         let nextStopLoss = sig.stopLoss;
         let nextOriginalSl = sig.originalStopLoss;
@@ -2808,24 +2823,19 @@ export default function App() {
             }
           }
 
-          // Check exit against active Stop-Loss (Breakeven+Fees closes safely as COMPLETED, never SL HIT)
+          // Check exit against real Stop-Loss only when NOT on Breakeven (BE stays ACTIVE until TP1 or real SL)
+          const realTargetSl = sig.originalStopLoss ?? nextStopLoss;
           if (
             !anyTpHit &&
+            !slTrailedToBreakeven &&
             nextStatus === 'ACTIVE' &&
-            Number.isFinite(nextStopLoss) &&
-            nextStopLoss > 0 &&
-            (isLong ? livePx <= nextStopLoss : livePx >= nextStopLoss)
+            Number.isFinite(realTargetSl) &&
+            realTargetSl > 0 &&
+            (isLong ? livePx <= realTargetSl : livePx >= realTargetSl)
           ) {
-            if (slTrailedToBreakeven) {
-              nextStatus = 'COMPLETED';
-              nextSlHitAt = sig.slHitAt || now;
-              nextSlHitPrice = sig.slHitPrice || livePx;
-              nextEarlyExitReason = nextEarlyExitReason || 'Breakeven+Fees Lock Hit';
-            } else {
-              nextStatus = 'SL HIT';
-              nextSlHitAt = sig.slHitAt || now;
-              nextSlHitPrice = sig.slHitPrice || livePx;
-            }
+            nextStatus = 'SL HIT';
+            nextSlHitAt = sig.slHitAt || now;
+            nextSlHitPrice = sig.slHitPrice || livePx;
           }
         }
 
