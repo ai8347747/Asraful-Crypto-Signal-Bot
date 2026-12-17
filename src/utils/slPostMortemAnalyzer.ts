@@ -55,8 +55,6 @@ const CORE_INDICATOR_DISPLAY_NAMES: Record<string, string> = {
   mtf_ensemble: 'Multi-Timeframe Momentum Ensemble (1x-8x)',
 };
 
-const ALLOWED_POST_MORTEM_IDS = new Set(Object.keys(CORE_INDICATOR_DISPLAY_NAMES));
-
 function mapSlPythonId(rawId: string): string {
   return rawId === 'ai_mtf_ensemble' ? 'mtf_ensemble' : rawId;
 }
@@ -525,6 +523,190 @@ export async function analyzeSlPostMortem(params: {
       ? stopLoss
       : slCandle?.close || fallbackLivePrice || stopLoss);
 
+  // 3. Measure Price Path & Evaluate Full System Indicators at ENTRY and at SL HIT
+  const windowStart = Math.min(postEntryStartIdx, slIdx);
+  const windowEnd = Math.max(postEntryStartIdx, slIdx);
+  const tradeWindow = candles.slice(windowStart, windowEnd + 1);
+
+  let highestInTrade = entryPrice;
+  let lowestInTrade = entryPrice;
+  for (const c of tradeWindow) {
+    if (c.high > highestInTrade) highestInTrade = c.high;
+    if (c.low < lowestInTrade) lowestInTrade = c.low;
+  }
+
+  const mfePct = isLong
+    ? Math.max(0, ((highestInTrade - entryPrice) / Math.max(entryPrice, 1e-9)) * 100)
+    : Math.max(0, ((entryPrice - lowestInTrade) / Math.max(entryPrice, 1e-9)) * 100);
+
+  const maePct = isLong
+    ? Math.max(0, ((entryPrice - lowestInTrade) / Math.max(entryPrice, 1e-9)) * 100)
+    : Math.max(0, ((highestInTrade - entryPrice) / Math.max(entryPrice, 1e-9)) * 100);
+
+  const riskDistancePct = (Math.abs(entryPrice - stopLoss) / Math.max(entryPrice, 1e-9)) * 100;
+  const actualLossPct = isLong
+    ? ((slHitPrice - entryPrice) / Math.max(entryPrice, 1e-9)) * 100
+    : ((entryPrice - slHitPrice) / Math.max(entryPrice, 1e-9)) * 100;
+  const leveragedLossRoiPct = actualLossPct * leverage;
+
+  const entrySlice = candles.slice(0, Math.max(1, entryIdx + 1));
+  const slSlice = candles.slice(0, Math.max(1, slIdx + 1));
+
+  const btcEntrySlice =
+    btcCandles.length > 0
+      ? btcCandles.filter((b) => !entryCandle || b.time <= entryCandle.time)
+      : undefined;
+  const btcSlSlice =
+    btcCandles.length > 0
+      ? btcCandles.filter((b) => !slCandle || b.time <= slCandle.time)
+      : undefined;
+
+  const entryEval =
+    entrySlice.length >= 35
+      ? evaluateSliceAllIndicators({
+          symbol,
+          timeframe,
+          candles: entrySlice,
+          btcSlice: btcEntrySlice,
+        })
+      : null;
+
+  const slEval =
+    slSlice.length >= 35
+      ? evaluateSliceAllIndicators({
+          symbol,
+          timeframe,
+          candles: slSlice,
+          btcSlice: btcSlSlice,
+        })
+      : null;
+
+  const entryAtrPct = entryEval?.report.atrPct ?? 0;
+  const slAtrPct = slEval?.report.atrPct ?? entryAtrPct;
+  const atrExpansionRatio = entryAtrPct > 0 ? slAtrPct / entryAtrPct : 1;
+
+  // BTC correlation move during [entryTime .. slTime]
+  let btcMovePct: number | null = null;
+  if (symbol !== 'BTCUSDT' && btcCandles.length > 10 && entryCandle && slCandle) {
+    const bStart =
+      btcCandles.find((b) => b.time >= entryCandle.time) ||
+      btcCandles[Math.max(0, btcCandles.length - 10)];
+    const bEnd =
+      [...btcCandles].reverse().find((b) => b.time <= slCandle.time) ||
+      btcCandles[btcCandles.length - 1];
+    if (bStart && bEnd && bStart.close > 0) {
+      btcMovePct = ((bEnd.close - bStart.close) / bStart.close) * 100;
+    }
+  }
+
+  const snapshotMap = new Map<string, EvaluatedIndicatorItem>();
+  for (const snap of signal.entryIndicatorSnapshot || []) {
+    const mapped = mapSlPythonId(snap.id);
+    snapshotMap.set(mapped, {
+      id: mapped,
+      name: resolveCanonicalName(mapped, snap.name),
+      category: (snap.category as EvaluatedIndicatorItem['category']) || 'Confluence Checks',
+      signal: snap.signal,
+      badge: snap.badge,
+      reading: snap.reading,
+      detail: snap.reading,
+    });
+  }
+
+  const slItemsListRaw = slEval?.items || entryEval?.items || Array.from(snapshotMap.values());
+  const slItemsList: EvaluatedIndicatorItem[] = [];
+  const seenSlIds = new Set<string>();
+  for (const it of slItemsListRaw) {
+    const mapped = mapSlPythonId(it.id);
+    if (seenSlIds.has(mapped)) continue;
+    seenSlIds.add(mapped);
+    slItemsList.push({
+      ...it,
+      id: mapped,
+      name: resolveCanonicalName(mapped, it.name),
+    });
+  }
+  for (const [snapId, snapItem] of snapshotMap.entries()) {
+    if (!seenSlIds.has(snapId)) {
+      seenSlIds.add(snapId);
+      slItemsList.push(snapItem);
+    }
+  }
+
+  const entryReplayMap = new Map<string, EvaluatedIndicatorItem>();
+  for (const item of entryEval?.items || []) {
+    const mapped = mapSlPythonId(item.id);
+    if (!entryReplayMap.has(mapped)) {
+      entryReplayMap.set(mapped, {
+        ...item,
+        id: mapped,
+        name: resolveCanonicalName(mapped, item.name),
+      });
+    }
+  }
+
+  const enabledIdSet = signal.enabledIndicatorIdsAtEntry?.length
+    ? new Set(signal.enabledIndicatorIdsAtEntry.map(mapSlPythonId))
+    : null;
+
+  const candlesToSlForAudit = Math.max(1, windowEnd - windowStart + 1);
+
+  const buildInactiveAuditItem = (params: {
+    id: string;
+    name: string;
+    category: string;
+    entryItem: EvaluatedIndicatorItem;
+    slItem: EvaluatedIndicatorItem;
+    overrideEntryAtrPct?: number;
+    overrideSlAtrPct?: number;
+    overrideAtrExp?: number;
+    overrideBtcMovePct?: number | null;
+    overrideMfePct?: number;
+    overrideMaePct?: number;
+    overrideCandlesToExit?: number;
+  }): FaultyIndicatorAuditItem => {
+    const resolvedName = resolveCanonicalName(params.id, params.name);
+    return {
+      id: params.id,
+      name: resolvedName,
+      category: params.category,
+      classification: 'NEUTRAL',
+      entrySignal: 'NEUTRAL',
+      entryBadge: params.entryItem.badge || 'DISABLED',
+      entryReading: params.entryItem.reading || 'Inactive / Not Triggered',
+      slSignal: 'NEUTRAL',
+      slBadge: params.slItem.badge || 'DISABLED',
+      slReading: params.slItem.reading || 'Inactive / Not Triggered',
+      auditVerdict: 'Inactive / Disabled',
+      auditReason: `Indicator was inactive or disabled at Entry (${params.entryItem.badge || 'OFF'}) and SL Hit (${params.slItem.badge || 'OFF'}).`,
+      breakdown: generateIndicatorAuditBreakdown({
+        id: params.id,
+        name: resolvedName,
+        category: params.category,
+        direction: signal.direction,
+        outcome: 'SL',
+        classification: 'NEUTRAL',
+        entrySignal: 'NEUTRAL',
+        entryBadge: params.entryItem.badge || 'DISABLED',
+        entryReading: params.entryItem.reading || 'Inactive / Not Triggered',
+        exitSignal: 'NEUTRAL',
+        exitBadge: params.slItem.badge || 'DISABLED',
+        exitReading: params.slItem.reading || 'Inactive / Not Triggered',
+        entryAtrPct: params.overrideEntryAtrPct ?? entryAtrPct,
+        exitAtrPct: params.overrideSlAtrPct ?? slAtrPct,
+        atrExpansionRatio: params.overrideAtrExp ?? atrExpansionRatio,
+        btcMovePct: params.overrideBtcMovePct !== undefined ? params.overrideBtcMovePct : btcMovePct,
+        mfePct: params.overrideMfePct ?? mfePct,
+        maePct: params.overrideMaePct ?? maePct,
+        candlesToExit: params.overrideCandlesToExit ?? candlesToSlForAudit,
+        entryRsiVal: entryEval?.report.rsi14,
+        entryAdxVal: entryEval?.report.adx14,
+        entryVolRatio: entryEval?.report.volumeRatio,
+        isInactive: true,
+      }),
+    };
+  };
+
   // Attempt Python FastAPI Quantitative & Pandas-TA SL Post-Mortem Engine first
   const pySlReport = await fetchPythonQuantPostMortem({
     symbol,
@@ -558,7 +740,7 @@ export async function analyzeSlPostMortem(params: {
     const pyMap = new Map<string, PythonQuantAuditItem>();
     for (const item of pySlReport.auditItems || []) {
       const mappedId = mapSlPythonId(item.id);
-      if (!ALLOWED_POST_MORTEM_IDS.has(mappedId)) continue;
+      if (pyMap.has(mappedId)) continue;
       pyMap.set(mappedId, {
         ...item,
         id: mappedId,
@@ -566,17 +748,50 @@ export async function analyzeSlPostMortem(params: {
       });
     }
 
-    const enabledIdSet = signal.enabledIndicatorIdsAtEntry?.length
-      ? new Set(signal.enabledIndicatorIdsAtEntry)
-      : null;
-
     const combinedAudit: FaultyIndicatorAuditItem[] = [];
     const votesByIndicator: Record<string, IndicatorAuditVoteOutcome> = {};
+    const auditedIds = new Set<string>();
 
     for (const [mappedId, pyItem] of pyMap.entries()) {
+      auditedIds.add(mappedId);
       const isCurrentlyEnabled = isIndicatorEnabled(enabledMap, mappedId);
       const wasEnabledAtEntry = enabledIdSet ? enabledIdSet.has(mappedId) : isCurrentlyEnabled;
-      if (!isCurrentlyEnabled && !wasEnabledAtEntry) continue;
+
+      if (!isCurrentlyEnabled && !wasEnabledAtEntry) {
+        combinedAudit.push(
+          buildInactiveAuditItem({
+            id: mappedId,
+            name: pyItem.name,
+            category: pyItem.category,
+            entryItem: {
+              id: mappedId,
+              name: pyItem.name,
+              category: pyItem.category as EvaluatedIndicatorItem['category'],
+              signal: pyItem.entrySignal,
+              badge: pyItem.entryBadge,
+              reading: pyItem.entryReading,
+              detail: pyItem.entryReading,
+            },
+            slItem: {
+              id: mappedId,
+              name: pyItem.name,
+              category: pyItem.category as EvaluatedIndicatorItem['category'],
+              signal: pyItem.hitSignal,
+              badge: pyItem.hitBadge,
+              reading: pyItem.hitReading,
+              detail: pyItem.hitReading,
+            },
+            overrideEntryAtrPct: pySlReport.entryAtrPct,
+            overrideSlAtrPct: pySlReport.hitAtrPct,
+            overrideAtrExp: pySlReport.atrExpansionRatio,
+            overrideBtcMovePct: pySlReport.btcMovePct,
+            overrideMfePct: pySlReport.mfePct,
+            overrideMaePct: pySlReport.maePct,
+            overrideCandlesToExit: pySlReport.candlesToHit,
+          })
+        );
+        continue;
+      }
 
       const classification: FaultyIndicatorAuditItem['classification'] =
         pyItem.classification === 'MISLEADING' || pyItem.classification === 'WARNED'
@@ -621,6 +836,9 @@ export async function analyzeSlPostMortem(params: {
           mfePct: pySlReport.mfePct,
           maePct: pySlReport.maePct,
           candlesToExit: pySlReport.candlesToHit,
+          entryRsiVal: entryEval?.report.rsi14,
+          entryAdxVal: entryEval?.report.adx14,
+          entryVolRatio: entryEval?.report.volumeRatio,
         }),
       });
 
@@ -628,7 +846,67 @@ export async function analyzeSlPostMortem(params: {
         classification === 'MISLEADING' ? 'LOSS' : classification === 'WARNED' ? 'CORRECT_VETO' : 'NEUTRAL';
     }
 
-    if (combinedAudit.length > 0) {
+    // Merge all remaining TS / Orderflow / SMC / Pro / Confluence / AI indicators not returned by Python
+    for (const slItem of slItemsList) {
+      if (auditedIds.has(slItem.id)) continue;
+      auditedIds.add(slItem.id);
+
+      const isCurrentlyEnabled = isIndicatorEnabled(enabledMap, slItem.id);
+      const wasEnabledAtEntry = enabledIdSet ? enabledIdSet.has(slItem.id) : isCurrentlyEnabled;
+      const snapItem = snapshotMap.get(slItem.id);
+      const replayedEntryItem = entryReplayMap.get(slItem.id);
+      const entryItem =
+        reconstructionMode === 'STORED_SNAPSHOT' && snapItem
+          ? snapItem
+          : replayedEntryItem || snapItem || slItem;
+
+      if (!isCurrentlyEnabled && !wasEnabledAtEntry) {
+        combinedAudit.push(
+          buildInactiveAuditItem({
+            id: slItem.id,
+            name: slItem.name,
+            category: slItem.category,
+            entryItem,
+            slItem,
+            overrideEntryAtrPct: pySlReport.entryAtrPct,
+            overrideSlAtrPct: pySlReport.hitAtrPct,
+            overrideAtrExp: pySlReport.atrExpansionRatio,
+            overrideBtcMovePct: pySlReport.btcMovePct,
+            overrideMfePct: pySlReport.mfePct,
+            overrideMaePct: pySlReport.maePct,
+            overrideCandlesToExit: pySlReport.candlesToHit,
+          })
+        );
+        continue;
+      }
+
+      const audited = classifyAndExplainIndicator({
+        direction: signal.direction,
+        entryItem,
+        slItem,
+        context: {
+          entryAtrPct: pySlReport.entryAtrPct,
+          exitAtrPct: pySlReport.hitAtrPct,
+          atrExpansionRatio: pySlReport.atrExpansionRatio,
+          btcMovePct: pySlReport.btcMovePct,
+          mfePct: pySlReport.mfePct,
+          maePct: pySlReport.maePct,
+          candlesToExit: pySlReport.candlesToHit,
+          entryRsiVal: entryEval?.report.rsi14,
+          entryAdxVal: entryEval?.report.adx14,
+          entryVolRatio: entryEval?.report.volumeRatio,
+        },
+      });
+      combinedAudit.push(audited);
+      votesByIndicator[audited.id] =
+        audited.classification === 'MISLEADING'
+          ? 'LOSS'
+          : audited.classification === 'WARNED'
+          ? 'CORRECT_VETO'
+          : 'NEUTRAL';
+    }
+
+    if (Object.keys(votesByIndicator).length > 0) {
       recordTradeIndicatorsReliability({
         signalId: signal.id,
         outcome: 'SL',
@@ -639,6 +917,7 @@ export async function analyzeSlPostMortem(params: {
     const misleadingIndicators = combinedAudit.filter((a) => a.classification === 'MISLEADING');
     const warnedIndicators = combinedAudit.filter((a) => a.classification === 'WARNED');
     const neutralIndicators = combinedAudit.filter((a) => a.classification === 'NEUTRAL');
+    const activeCountPy = combinedAudit.filter((a) => a.auditVerdict !== 'Inactive / Disabled').length;
 
     const pyPath: SlPricePathPoint[] = (pySlReport.pricePath || []).map((p) => ({
       index: p.index,
@@ -745,39 +1024,13 @@ export async function analyzeSlPostMortem(params: {
       warnedIndicators,
       neutralIndicators,
       allActiveIndicators: combinedAudit,
-      activeIndicatorCount: combinedAudit.length,
+      activeIndicatorCount: activeCountPy,
       reconstructionMode: 'PYTHON_PANDAS_ML',
-      quantEngineLabel: 'Python FastAPI · Pandas-TA 18-Indicator Engine',
-      dataNote: `Python Pandas-TA sliced independently at Entry (${formatCompactTime(pySlReport.entryCandleTime)}) vs SL Hit (${formatCompactTime(pySlReport.hitCandleTime)}).`,
+      quantEngineLabel: `Python FastAPI · Hybrid ${combinedAudit.length}-Indicator Audit`,
+      dataNote: `Python Pandas-TA + full ${combinedAudit.length}-indicator suite sliced at Entry (${formatCompactTime(pySlReport.entryCandleTime)}) vs SL Hit (${formatCompactTime(pySlReport.hitCandleTime)}).`,
       pricePath: pyPath,
     };
   }
-
-  // 3. Measure Price Path strictly post-Entry between postEntryStartIdx and SL Hit
-  const windowStart = Math.min(postEntryStartIdx, slIdx);
-  const windowEnd = Math.max(postEntryStartIdx, slIdx);
-  const tradeWindow = candles.slice(windowStart, windowEnd + 1);
-
-  let highestInTrade = entryPrice;
-  let lowestInTrade = entryPrice;
-  for (const c of tradeWindow) {
-    if (c.high > highestInTrade) highestInTrade = c.high;
-    if (c.low < lowestInTrade) lowestInTrade = c.low;
-  }
-
-  const mfePct = isLong
-    ? Math.max(0, ((highestInTrade - entryPrice) / Math.max(entryPrice, 1e-9)) * 100)
-    : Math.max(0, ((entryPrice - lowestInTrade) / Math.max(entryPrice, 1e-9)) * 100);
-
-  const maePct = isLong
-    ? Math.max(0, ((entryPrice - lowestInTrade) / Math.max(entryPrice, 1e-9)) * 100)
-    : Math.max(0, ((highestInTrade - entryPrice) / Math.max(entryPrice, 1e-9)) * 100);
-
-  const riskDistancePct = (Math.abs(entryPrice - stopLoss) / Math.max(entryPrice, 1e-9)) * 100;
-  const actualLossPct = isLong
-    ? ((slHitPrice - entryPrice) / Math.max(entryPrice, 1e-9)) * 100
-    : ((entryPrice - slHitPrice) / Math.max(entryPrice, 1e-9)) * 100;
-  const leveragedLossRoiPct = actualLossPct * leverage;
 
   // Liquidity sweep check: did breach candle wick through SL and close back inside?
   let breachCandleWickRatio = 0;
@@ -806,102 +1059,57 @@ export async function analyzeSlPostMortem(params: {
       ? Math.min(...preEntryLookback.map((c) => c.low))
       : entryPrice;
 
-  // 4. Evaluate All Indicators at ENTRY and at SL HIT
-  const entrySlice = candles.slice(0, Math.max(1, entryIdx + 1));
-  const slSlice = candles.slice(0, Math.max(1, slIdx + 1));
-
-  const btcEntrySlice =
-    btcCandles.length > 0
-      ? btcCandles.filter((b) => !entryCandle || b.time <= entryCandle.time)
-      : undefined;
-  const btcSlSlice =
-    btcCandles.length > 0
-      ? btcCandles.filter((b) => !slCandle || b.time <= slCandle.time)
-      : undefined;
-
-  const entryEval =
-    entrySlice.length >= 35
-      ? evaluateSliceAllIndicators({
-          symbol,
-          timeframe,
-          candles: entrySlice,
-          btcSlice: btcEntrySlice,
-        })
-      : null;
-
-  const slEval =
-    slSlice.length >= 35
-      ? evaluateSliceAllIndicators({
-          symbol,
-          timeframe,
-          candles: slSlice,
-          btcSlice: btcSlSlice,
-        })
-      : null;
-
-  const entryAtrPct = entryEval?.report.atrPct ?? 0;
-  const slAtrPct = slEval?.report.atrPct ?? entryAtrPct;
-  const atrExpansionRatio =
-    entryAtrPct > 0 ? slAtrPct / entryAtrPct : 1;
-
-  // BTC correlation move during [entryTime .. slTime]
-  let btcMovePct: number | null = null;
-  if (symbol !== 'BTCUSDT' && btcCandles.length > 10 && entryCandle && slCandle) {
-    const bStart = btcCandles.find((b) => b.time >= entryCandle.time) || btcCandles[Math.max(0, btcCandles.length - 10)];
-    const bEnd =
-      [...btcCandles].reverse().find((b) => b.time <= slCandle.time) ||
-      btcCandles[btcCandles.length - 1];
-    if (bStart && bEnd && bStart.close > 0) {
-      btcMovePct = ((bEnd.close - bStart.close) / bStart.close) * 100;
-    }
-  }
-
-  // 5. Cross-Reference Strictly the 18 Verifiable Core Indicators (Entry Slice vs SL Hit Slice)
-  const slItemsList = (slEval?.items || entryEval?.items || []).map((it) => ({
-    ...it,
-    id: mapSlPythonId(it.id),
-    name: resolveCanonicalName(mapSlPythonId(it.id), it.name),
-  }));
-  const entryReplayMap = new Map(
-    (entryEval?.items || []).map((item) => {
-      const mapped = mapSlPythonId(item.id);
-      return [mapped, { ...item, id: mapped, name: resolveCanonicalName(mapped, item.name) }];
-    })
-  );
-
-  const enabledIdSet = signal.enabledIndicatorIdsAtEntry?.length
-    ? new Set(signal.enabledIndicatorIdsAtEntry)
-    : null;
-
-  const candlesToSlForAudit = Math.max(1, windowEnd - windowStart + 1);
+  // 5. Cross-Reference ALL Indicators in the System (Entry Slice vs SL Hit Slice)
   const activeAuditItems: FaultyIndicatorAuditItem[] = [];
+  const votesByIndicator: Record<string, IndicatorAuditVoteOutcome> = {};
+
   for (const slItem of slItemsList) {
-    if (!ALLOWED_POST_MORTEM_IDS.has(slItem.id)) continue;
     const isCurrentlyEnabled = isIndicatorEnabled(enabledMap, slItem.id);
     const wasEnabledAtEntry = enabledIdSet ? enabledIdSet.has(slItem.id) : isCurrentlyEnabled;
-    if (!isCurrentlyEnabled && !wasEnabledAtEntry) continue;
+    const snapItem = snapshotMap.get(slItem.id);
+    const replayedEntryItem = entryReplayMap.get(slItem.id);
+    const entryItem =
+      reconstructionMode === 'STORED_SNAPSHOT' && snapItem
+        ? snapItem
+        : replayedEntryItem || snapItem || slItem;
 
-    const entryItem = entryReplayMap.get(slItem.id) || slItem;
+    if (!isCurrentlyEnabled && !wasEnabledAtEntry) {
+      activeAuditItems.push(
+        buildInactiveAuditItem({
+          id: slItem.id,
+          name: slItem.name,
+          category: slItem.category,
+          entryItem,
+          slItem,
+        })
+      );
+      continue;
+    }
 
-    activeAuditItems.push(
-      classifyAndExplainIndicator({
-        direction: signal.direction,
-        entryItem,
-        slItem,
-        context: {
-          entryAtrPct,
-          exitAtrPct: slAtrPct,
-          atrExpansionRatio,
-          btcMovePct,
-          mfePct,
-          maePct,
-          candlesToExit: candlesToSlForAudit,
-          entryRsiVal: entryEval?.report.rsi14,
-          entryAdxVal: entryEval?.report.adx14,
-          entryVolRatio: entryEval?.report.volumeRatio,
-        },
-      })
-    );
+    const audited = classifyAndExplainIndicator({
+      direction: signal.direction,
+      entryItem,
+      slItem,
+      context: {
+        entryAtrPct,
+        exitAtrPct: slAtrPct,
+        atrExpansionRatio,
+        btcMovePct,
+        mfePct,
+        maePct,
+        candlesToExit: candlesToSlForAudit,
+        entryRsiVal: entryEval?.report.rsi14,
+        entryAdxVal: entryEval?.report.adx14,
+        entryVolRatio: entryEval?.report.volumeRatio,
+      },
+    });
+    activeAuditItems.push(audited);
+    votesByIndicator[audited.id] =
+      audited.classification === 'MISLEADING'
+        ? 'LOSS'
+        : audited.classification === 'WARNED'
+        ? 'CORRECT_VETO'
+        : 'NEUTRAL';
   }
 
   const misleadingIndicators = activeAuditItems.filter(
@@ -915,13 +1123,7 @@ export async function analyzeSlPostMortem(params: {
   );
 
   // Record historical win/loss/veto reliability across all audited active indicators for this SL trade
-  if (activeAuditItems.length > 0) {
-    const votesByIndicator: Record<string, IndicatorAuditVoteOutcome> = {};
-    for (const item of activeAuditItems) {
-      if (item.classification === 'MISLEADING') votesByIndicator[item.id] = 'LOSS';
-      else if (item.classification === 'WARNED') votesByIndicator[item.id] = 'CORRECT_VETO';
-      else votesByIndicator[item.id] = 'NEUTRAL';
-    }
+  if (Object.keys(votesByIndicator).length > 0) {
     recordTradeIndicatorsReliability({
       signalId: signal.id,
       outcome: 'SL',
@@ -1124,7 +1326,7 @@ export async function analyzeSlPostMortem(params: {
     warnedIndicators,
     neutralIndicators,
     allActiveIndicators: activeAuditItems,
-    activeIndicatorCount: activeAuditItems.length,
+    activeIndicatorCount: activeAuditItems.filter((a) => a.auditVerdict !== 'Inactive / Disabled').length,
     reconstructionMode,
     dataNote,
     pricePath,

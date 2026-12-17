@@ -14,10 +14,10 @@ import {
 import {
   FaultyIndicatorAuditItem,
   SlPostMortemReport,
-  SlPricePathPoint,
   analyzeSlPostMortem,
   applySlPostMortemSelfLearningWeights,
 } from '../utils/slPostMortemAnalyzer';
+import { SlLiveCandlestickChart } from './SlLiveCandlestickChart';
 
 export interface SlPostMortemCardProps {
   slHitSignals: CentralSignalRecord[];
@@ -47,184 +47,6 @@ function getSignalBadgeStyle(sig: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED')
   return 'bg-slate-800/70 border-slate-700/80 text-slate-300';
 }
 
-const SlTrajectoryChart: React.FC<{
-  path: SlPricePathPoint[];
-  entryPrice: number;
-  stopLoss: number;
-  direction: 'LONG' | 'SHORT';
-}> = ({ path, entryPrice, stopLoss, direction }) => {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  if (path.length < 2) {
-    return (
-      <div className="h-44 flex items-center justify-center text-xs font-mono text-slate-500 border border-slate-800/70 rounded-xl bg-[#070B14]">
-        Insufficient price bars between Entry and SL Hit to render trajectory.
-      </div>
-    );
-  }
-
-  const width = 640;
-  const height = 180;
-  const padX = 16;
-  const padY = 18;
-
-  const allValues = [
-    entryPrice,
-    stopLoss,
-    ...path.flatMap((p) => [p.high, p.low, p.close]),
-  ].filter((v) => Number.isFinite(v) && v > 0);
-  const minVal = Math.min(...allValues);
-  const maxVal = Math.max(...allValues);
-  const span = Math.max(maxVal - minVal, maxVal * 0.002, 1e-8);
-
-  const toX = (idx: number) =>
-    padX + (idx / Math.max(1, path.length - 1)) * (width - padX * 2);
-  const toY = (val: number) =>
-    height - padY - ((val - minVal) / span) * (height - padY * 2);
-
-  const entryY = toY(entryPrice);
-  const slY = toY(stopLoss);
-
-  const linePoints = path.map((pt, i) => `${toX(i).toFixed(1)},${toY(pt.close).toFixed(1)}`).join(' ');
-  const activeHover = hoverIdx !== null ? path[hoverIdx] : null;
-
-  return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
-        <div className="flex items-center gap-3">
-          <span className="text-slate-300 font-semibold">Entry → SL Price Trajectory</span>
-          <span className="text-sky-400">Entry ${formatSignalPrice(entryPrice)}</span>
-          <span className="text-rose-400">SL ${formatSignalPrice(stopLoss)}</span>
-        </div>
-        {activeHover ? (
-          <div className="text-slate-200 tabular-nums">
-            {activeHover.timeLabel} · Close ${formatSignalPrice(activeHover.close)} ·{' '}
-            {direction === 'LONG' ? `Low $${formatSignalPrice(activeHover.low)}` : `High $${formatSignalPrice(activeHover.high)}`}
-          </div>
-        ) : (
-          <div className="text-slate-500">Hover bars for exact candle price</div>
-        )}
-      </div>
-
-      <div className="rounded-xl bg-[#070B14] border border-slate-800/70 p-2">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-44 overflow-visible"
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          {/* Entry & SL reference horizontal lines */}
-          <line
-            x1={padX}
-            x2={width - padX}
-            y1={entryY}
-            y2={entryY}
-            stroke="#38bdf8"
-            strokeDasharray="4 4"
-            strokeWidth="1.2"
-            opacity="0.75"
-          />
-          <line
-            x1={padX}
-            x2={width - padX}
-            y1={slY}
-            y2={slY}
-            stroke="#fb7185"
-            strokeDasharray="4 4"
-            strokeWidth="1.4"
-            opacity="0.85"
-          />
-
-          {/* High-Low wicks */}
-          {path.map((pt, i) => {
-            const x = toX(i);
-            const yHigh = toY(pt.high);
-            const yLow = toY(pt.low);
-            return (
-              <line
-                key={`wick_${pt.index}`}
-                x1={x}
-                x2={x}
-                y1={yHigh}
-                y2={yLow}
-                stroke={pt.isSlBreach ? '#fb7185' : pt.isEntry ? '#38bdf8' : '#334155'}
-                strokeWidth={pt.isSlBreach || pt.isEntry ? 2 : 1.2}
-                opacity={pt.isSlBreach || pt.isEntry ? 0.95 : 0.7}
-              />
-            );
-          })}
-
-          {/* Close path */}
-          <polyline
-            fill="none"
-            stroke="#cbd5e1"
-            strokeWidth="2"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            points={linePoints}
-          />
-
-          {/* Markers for Entry & SL Breach */}
-          {path.map((pt, i) => {
-            const x = toX(i);
-            const y = toY(pt.close);
-            return (
-              <g key={`pt_${pt.index}`}>
-                {pt.isEntry && (
-                  <>
-                    <circle cx={x} cy={y} r={5} fill="#38bdf8" stroke="#070B14" strokeWidth="2" />
-                    <text
-                      x={x}
-                      y={Math.max(12, y - 9)}
-                      textAnchor="middle"
-                      fill="#7dd3fc"
-                      fontSize="10"
-                      fontFamily="monospace"
-                      fontWeight="700"
-                    >
-                      ENTRY
-                    </text>
-                  </>
-                )}
-                {pt.isSlBreach && (
-                  <>
-                    <circle
-                      cx={x}
-                      cy={toY(direction === 'LONG' ? pt.low : pt.high)}
-                      r={5.5}
-                      fill="#f43f5e"
-                      stroke="#070B14"
-                      strokeWidth="2"
-                    />
-                    <text
-                      x={x}
-                      y={Math.min(height - 4, toY(direction === 'LONG' ? pt.low : pt.high) + 14)}
-                      textAnchor="middle"
-                      fill="#fda4af"
-                      fontSize="10"
-                      fontFamily="monospace"
-                      fontWeight="700"
-                    >
-                      SL HIT
-                    </text>
-                  </>
-                )}
-                <rect
-                  x={x - 10}
-                  y={0}
-                  width={20}
-                  height={height}
-                  fill="transparent"
-                  className="cursor-crosshair"
-                  onMouseEnter={() => setHoverIdx(i)}
-                />
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-    </div>
-  );
-};
 
 export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
   slHitSignals,
@@ -247,7 +69,7 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
   const [report, setReport] = useState<SlPostMortemReport | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [auditTab, setAuditTab] = useState<'MISLEADING' | 'WARNED' | 'ALL'>('MISLEADING');
+  const [auditTab, setAuditTab] = useState<'MISLEADING' | 'WARNED' | 'NEUTRAL' | 'ALL'>('MISLEADING');
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
 
   useEffect(() => {
@@ -297,6 +119,7 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
     if (!report) return [];
     if (auditTab === 'MISLEADING') return report.misleadingIndicators;
     if (auditTab === 'WARNED') return report.warnedIndicators;
+    if (auditTab === 'NEUTRAL') return report.neutralIndicators;
     return report.allActiveIndicators;
   }, [report, auditTab]);
 
@@ -520,11 +343,16 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
             </div>
 
             <div className="lg:col-span-6 pt-2">
-              <SlTrajectoryChart
-                path={report.pricePath}
+              <SlLiveCandlestickChart
+                symbol={report.symbol}
+                timeframe={report.timeframe}
+                direction={report.direction}
                 entryPrice={report.entryPrice}
                 stopLoss={report.stopLoss}
-                direction={report.direction}
+                slHitPrice={report.slHitPrice}
+                tpPrice={activeSignal.tpTargets?.[0]?.price ?? activeSignal.tp1}
+                createdAt={report.createdAt}
+                slHitAt={report.slHitAt}
               />
             </div>
           </div>
@@ -536,11 +364,11 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
                 <div className="flex items-center gap-2">
                   <BarChart2 className="w-4 h-4 text-rose-400 shrink-0" />
                   <h4 className="text-sm font-bold text-white">
-                    Indicators Audit ({report.activeIndicatorCount} Active Indicators)
+                    Indicators Audit ({report.allActiveIndicators.length} Total · {report.activeIndicatorCount} Active)
                   </h4>
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Exact indicator readings at Entry vs. SL Hit with indicator-wise analysis across all active indicators.
+                  Exact indicator readings at Entry vs. SL Hit with Bangla + English 3-part analysis across all indicators.
                 </p>
               </div>
 
@@ -581,6 +409,17 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setAuditTab('NEUTRAL')}
+                className={`px-3 py-1.5 rounded-xl border font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  auditTab === 'NEUTRAL'
+                    ? 'bg-slate-500/20 border-slate-400/60 text-slate-100'
+                    : 'bg-[#070B14] border-slate-800 text-slate-400 hover:text-white'
+                }`}
+              >
+                Neutral / Other ({report.neutralIndicators.length})
+              </button>
+              <button
+                type="button"
                 onClick={() => setAuditTab('ALL')}
                 className={`px-3 py-1.5 rounded-xl border font-bold transition-colors cursor-pointer whitespace-nowrap ${
                   auditTab === 'ALL'
@@ -588,7 +427,7 @@ export const SlPostMortemCard: React.FC<SlPostMortemCardProps> = ({
                     : 'bg-[#070B14] border-slate-800 text-slate-400 hover:text-white'
                 }`}
               >
-                All Active ({report.allActiveIndicators.length})
+                All Indicators ({report.allActiveIndicators.length})
               </button>
             </div>
 

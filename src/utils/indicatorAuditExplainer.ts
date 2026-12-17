@@ -28,6 +28,7 @@ export interface IndicatorAuditContext {
   entryRsiVal?: number | null;
   entryAdxVal?: number | null;
   entryVolRatio?: number | null;
+  isInactive?: boolean;
 }
 
 function extractFirstNumber(text: string, regex: RegExp): number | null {
@@ -97,7 +98,6 @@ export function generateIndicatorAuditBreakdown(ctx: IndicatorAuditContext): Ind
 
   const isSl = outcome === 'SL';
   const exitLabel = isSl ? 'SL Hit' : `TP${highestTpLevel} Hit`;
-  const opposing = direction === 'LONG' ? 'BEARISH' : 'BULLISH';
   const isFaulty = isSl
     ? classification === 'MISLEADING'
     : classification === 'OPPOSED';
@@ -116,65 +116,65 @@ export function generateIndicatorAuditBreakdown(ctx: IndicatorAuditContext): Ind
   // 1. CORRECT WARNINGS BEFORE SL HIT (Warned Against Trade)
   // ============================================================================
   if (isCorrectWarning) {
+    let whyReason = '';
     switch (id) {
       case 'supertrend':
-        return {
-          whatHappened: `Entry সময়ে Supertrend(10,3) বিপরীত দিকে (${entrySignal} · ${entryBadge}) ছিল এবং ${direction} ট্রেডের বিরুদ্ধে সরাসরি সতর্ক করেছিল; পরে প্রাইস ঘুরে গিয়ে ${exitLabel} হয়েছে।`,
-          whyHappened: `ATR-ভিত্তিক Supertrend ট্রেন্ড স্ট্রাকচার Entry-র আগেই counter-${direction} ছিল, অর্থাৎ হায়ার Volatility Band ভাঙা যায়নি।`,
-          actionFix: `বর্তমান সেটিংস ঠিক আছে — Supertrend বিপরীত থাকলে entry সবসময় NO_TRADE / VETOED রাখুন।`,
-        };
+        whyReason = `ATR-ভিত্তিক Supertrend(10,3) স্ট্রাকচার Entry-র আগেই counter-${direction} (${entryBadge}) ছিল, অর্থাৎ হায়ার Volatility Band ভাঙা যায়নি।`;
+        break;
       case 'check_btc_guard':
       case 'btc_guard': {
         const btcNote =
           typeof btcMovePct === 'number' && Number.isFinite(btcMovePct)
-            ? ` (ট্রেড চলাকালীন BTC ${btcMovePct >= 0 ? '+' : ''}${btcMovePct.toFixed(2)}% মুভ করেছে)`
+            ? ` ট্রেড চলাকালীন BTC ${btcMovePct >= 0 ? '+' : ''}${btcMovePct.toFixed(2)}% মুভ করেছে।`
             : '';
-        return {
-          whatHappened: `BTC Dump/Correlation Guard Entry সময়েই ${entrySignal} (${entryBadge}) দেখিয়ে ${direction} নেওয়ার বিরুদ্ধে ওয়ার্নিং দিয়েছিল;${btcNote} পরে SL Hit হয়েছে।`,
-          whyHappened: `Entry-র আগেই BTC-র মোমেন্টাম ও ডোমিন্যান্স altcoin-এর ${direction} সেটআপের বিপক্ষে ছিল, তাই BTC correlation drag প্রাইসকে SL-এ টেনে নিয়েছে।`,
-          actionFix: `বর্তমান সেটিংস ঠিক আছে — BTC Correlation & Dominance Guard ওয়ার্নিং দিলে entry hard-block রাখুন।`,
-        };
+        whyReason = `Entry-র আগেই BTC-র মোমেন্টাম ও ডোমিন্যান্স (${entryBadge}) ${direction} সেটআপের বিপক্ষে ছিল, তাই BTC correlation drag প্রাইসকে SL-এ টেনে নিয়েছে।${btcNote}`;
+        break;
       }
       case 'rsi_14': {
         const rsiText = entRsi !== null ? `${entRsi.toFixed(1)}` : entryBadge;
-        const zoneTag = entRsi !== null ? (entRsi < 32 ? 'Oversold' : entRsi > 68 ? 'Overbought' : 'Counter-Zone') : entrySignal;
-        return {
-          whatHappened: `Entry সময়ে RSI(14) ছিল ${rsiText} (${zoneTag}) এবং ${entrySignal} সিগন্যাল দিয়ে ${direction}-এর বিরুদ্ধে সতর্ক করেছিল; ${exitLabel} সময়ে RSI ${exRsi !== null ? exRsi.toFixed(1) : exitBadge}-এ যায়।`,
-          whyHappened: `Entry-র আগেই extreme ${zoneTag} exhaustion ধরে ফেলেছিল, যেখানে ${direction} ফলো-থ্রু না হয়ে mean-reversion বাউন্স হওয়ার ঝুঁকি বেশি থাকে।`,
-          actionFix: `বর্তমান সেটিংস ঠিক আছে — RSI ${direction === 'SHORT' ? '< 32 হলে OVERSOLD_VETO' : '> 68 হলে OVERBOUGHT_VETO'} হিসেবে ওয়ার্নিং ওয়েট বাড়ান।`,
-        };
+        const zoneTag =
+          entRsi !== null ? (entRsi < 32 ? 'Oversold' : entRsi > 68 ? 'Overbought' : 'Counter-Zone') : entrySignal;
+        whyReason = `RSI(14) ছিল ${rsiText} (${zoneTag}) — extreme exhaustion জোনে থাকায় ${direction} ফলো-থ্রু না হয়ে mean-reversion রিভার্সাল হয়েছে (${exitLabel} সময়ে ${exRsi !== null ? exRsi.toFixed(1) : exitBadge})।`;
+        break;
       }
+      case 'stoch_rsi':
+      case 'cci_20':
+      case 'williams_r':
+      case 'mfi_14':
+        whyReason = `Entry সময়ে ${name} এর রিডিং ছিল ${entryBadge} (${entryReading}) — তীব্র ${direction === 'SHORT' ? 'Oversold' : 'Overbought'} Exhaustion ধরে আগেই বাউন্স/রিভার্সালের সতর্কতা দিয়েছিল।`;
+        break;
+      case 'rsi_macd_div':
+        whyReason = `Entry-তেই ${entryBadge} (${entryReading}) ডাইভার্জেন্স শনাক্ত করেছিল, যা প্রাইসের ${direction} মোমেন্টাম দুর্বল হওয়ার স্পষ্ট সংকেত দিয়েছিল।`;
+        break;
       case 'adx_filter':
-        return {
-          whatHappened: `Entry সময়ে ADX(14) দুর্বল বা বিপরীত অবস্থায় (${entrySignal} · ${entryBadge}) থেকে ট্রেডে না ঢোকার সতর্কতা দিয়েছিল; পরে ${exitLabel} হয়েছে।`,
-          whyHappened: `${entAdx !== null && entAdx < 22 ? `কম ADX (${entAdx.toFixed(1)} < 22) নির্দেশ করছিল মার্কেট chop/range জোনে আছে,` : `ADX +DI/-DI কনফ্লিক্ট ধরেছিল,`} তাই পরিষ্কার directional breakout তৈরি হয়নি।`,
-          actionFix: `বর্তমান ওয়ার্নিং লজিক ঠিক আছে — রেঞ্জ-বাউন্ড লস এড়াতে ADX থ্রেশহোল্ড কমপক্ষে 25-এ সেট রাখুন।`,
-        };
+      case 'choppiness_14':
+      case 'ker_14':
+        whyReason = `${entAdx !== null && entAdx < 22 ? `কম ADX (${entAdx.toFixed(1)} < 22)` : entryBadge} (${entryReading}) নির্দেশ করছিল মার্কেট chop/low-efficiency জোনে আছে এবং পরিষ্কার ট্রেন্ড ব্রেকআউট নেই।`;
+        break;
       case 'zscore_20':
-        return {
-          whatHappened: `Entry সময়ে Z-Score(20) ছিল ${entryBadge} (${entrySignal}) — overextended chase ধরে trade-এর বিপক্ষে সতর্ক করেছিল; পরে mean-reversion হয়ে ${exitLabel} করেছে।`,
-          whyHappened: `প্রাইস 20-bar mean থেকে অনেক বেশি দূরে (${entZ !== null ? `${entZ.toFixed(2)}σ` : entryBadge}) ছড়িয়ে পড়েছিল, তাই mean-এ ফিরে আসার চাপ প্রবল ছিল।`,
-          actionFix: `Z-Score-কে উচ্চ veto গুরুত্ব দিন এবং |Z| > 1.5σ হলে WAIT_PULLBACK চালু রাখুন।`,
-        };
+        whyReason = `প্রাইস 20-bar mean থেকে অনেক বেশি দূরে (${entZ !== null ? `${entZ.toFixed(2)}σ` : entryBadge}) ছড়িয়ে পড়েছিল, তাই mean-এ ফিরে আসার চাপ প্রবল ছিল।`;
+        break;
       case 'check_spot_perp_basis':
-        return {
-          whatHappened: `Spot vs. Perp Basis Premium Entry সময়েই ${entrySignal} (${entryBadge}) দেখিয়ে ${direction}-এর বিপক্ষে সতর্কতা দিয়েছিল; শেষ পর্যন্ত ${exitLabel} হয়েছে।`,
-          whyHappened: `Perp এবং Spot দামের মধ্যে ${entBasis !== null && entBasis < 0 ? 'Negative Backwardation' : 'Crowded Contango'} ডিসলোকেশন Entry-র আগেই স্পট ডিমান্ডের অভাব দেখিয়েছিল।`,
-          actionFix: `বর্তমান সেটিংস ঠিক আছে — Spot-Perp Basis বিপরীত (< -0.05% বা extreme funding) থাকলে hard-warning ধরে রাখুন।`,
-        };
+        whyReason = `Perp এবং Spot দামের মধ্যে ${entBasis !== null && entBasis < 0 ? 'Negative Backwardation' : 'Crowded Contango'} (${entryBadge}) ডিসলোকেশন Entry-র আগেই স্পট ডিমান্ডের অভাব দেখিয়েছিল।`;
+        break;
       case 'smc_zones':
-        return {
-          whatHappened: `Entry সময়ে SMC Order Blocks & FVG বিপরীত জোনে (${entrySignal} · ${entryBadge}) ছিল এবং ${direction} এন্ট্রির বিরুদ্ধে সতর্ক করেছিল; ${exitLabel} সময়ে ${exitBadge} পড়েছে।`,
-          whyHappened: `প্রাইস ঠিক বিপরীত Unmitigated OB/FVG বা liquidity supply/demand জোনের মুখে থাকায় ওখান থেকেই তীব্র রিভার্সাল এসেছে।`,
-          actionFix: `বর্তমান সেটিংস ঠিক আছে — বিপরীত Unmitigated OB/FVG-র ভেতরে সরাসরি ট্রেড নেওয়া ব্লক রাখুন।`,
-        };
+      case 'smc_structure':
+      case 'check_fvg_breaker':
+        whyReason = `প্রাইস ঠিক বিপরীত SMC Unmitigated OB/FVG বা Market Structure (${entryBadge}) জোনের মুখে থাকায় ওখান থেকেই তীব্র রিভার্সাল এসেছে।`;
+        break;
+      case 'rs_vs_btc':
+        whyReason = `Relative Strength vs BTC (${entryBadge}) দেখাচ্ছিল কয়েনটি BTC-র তুলনায় ${direction}-এর বিপরীতে দুর্বল/শক্তিশালী ছিল, ফলে ${direction} ফলো-থ্রু ব্যর্থ হয়েছে।`;
+        break;
       default:
-        return {
-          whatHappened: `Entry সময়ে ${name} ${entrySignal} (${entryBadge}) রিডিং দিয়ে ${direction} সেটআপের বিরুদ্ধে আগে থেকেই সতর্ক করেছিল; পরে প্রাইস ঘুরে ${exitLabel} (${exitBadge}) হয়েছে।`,
-          whyHappened: `ট্রেড নেওয়ার আগেই এই ইন্ডিকেটরটি counter-${direction} momentum, exhaustion বা structure conflict শনাক্ত করে warning সিগন্যাল তৈরি করেছিল।`,
-          actionFix: `বর্তমান সেটিংস ঠিক আছে — সঠিকভাবে ওয়ার্নিং দিয়েছে; এই ইন্ডিকেটরের veto/warning weight আরও বাড়ান।`,
-        };
+        whyReason = `Entry রিডিং ছিল ${entrySignal} · ${entryBadge} (${entryReading}) — এটি ট্রেডের আগেই counter-${direction} মোমেন্টাম, ডাইভার্জেন্স বা স্ট্রাকচার কনফ্লিক্ট শনাক্ত করেছিল।`;
+        break;
     }
+
+    return {
+      whatHappened: `Entry সময়েই এই ইন্ডিকেটরটি (${name} · ${entrySignal} · ${entryBadge}) ট্রেডের বিপক্ষে ওয়ার্নিং দিয়েছিল, যা পরে SL Hit (${exitBadge}) হওয়ার মাধ্যমে সঠিক প্রমাণিত হয়েছে।`,
+      whyHappened: whyReason,
+      actionFix: `এই ইন্ডিকেটরের Veto Weight বাড়িয়ে দিন যাতে ভবিষ্যতে এটি ওয়ার্নিং দিলে ট্রেড সরাসরি ব্লক হয়।`,
+    };
   }
 
   // ============================================================================
@@ -338,11 +338,116 @@ export function generateIndicatorAuditBreakdown(ctx: IndicatorAuditContext): Ind
           actionFix: `MTF Ensemble-এ Oversold/Overbought Veto এবং 3+ Warning Veto সবসময় অ-বাইপাসযোগ্য (hard-block) রাখুন।`,
         };
 
+      case 'hma_trend':
+        return {
+          whatHappened: `Entry সময়ে Hull MA (${entryBadge}) ${direction} ট্রেন্ড দেখিয়েছিল, কিন্তু দ্রুত রিভার্সালে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়ে গেছে।`,
+          whyHappened: `HMA দ্রুত প্রতিক্রিয়া দেখালেও চপি মার্কেটে false turn বা whipsaw তৈরি হয়ে বিপরীত দিকে SL স্পর্শ করেছে।`,
+          actionFix: `HMA (21/55) এর সাথে ADX >= 25 এবং higher-timeframe trend filter যোগ করে whipsaw এড়ান।`,
+        };
+
+      case 'ker_14':
+        return {
+          whatHappened: `Entry সময়ে Kaufman Efficiency Ratio (${entryBadge}) ${entrySignal} দিয়েছিল, কিন্তু ${exitLabel} সময়ে ${exitSignal} (${exitBadge})-এ নেমেছে।`,
+          whyHappened: `প্রাইস সাময়িক displacement দেখালেও noise ratio দ্রুত বেড়ে trend efficiency ভেঙ্গে দিয়েছে।`,
+          actionFix: `KER থ্রেশহোল্ড 0.34 থেকে 0.40-এ বাড়িয়ে কেবল পরিষ্কার directional move-এ এন্ট্রি নিন।`,
+        };
+
+      case 'stoch_rsi':
+        return {
+          whatHappened: `Entry সময়ে StochRSI (${entryBadge}) ${entrySignal} পড়লেও পরে প্রাইস ঘুরে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `${direction === 'SHORT' ? 'StochRSI %K < 15 oversold exhaustion জোনে থাকা সত্ত্বেও SHORT নেওয়ায় বাউন্স হয়েছে।' : 'StochRSI %K > 85 overbought exhaustion জোনে LONG নেওয়ায় দ্রুত pullback হয়েছে।'}`,
+          actionFix: `StochRSI %K < 15 (SHORT) এবং %K > 85 (LONG) অবস্থায় CLIMAX_EXHAUSTION_BLOCKED সক্রিয় রাখুন।`,
+        };
+
+      case 'cci_20':
+        return {
+          whatHappened: `Entry সময়ে CCI(20) ছিল ${entryBadge} (${entrySignal}); পরে mean-reversion হয়ে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) পড়েছে।`,
+          whyHappened: `CCI ±120 চরম সীমার বাইরে stretched থাকায় মোমেন্টাম কন্টিনিউ না করে দ্রুত গড়ে ফিরে এসেছে।`,
+          actionFix: `CCI < -120 এ SHORT এবং CCI > +120 এ LONG এন্ট্রি ব্লক করে pullback-এর জন্য অপেক্ষা করুন।`,
+        };
+
+      case 'williams_r':
+        return {
+          whatHappened: `Entry সময়ে Williams %R(14) (${entryBadge}) ${entrySignal} দিয়েছিল, কিন্তু রিভার্স হয়ে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `Williams %R -80 / -20 exhaustion ব্যান্ডে থাকা অবস্থায় counter-bounce তৈরি হয়ে SL হিট করেছে।`,
+          actionFix: `Williams %R < -80 (SHORT) বা > -20 (LONG) হলে exhaustion veto ফ্ল্যাগ হিসেবে গণ্য করুন।`,
+        };
+
+      case 'mfi_14':
+        return {
+          whatHappened: `Entry সময়ে Money Flow Index (${entryBadge}) ${entrySignal} দেখিয়েছিল; পরে ভলিউম ফ্লো ঘুরে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `Volume-weighted MFI চরম লেভেলে (< 32 বা > 68) পৌঁছে যাওয়ায় exhaustion-এর পর smart-money বিপরীত ফ্লো এসেছে।`,
+          actionFix: `MFI < 32 (SHORT) এবং MFI > 68 (LONG) হলে Exhaustion Veto থ্রেশহোল্ড টাইট রাখুন।`,
+        };
+
+      case 'rsi_macd_div':
+        return {
+          whatHappened: `Entry সময়ে RSI/MACD Divergence (${entryBadge}) ${entrySignal} দেখিয়েছিল, কিন্তু ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়ে SL করেছে।`,
+          whyHappened: `একটি ছোট টাইমফ্রেমের divergence বড় ট্রেন্ড বা BTC impulse-এর বিপরীতে টিকে থাকতে পারেনি।`,
+          actionFix: `Divergence সিগন্যাল কেবল key OB/FVG বা HTF সাপোর্ট-রেজিস্ট্যান্সের সাথে মিললে ব্যবহার করুন।`,
+        };
+
+      case 'ttm_squeeze':
+        return {
+          whatHappened: `Entry সময়ে TTM Squeeze (${entryBadge}) ${entrySignal} দেখিয়েছিল, কিন্তু ব্রেকআউট স্থায়ী না হয়ে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `Fake squeeze fire — ভলিউম কনফার্মেশন ছাড়া প্রথম impulse-এই liquidity sweep হয়ে প্রাইস উল্টে গেছে।`,
+          actionFix: `Squeeze release-এ Volume >= 1.5x এবং HTF স্ট্রাকচার কনফার্মেশন ছাড়া এন্ট্রি নেবেন না।`,
+        };
+
+      case 'choppiness_14':
+        return {
+          whatHappened: `Entry সময়ে Choppiness Index (${entryBadge}) ${entrySignal} পড়েছিল; ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) অবস্থায় গেছে।`,
+          whyHappened: `মার্কেট রেঞ্জ-বাউন্ড ও চপি থাকায় ট্রেন্ড ফলোয়িং এন্ট্রি স্টপ-লস হান্টের শিকার হয়েছে।`,
+          actionFix: `CHOP(14) < 50 না হওয়া পর্যন্ত ব্রেকআউট/ট্রেন্ড এন্ট্রি ব্লক রাখুন।`,
+        };
+
+      case 'delta_river':
+      case 'footprint_imbalance':
+      case 'footprint_absorption':
+        return {
+          whatHappened: `Entry সময়ে ${name} (${entryBadge}) ${direction} অর্ডারফ্লো দেখিয়েছিল; কিন্তু ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `শুরুর aggressive market orders বিপরীত দিকের limit wall-এ absorb হয়ে trapped traders সৃষ্টি করেছে।`,
+          actionFix: `Orderflow সিগন্যালের সাথে candle close ও Delta River slope কনফার্মেশন যাচাই করে এন্ট্রি নিন।`,
+        };
+
+      case 'smc_structure':
+      case 'daily_weekly_pivots':
+      case 'price_action_sweep':
+      case 'rs_vs_btc':
+      case 'check_fib_golden_pocket':
+      case 'check_pdh_pdl':
+      case 'check_ict_killzone':
+      case 'check_fvg_breaker':
+      case 'check_chop_weis':
+      case 'check_wyckoff':
+      case 'check_htf_alignment':
+      case 'check_alt_breadth':
+        return {
+          whatHappened: `Entry সময়ে ${name} (${entryBadge}) ${entrySignal} অবস্থানে থেকে ${direction} সাপোর্ট করেছিল; ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `Entry স্ট্রাকচার (${entryReading}) সাময়িকভাবে aligned থাকলেও পরের ক্যান্ডেলে volatility spike বা liquidity sweep-এর কারণে invalidate হয়েছে।`,
+          actionFix: `এই স্ট্রাকচারাল ফিল্টারটিকে solo trigger না করে exhaustion ও ADX কনফ্লুয়েন্সের সাথে টাইট করুন।`,
+        };
+
+      case 'ai_lorentzian':
+      case 'ai_lstm':
+      case 'ai_kalman':
+      case 'ai_hmm':
+      case 'ai_pattern':
+      case 'ai_entropy_ker':
+      case 'ai_vpvr_vpin':
+      case 'ai_garch_liq':
+      case 'ai_gemini':
+        return {
+          whatHappened: `Entry সময়ে ${name} ${entrySignal} (${entryBadge}) কনফার্ম করেছিল, কিন্তু প্রাইস ঘুরে গিয়ে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
+          whyHappened: `মডেলটি সাম্প্রতিক price momentum-কে extrapolate করলেও আকস্মিক reversal এবং volatility expansion অনুমান করতে পারেনি।`,
+          actionFix: `এই কোয়ান্ট/AI মডেলের weight সীমিত রাখুন এবং core Price Action + Risk Veto-কে অগ্রাধিকার দিন।`,
+        };
+
       default:
         return {
           whatHappened: `Entry সময়ে ${name} ${entrySignal} (${entryBadge}) কনফার্ম করেছিল, কিন্তু প্রাইস বিপরীতে ঘুরে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়েছে।`,
-          whyHappened: `মার্কেটে দ্রুত momentum shift এবং volatility expansion-এর কারণে Entry-র কনফার্মেশনটি ট্রেড চলাকালীন invalidate হয়েছে।`,
-          actionFix: `এই ইন্ডিকেটরের সাথে exhaustion ও trend-strength ফিল্টার কম্বাইন করুন এবং vote weight কমান।`,
+          whyHappened: `মার্কেটে দ্রুত momentum shift এবং volatility expansion-এর কারণে Entry-র কনফার্মেশনটি (${entryReading || entryBadge}) ট্রেড চলাকালীন invalidate হয়েছে।`,
+          actionFix: `এই ইন্ডিকেটরের সাথে exhaustion ও trend-strength ফিল্টার কম্বাইন করুন এবং threshold আরও টাইট করুন।`,
         };
     }
   }
@@ -357,52 +462,40 @@ export function generateIndicatorAuditBreakdown(ctx: IndicatorAuditContext): Ind
         : '';
     return {
       whatHappened: `Entry সময়ে ${name} সঠিকভাবে ${entrySignal} (${entryBadge}) সিগন্যাল দিয়েছিল এবং প্রাইস ${exitLabel} (${exitBadge}) পর্যন্ত লক্ষ্য পূরণ করেছে${mfeNote}।`,
-      whyHappened: `${entrySignal} মোমেন্টাম ও স্ট্রাকচার Entry-র সময় থেকেই হায়ার কনফ্লুয়েন্সের সাথে aligned ছিল, তাই ফলো-থ্রু শক্তিশালী হয়েছে।`,
-      actionFix: `বর্তমান সেটিংস ঠিক আছে — সঠিকভাবে ট্রেন্ড কনফার্ম করেছে, বর্তমান Hybrid Weight বজায় রাখুন।`,
+      whyHappened: `${entrySignal} মোমেন্টাম ও স্ট্রাকচার (${entryReading}) Entry-র সময় থেকেই হায়ার কনফ্লুয়েন্সের সাথে aligned ছিল, তাই ফলো-থ্রু শক্তিশালী হয়েছে।`,
+      actionFix: `বর্তমান সেটিংস ঠিক আছে — সঠিকভাবে ট্রেন্ড কনফার্ম করেছে, বর্তমান থ্রেশহোল্ড ও Hybrid Weight বজায় রাখুন।`,
     };
   }
 
   // ============================================================================
-  // 4. NEUTRAL / LAGGED (Both SL & TP All Active tabs)
+  // 4. NEUTRAL / NO SIGNAL / INACTIVE (Both SL & TP tabs)
   // ============================================================================
-  const shiftedToOpposing = exitSignal === opposing || exitSignal === 'BLOCKED';
-  const isSlowTrendId =
-    id === 'ema_ribbon' ||
-    id === 'ichimoku' ||
-    id === 'check_chandelier_exit' ||
-    id === 'supertrend' ||
-    id === 'vpvr_profile';
-  const isStrengthOrVolId =
-    id === 'adx_filter' || id === 'atr_sizing' || id === 'volume_spike' || id === 'check_open_interest';
-
-  let neutralWhat = `Entry সময়ে ${name} ${entrySignal} (${entryBadge}) অবস্থায় নিরপেক্ষ ছিল; পরে ${exitLabel} সময়ে ${exitSignal} (${exitBadge})-এ পৌঁছেছে।`;
-  if (shiftedToOpposing && isSl) {
-    neutralWhat = `Entry সময়ে ${entrySignal} (${entryBadge}) অবস্থায় range/neutral ছিল, এবং প্রাইস ঘুরে ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়ে গেছে।`;
-  } else if (!isSl && exitSignal !== 'NEUTRAL') {
-    neutralWhat = `Entry সময়ে ${entrySignal} (${entryBadge}) থাকলেও ব্রেকআউটের পর ${exitLabel} সময়ে ${exitSignal} (${exitBadge}) হয়ে winning মুভে যোগ দিয়েছে।`;
+  if (ctx.isInactive || /DISABLED|INACTIVE/i.test(entryBadge)) {
+    return {
+      whatHappened: `ট্রেড চলাকালীন ${name} Inactive / Not Triggered অবস্থায় ছিল (${entryBadge}), তাই Entry বা ${exitLabel}-এ কোনো অ্যাক্টিভ ডিরেকশন দেয়নি।`,
+      whyHappened: `ইন্ডিকেটরটি Indicators সেটিংসে অফ ছিল অথবা এন্ট্রি থ্রেশহোল্ড ট্রিগার করেনি (${entryReading || 'Inactive at entry'})।`,
+      actionFix: `একে কনফার্মেশন হিসেবে ব্যবহার না করে প্রয়োজনে Indicators ট্যাব থেকে সক্রিয় করুন অথবা শুধুমাত্র ট্রেন্ড ফিল্টার হিসেবে রাখুন।`,
+    };
   }
 
-  let neutralWhy = `পর্যাপ্ত directional conviction না থাকায় (chop বা consolidation রেঞ্জ) Entry-তে কোনো স্পষ্ট পক্ষ নেয়নি।`;
-  if (isSlowTrendId) {
-    neutralWhy = `Slow smoothing পিরিয়ড (যেমন ${id === 'ema_ribbon' ? 'EMA200' : id === 'check_chandelier_exit' ? 'Chandelier ATR(22)' : id === 'ichimoku' ? 'Kumo(52)' : 'ATR/VPVR'})-এর কারণে দ্রুত মার্কেট মুভ বা রিভার্সাল ধরতে দেরি হয়েছে।`;
-  } else if (isStrengthOrVolId) {
-    neutralWhy = `${entAdx !== null && entAdx < 22 ? `কম ADX (${entAdx.toFixed(1)} < 22)` : entVol !== null && entVol < 1.2 ? `স্বাভাবিকের চেয়ে কম ভলিউম (${entVol.toFixed(2)}x)` : `রেঞ্জ-বাউন্ড ভোলাটিলিটি`}-এর কারণে শক্ত directional থ্রাস্ট তৈরি হয়নি।`;
-  } else if (id === 'check_spot_perp_basis' || id === 'check_btc_guard') {
-    neutralWhy = `Entry-র সময় ${id === 'check_btc_guard' ? 'BTC মোমেন্টাম ফ্ল্যাট/নিউট্রাল' : 'Spot-Perp Basis স্বাভাবিক ব্যান্ডে'} থাকায় কোনো অতিরিক্ত চাপ বা ঝুঁকি দেখায়নি।`;
-  }
-
-  let neutralAction = `নিরপেক্ষ অবস্থানে ছিল — বর্তমান সেটিংস ঠিক আছে; এন্ট্রির জন্য অন্যান্য core pillar-এর কনফ্লুয়েন্সের উপর নির্ভর করুন।`;
-  if (isSl && isSlowTrendId) {
-    neutralAction = `দ্রুত টাইমফ্রেমে lag কমাতে short-term trigger-এর সাথে Momentum/RSI ফিল্টার ব্যবহার করুন, অথবা এটিকে HTF ফিল্টার হিসেবে রাখুন।`;
-  } else if (isSl && id === 'adx_filter') {
-    neutralAction = `এমন NEUTRAL/কম ADX সেটআপ এড়াতে ADX থ্রেশহোল্ড 22 থেকে বাড়িয়ে 25 করুন।`;
-  } else if (isSl && id === 'volume_spike') {
-    neutralAction = `Volume >= 1.3x কনফার্মেশন ছাড়া ব্রেকআউট এন্ট্রি নেওয়া থেকে বিরত থাকুন।`;
+  let neutralWhy = `মার্কেটে পর্যাপ্ত ডিরেকশনাল মোমেন্টাম না থাকায় এবং প্রাইস থ্রেশহোল্ড ব্যান্ডের ভেতরে থাকায় (${entryReading || entryBadge}) কোনো পক্ষ নেয়নি।`;
+  if (id === 'ichimoku') {
+    neutralWhy = `প্রাইস Kumo Cloud-এর ভেতরে বা Tenkan/Kijun ফ্ল্যাট রেঞ্জে আটকে থাকায় (${entryReading}) পরিষ্কার ব্রেকআউট তৈরি হয়নি।`;
+  } else if (id === 'ema_ribbon' || id === 'hma_trend' || id === 'supertrend' || id === 'check_chandelier_exit') {
+    neutralWhy = `ধীর smoothing পিরিয়ড ও mixed trend alignment-এর কারণে প্রাইস থ্রেশহোল্ড ক্রস সম্পূর্ণ না হওয়ায় নিউট্রাল ছিল (${entryReading})।`;
+  } else if (id === 'adx_filter' || id === 'choppiness_14' || id === 'ker_14' || id === 'ttm_squeeze') {
+    neutralWhy = `${entAdx !== null && entAdx < 22 ? `কম ADX (${entAdx.toFixed(1)} < 22)` : 'সাইডওয়েজ/চপি মার্কেট ও লো-মোমেন্টাম'} (${entryReading}) থাকার কারণে ডিরেকশনাল ব্রেকআউট কনফার্ম হয়নি।`;
+  } else if (id === 'rsi_14' || id === 'stoch_rsi' || id === 'cci_20' || id === 'williams_r' || id === 'mfi_14') {
+    neutralWhy = `অসিলেটরটি মিড-ব্যান্ড/নিউট্রাল জোনের ভেতরে থাকায় (${entryReading}) স্পষ্ট ওভারবট বা ওভারসোল্ড ট্রিগার দেয়নি।`;
+  } else if (id === 'volume_spike' || id === 'vwap_vol' || id === 'cvd_obv' || id === 'check_open_interest') {
+    neutralWhy = `${entVol !== null && entVol < 1.2 ? `স্বাভাবিকের চেয়ে কম ভলিউম (${entVol.toFixed(2)}x)` : 'ভলিউম ও অর্ডারফ্লো ভারসাম্যপূর্ণ'} (${entryReading}) থাকায় একমুখী চাপ তৈরি হয়নি।`;
+  } else if (id === 'check_spot_perp_basis' || id === 'check_btc_guard' || id === 'btc_guard') {
+    neutralWhy = `Entry-র সময় ${id.includes('btc') ? 'BTC মোমেন্টাম ফ্ল্যাট/নিউট্রাল' : 'Spot-Perp Basis স্বাভাবিক ব্যান্ডে'} (${entryReading}) থাকায় কোনো অতিরিক্ত সিগন্যাল দেয়নি।`;
   }
 
   return {
-    whatHappened: neutralWhat,
+    whatHappened: `Entry থেকে Exit (${exitLabel}) পর্যন্ত ${name} NEUTRAL বা সাইডওয়েজ অবস্থায় ছিল (${entryBadge} → ${exitBadge}), কোনো শক্তিশালী ডিরেকশন দেয়নি।`,
     whyHappened: neutralWhy,
-    actionFix: neutralAction,
+    actionFix: `একে কনফার্মেশন হিসেবে ব্যবহার না করে শুধুমাত্র ট্রেন্ড ফিল্টার হিসেবে রাখুন।`,
   };
 }
