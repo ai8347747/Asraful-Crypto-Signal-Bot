@@ -583,9 +583,9 @@ export async function fetchMultiExchangeKlines(
   source: ExchangePriceSource = 'AUTO',
   _fallbackBase = 100,
   _fallbackVol = 0.03,
-  limit = 250
+  limit = 600
 ): Promise<{ candles: ScanCandle[]; sourceUsed: string; fallback: boolean }> {
-  const safeLimit = Math.min(300, Math.max(201, Math.round(limit || 250)));
+  const safeLimit = Math.min(1000, Math.max(201, Math.round(limit || 600)));
   const cleanSymbol = normalizeUsdtSymbol(symbol);
   if (!cleanSymbol || isBlockedNonCryptoSymbol(cleanSymbol)) {
     return { candles: [], sourceUsed: 'BLOCKED', fallback: true };
@@ -759,7 +759,7 @@ export async function fetchMultiExchangeKlines(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(
-      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${encodeURIComponent(okxMap[tf])}&limit=${safeLimit}`,
+      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${encodeURIComponent(okxMap[tf])}&limit=${Math.min(300, safeLimit)}`,
       { signal: controller.signal }
     );
     clearTimeout(timer);
@@ -802,7 +802,7 @@ export async function fetchMultiExchangeKlines(
 export async function fetchMultiExchangeKlinesBatch(
   symbols: string[],
   timeframe: string,
-  limit = 200
+  limit = 600
 ): Promise<Record<string, { candles: ScanCandle[]; sourceUsed: string }>> {
   const cleaned = Array.from(
     new Set(
@@ -814,7 +814,7 @@ export async function fetchMultiExchangeKlinesBatch(
 
   if (cleaned.length === 0) return {};
 
-  const safeLimit = Math.min(250, Math.max(60, Math.round(limit || 200)));
+  const safeLimit = Math.min(1000, Math.max(60, Math.round(limit || 600)));
   const out: Record<string, { candles: ScanCandle[]; sourceUsed: string }> = {};
   const missing: string[] = [];
   const now = Date.now();

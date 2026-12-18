@@ -15,6 +15,7 @@ from python_quant.quant_models import (
     evaluate_dataframe,
     run_post_mortem_analysis,
 )
+from python_quant.three_tier_funnel import evaluate_three_tier_funnel
 
 
 app = FastAPI(title="Asraful Python Quant Microservice", version="2.0.0")
@@ -65,7 +66,8 @@ def health() -> Dict[str, Any]:
     return {
         "status": "HEALTHY",
         "engine": "python-quant-fastapi",
-        "indicatorCount": 18,
+        "indicatorCount": 39,
+        "funnelVersion": "3-tier-39-v1",
         "packages": [
             "fastapi",
             "pandas",
@@ -97,6 +99,29 @@ def analyze_endpoint(req: AnalyzeRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Quant analysis failed: {exc}")
+
+
+@app.post("/funnel/validate")
+def funnel_validate_endpoint(req: AnalyzeRequest) -> Dict[str, Any]:
+    try:
+        df = candles_to_df([c.model_dump() for c in req.candles])
+        btc_df = (
+            candles_to_df([c.model_dump() for c in req.btc_candles])
+            if req.btc_candles
+            else None
+        )
+        return evaluate_three_tier_funnel(
+            df=df,
+            symbol=req.symbol,
+            timeframe=req.timeframe,
+            btc_df=btc_df,
+            orderflow=req.orderflow,
+            direction_hint=req.direction,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"3-Tier Funnel failed: {exc}")
 
 
 @app.post("/post-mortem")

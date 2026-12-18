@@ -55,6 +55,7 @@ import { calculateInstitutionalIndicators } from './institutionalIndicators';
 import { analyzeSMC } from './smcEngine';
 import { computeProIndicators } from './proIndicators';
 import { getCachedFreeProIntel } from '../services/freeCryptoIntelApi';
+import { evaluateThreeTierFunnel } from './threeTierFunnelEngine';
 
 export interface ScanCandle {
   time: number;
@@ -119,7 +120,7 @@ export async function fetchLiveKlinesForPair(
   symbol: string,
   timeframe: string
 ): Promise<{ candles: ScanCandle[]; fallback: boolean }> {
-  const { candles, fallback } = await fetchMultiExchangeKlines(symbol, timeframe, 'AUTO', 0, 0.03, 250);
+  const { candles, fallback } = await fetchMultiExchangeKlines(symbol, timeframe, 'AUTO', 0, 0.03, 600);
   if (fallback || candles.length < 201) {
     return { candles: [], fallback: true };
   }
@@ -330,6 +331,36 @@ export function evaluatePairCandles(
     enabledMap,
   });
 
+  // Strict Non-Bypassable 3-Tier 39-Indicator Funnel Validation Gate
+  const closedSlice = options.lastCandleIsClosed ? candles : candles.slice(0, -1);
+  const funnelInput = closedSlice.length >= 50 ? closedSlice : candles;
+  const funnel = evaluateThreeTierFunnel({
+    symbol,
+    timeframe,
+    candles: funnelInput,
+    btcCandles: btcRef,
+    orderflow: {
+      basisPct: resolvedBasis,
+      fundingRatePct: resolvedFunding,
+      cvdUsd: options.orderflowReport?.cvdUsd,
+    },
+    directionHint: tech.direction,
+  });
+  if (!funnel.qualified || funnel.selectedEval.verdict === 'WAIT_PULLBACK / BLOCKED') {
+    return {
+      symbol,
+      timeframe,
+      price: currentPrice,
+      direction: 'WAIT',
+      confidence: funnel.score,
+      qualified: false,
+      smcReason:
+        funnel.selectedEval.blockReasons[0] ||
+        'WAIT_PULLBACK / BLOCKED by 3-Tier 39-Indicator Funnel',
+      technicalReport: tech,
+    };
+  }
+
   const executionLivePrice =
     options.verifiedLivePrice && options.verifiedLivePrice > 0 ? options.verifiedLivePrice : currentPrice;
 
@@ -337,7 +368,7 @@ export function evaluatePairCandles(
     symbol,
     direction: tech.direction,
     currentPrice: executionLivePrice,
-    confidence: effectiveScore,
+    confidence: Math.round(0.55 * effectiveScore + 0.45 * funnel.score),
     candles,
     liveTelemetry: options.liveTelemetry,
     accountBalance: options.accountBalance ?? 10000,
@@ -361,6 +392,26 @@ export function evaluatePairCandles(
     };
   }
 
+  // Structural SL & Sharpe Leverage Calibration from 3-Tier Funnel
+  const isLong = tech.direction === 'LONG';
+  const structSl = funnel.selectedEval.structuralStopLoss;
+  let finalStopLoss = vip.stopLoss;
+  let finalSlBasis = vip.slBasisLabel;
+  if (Number.isFinite(structSl) && structSl > 0) {
+    const structDistPct =
+      ((isLong ? vip.entryPrice - structSl : structSl - vip.entryPrice) / Math.max(1e-9, vip.entryPrice)) * 100;
+    if (structDistPct >= 0.5 && structDistPct <= 2.6) {
+      finalStopLoss = Number(structSl.toFixed(vip.entryPrice >= 100 ? 2 : vip.entryPrice >= 1 ? 4 : 6));
+      finalSlBasis = 'Structural OB/Swing - 0.5*ATR14';
+    }
+  }
+  const scaledLev = Math.max(
+    2,
+    Math.min(20, Math.round(vip.leverage * funnel.selectedEval.leverageScaleFactor))
+  );
+  const gs = funnel.selectedEval.groupScores;
+  const funnelReason = `${smcReason} • 3-Tier ${funnel.score}/100 (A${gs.groupA}/B${gs.groupB}/C${gs.groupC}/D${gs.groupD})`;
+
   const createdAt = Date.now();
   const dhaka = formatDhakaTimestamp(createdAt);
 
@@ -370,10 +421,10 @@ export function evaluatePairCandles(
     exchange,
     timeframe,
     direction: tech.direction,
-    confidence: effectiveScore,
+    confidence: Math.round(0.55 * effectiveScore + 0.45 * funnel.score),
     livePriceAtSignal: vip.livePriceAtSignal,
     setupStatus: vip.setupStatus,
-    slBasisLabel: vip.slBasisLabel,
+    slBasisLabel: finalSlBasis,
     signalTier: tech.signalTier ?? detectedTier,
     signalTierLabel:
       tech.signalTierLabel ||
@@ -385,9 +436,9 @@ export function evaluatePairCandles(
     entryStart: vip.entryStart,
     entryEnd: vip.entryEnd,
     entryZone: vip.entryZone,
-    recommendedLeverage: vip.leverage,
+    recommendedLeverage: scaledLev,
     marginMode: vip.marginMode,
-    stopLoss: vip.stopLoss,
+    stopLoss: finalStopLoss,
     slPercent: vip.slPercent,
     slPercentAbs: vip.slPercentAbs,
     slRoiPercent: vip.slRoiPercent,
@@ -402,7 +453,7 @@ export function evaluatePairCandles(
     formattedDhakaTime: dhaka.formatted,
     telegramStatus: 'PENDING',
     signalStatus: 'ACTIVE',
-    smcReason,
+    smcReason: funnelReason,
     source: 'LIVE_SCANNER',
     sizing: vip.sizing,
     telemetry: vip.telemetry,
@@ -415,9 +466,9 @@ export function evaluatePairCandles(
     timeframe,
     price: vip.entryPrice,
     direction: tech.direction,
-    confidence: effectiveScore,
+    confidence: Math.round(0.55 * effectiveScore + 0.45 * funnel.score),
     qualified: true,
-    smcReason,
+    smcReason: funnelReason,
     technicalReport: tech,
     signal,
   };

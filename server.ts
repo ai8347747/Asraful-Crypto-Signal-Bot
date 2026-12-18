@@ -14,6 +14,7 @@ import {
   loadServerIndicatorWeights,
   mergeServerIndicatorWeights,
 } from './serverPythonBridge.ts';
+import { evaluateThreeTierFunnel } from './src/utils/threeTierFunnelEngine.ts';
 
 dotenv.config();
 
@@ -1088,7 +1089,7 @@ Rules:
     }
     const rawInterval = String(req.query.interval || '15m');
     const source = String(req.query.source || 'AUTO').toUpperCase();
-    const limit = Math.min(300, Math.max(20, Number(req.query.limit) || 250));
+    const limit = Math.min(1000, Math.max(20, Number(req.query.limit) || 600));
 
     const binanceMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1h', '2h': '2h', '4h': '4h', '1d': '1d' };
     const bybitMap: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D' };
@@ -1183,7 +1184,7 @@ Rules:
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 4500);
         const r = await fetch(
-          `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${okxMap[tf]}&limit=${limit}`,
+          `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${okxMap[tf]}&limit=${Math.min(300, limit)}`,
           { signal: ctrl.signal }
         );
         clearTimeout(t);
@@ -1284,7 +1285,7 @@ Rules:
     }
 
     const rawInterval = String(req.body?.interval || '15m');
-    const limit = Math.min(250, Math.max(60, Number(req.body?.limit) || 200));
+    const limit = Math.min(1000, Math.max(60, Number(req.body?.limit) || 600));
 
     const binanceMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1h', '2h': '2h', '4h': '4h', '1d': '1d' };
     const bybitMap: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D' };
@@ -2350,10 +2351,31 @@ Rules:
   };
 
   app.get('/api/scanner/status', (_req, res) => {
+    const heartbeat = serverScanner.getHeartbeat();
     res.json({
       ...getLiveWorkerStats(),
+      wsConnected: heartbeat.wsConnected,
+      wsSymbolsTracked: heartbeat.wsSymbolsTracked,
+      lastWsTickAt: heartbeat.lastWsTickAt,
+      postMortemsCount: heartbeat.postMortemsCount,
+      telegramConfigured: heartbeat.telegramConfigured,
+      storageMode: heartbeat.storageMode,
       timestamp: Date.now(),
       uptime: process.uptime(),
+    });
+  });
+
+  app.get('/api/worker/heartbeat', (_req, res) => {
+    res.json({
+      ...serverScanner.getHeartbeat(),
+      timestamp: Date.now(),
+    });
+  });
+
+  app.get('/api/scanner/post-mortems', (_req, res) => {
+    res.json({
+      postMortems: serverScanner.getPostMortems(),
+      timestamp: Date.now(),
     });
   });
 
@@ -2361,6 +2383,7 @@ Rules:
     res.json({
       signals: serverScanner.getSignals(),
       stats: getLiveWorkerStats(),
+      heartbeat: serverScanner.getHeartbeat(),
       timestamp: Date.now(),
     });
   });
@@ -2545,6 +2568,43 @@ Rules:
     res.json(pyRes);
   });
 
+  app.post('/api/quant/funnel/validate', async (req, res) => {
+    const symbol = String(req.body?.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+    const candles = Array.isArray(req.body?.candles) ? req.body.candles : [];
+    if (candles.length < 50) {
+      return res.status(400).json({ error: 'At least 50 candles are required for 3-Tier Funnel validation' });
+    }
+    const timeframe = String(req.body?.timeframe || '15m');
+    const btcCandles = Array.isArray(req.body?.btcCandles) ? req.body.btcCandles : undefined;
+    const orderflow = req.body?.orderflow && typeof req.body.orderflow === 'object' ? req.body.orderflow : undefined;
+    const directionHint = req.body?.direction === 'SHORT' ? 'SHORT' : req.body?.direction === 'LONG' ? 'LONG' : undefined;
+
+    const tsReport = evaluateThreeTierFunnel({
+      symbol,
+      timeframe,
+      candles,
+      btcCandles,
+      orderflow,
+      directionHint,
+    });
+    const pyRes = await callPythonAnalyze({
+      symbol,
+      timeframe,
+      direction: directionHint,
+      candles,
+      btc_candles: btcCandles,
+      orderflow,
+    });
+    res.json({
+      engine: pyRes?.threeTierFunnel ? 'HYBRID_TS_PYTHON_3_TIER' : 'TS_3_TIER_FUNNEL',
+      tsFunnel: tsReport,
+      pythonFunnel: pyRes?.threeTierFunnel ?? null,
+    });
+  });
+
   app.post('/api/quant/post-mortem', async (req, res) => {
     const symbol = String(req.body?.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
@@ -2637,6 +2697,7 @@ Rules:
 
     const now = Date.now();
     const liveStats = getLiveWorkerStats();
+    const heartbeat = serverScanner.getHeartbeat();
     const uptimeHours = Number((process.uptime() / 3600).toFixed(2));
 
     res.json({
@@ -2650,6 +2711,10 @@ Rules:
         activeSignalsCount: liveStats.activeSignalsCount,
         qualifiedSignalsCount: liveStats.qualifiedSignalsCount,
         workerPid: liveStats.workerPid,
+        wsConnected: heartbeat.wsConnected,
+        wsSymbolsTracked: heartbeat.wsSymbolsTracked,
+        lastWsTickAt: heartbeat.lastWsTickAt,
+        postMortemsCount: heartbeat.postMortemsCount,
       },
       exchanges: [
         {
@@ -2676,7 +2741,7 @@ Rules:
           latencyMs: 1,
           uptimePercent: 100,
           lastChecked: now,
-          errorMessage: `PID ${process.pid} • ${liveStats.scansCompleted} scans • ${uptimeHours}h uptime`,
+          errorMessage: `PID ${process.pid} • ${liveStats.scansCompleted} scans • WS ${heartbeat.wsConnected ? 'LIVE' : 'RECONNECTING'} • ${uptimeHours}h uptime`,
         },
         {
           serviceName: 'Python FastAPI Quant Microservice',
@@ -2818,6 +2883,7 @@ Rules:
 
   app.get('/api/health', async (_req, res) => {
     const liveStats = getLiveWorkerStats();
+    const heartbeat = serverScanner.getHeartbeat();
     const pythonHealth = await getPythonQuantHealth();
     res.json({
       status: 'HEALTHY',
@@ -2828,10 +2894,25 @@ Rules:
       pairsAnalyzed: liveStats.pairsAnalyzed,
       signalsCount: serverScanner.getSignals().length,
       lastSuccessfulScan: liveStats.lastSuccessfulScan,
+      wsConnected: heartbeat.wsConnected,
+      wsSymbolsTracked: heartbeat.wsSymbolsTracked,
+      lastWsTickAt: heartbeat.lastWsTickAt,
+      heartbeat,
       uptime: process.uptime(),
       timestamp: Date.now(),
       version: '1.0.0',
       nodeEnv: process.env.NODE_ENV || 'development',
+    });
+  });
+
+  app.get('/health', async (_req, res) => {
+    const heartbeat = serverScanner.getHeartbeat();
+    const pythonHealth = await getPythonQuantHealth();
+    res.status(200).json({
+      ...heartbeat,
+      pythonQuantHealthy: pythonHealth.healthy,
+      uptime: process.uptime(),
+      timestamp: Date.now(),
     });
   });
 

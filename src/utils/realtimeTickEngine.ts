@@ -3,6 +3,7 @@ import {
   PairEvaluationSummary,
   evaluatePairCandles,
 } from './liveMultiCoinScanner';
+import { evaluateThreeTierFunnel } from './threeTierFunnelEngine';
 import {
   CentralSignalRecord,
   formatDhakaTimestamp,
@@ -500,7 +501,7 @@ export class RealtimeTickEngine {
                 this.priceSource,
                 pair.markPrice,
                 pair.vol,
-                250
+                600
               );
               if (this.destroyed || fallback || candles.length < 201) return;
               this.candleBuffers.set(key, candles);
@@ -738,7 +739,7 @@ export class RealtimeTickEngine {
               this.priceSource,
               pair.markPrice,
               pair.vol,
-              250
+              600
             );
             if (this.destroyed || fallback || candles.length < 201) return;
             this.candleBuffers.set(key, candles);
@@ -787,7 +788,7 @@ export class RealtimeTickEngine {
           this.priceSource,
           pair.markPrice,
           pair.vol,
-          250
+          600
         );
         if (this.destroyed || fallback || candles.length < 201) return;
         this.candleBuffers.set(key, candles);
@@ -820,7 +821,7 @@ export class RealtimeTickEngine {
             this.priceSource,
             btcPair.markPrice,
             btcPair.vol,
-            250
+            600
           );
           if (!this.destroyed && !fallback && candles.length >= 201) {
             this.candleBuffers.set(`BTCUSDT_${tf}`, candles);
@@ -857,7 +858,7 @@ export class RealtimeTickEngine {
               this.priceSource,
               pair.markPrice,
               pair.vol,
-              250
+              600
             );
             if (this.destroyed || fallback || candles.length < 201) return;
             this.candleBuffers.set(key, candles);
@@ -1038,7 +1039,7 @@ export class RealtimeTickEngine {
       return false;
     } else if (incoming.time > last.time) {
       buf.push(incoming);
-      if (buf.length > 260) {
+      if (buf.length > 1000) {
         buf.shift();
       }
       return true;
@@ -1450,6 +1451,23 @@ export class RealtimeTickEngine {
         return;
       }
 
+      // 4c. Final Non-Bypassable 3-Tier 39-Indicator Validation Funnel with Fresh Live Orderflow & BTC Context
+      const finalFunnel = evaluateThreeTierFunnel({
+        symbol: baseSignal.symbol,
+        timeframe: tf,
+        candles: candlesSnapshot,
+        btcCandles: btc15m || btc1h,
+        orderflow: {
+          basisPct: resolvedBasisPct,
+          fundingRatePct: resolvedFundingPct,
+          cvdUsd: orderflowReport.cvdUsd,
+        },
+        directionHint: baseSignal.direction,
+      });
+      if (!finalFunnel.qualified || finalFunnel.selectedEval.verdict === 'WAIT_PULLBACK / BLOCKED') {
+        return;
+      }
+
       const exactTriggerMs = Date.now();
       const dhaka = formatDhakaTimestamp(exactTriggerMs);
       const confirmedEntryPrice = verifiedTicker.price;
@@ -1458,7 +1476,7 @@ export class RealtimeTickEngine {
         symbol: baseSignal.symbol,
         direction: baseSignal.direction,
         currentPrice: confirmedEntryPrice,
-        confidence: Math.max(finalScore, agentVerdict.consensusScore),
+        confidence: Math.max(finalScore, agentVerdict.consensusScore, finalFunnel.score),
         candles: candlesSnapshot,
         liveTelemetry: {
           ...liveTelemetry,
@@ -1474,8 +1492,25 @@ export class RealtimeTickEngine {
       if (!vip.antiSlippageValid || vip.setupStatus === 'WAIT FOR RETEST / CLOSE') {
         return;
       }
+      const isLongDir = baseSignal.direction === 'LONG';
+      let rtFinalSl = vip.stopLoss;
+      let rtSlBasis = vip.slBasisLabel;
+      const rtStructSl = finalFunnel.selectedEval.structuralStopLoss;
+      if (Number.isFinite(rtStructSl) && rtStructSl > 0) {
+        const sDistPct =
+          ((isLongDir ? vip.entryPrice - rtStructSl : rtStructSl - vip.entryPrice) / Math.max(1e-9, vip.entryPrice)) * 100;
+        if (sDistPct >= 0.5 && sDistPct <= 2.6) {
+          rtFinalSl = Number(rtStructSl.toFixed(vip.entryPrice >= 100 ? 2 : vip.entryPrice >= 1 ? 4 : 6));
+          rtSlBasis = 'Structural OB/Swing - 0.5*ATR14';
+        }
+      }
+      const rtScaledLev = Math.max(
+        2,
+        Math.min(20, Math.round(vip.leverage * finalFunnel.selectedEval.leverageScaleFactor))
+      );
+
       const slMovePct =
-        vip.entryPrice > 0 ? (Math.abs(vip.entryPrice - vip.stopLoss) / vip.entryPrice) * 100 : 99;
+        vip.entryPrice > 0 ? (Math.abs(vip.entryPrice - rtFinalSl) / vip.entryPrice) * 100 : 99;
       const tp1Price = vip.tpTargets[0]?.price ?? 0;
       const tp1MovePct =
         vip.entryPrice > 0 && tp1Price > 0
@@ -1491,31 +1526,32 @@ export class RealtimeTickEngine {
         enabledMap: rtEnabledMap,
       });
 
+      const rtGs = finalFunnel.selectedEval.groupScores;
       const finalSignal: CentralSignalRecord = {
         ...baseSignal,
         id: `sig_tech_${baseSignal.symbol}_${baseSignal.timeframe}_${exactTriggerMs}`,
-        confidence: Math.max(finalScore, agentVerdict.consensusScore),
+        confidence: Math.max(finalScore, agentVerdict.consensusScore, finalFunnel.score),
         signalTier: agentVerdict.tier === 'SNIPER' ? 'SNIPER' : finalTier,
         signalTierLabel:
           agentVerdict.tier === 'SNIPER'
             ? '⚡ SNIPER (6/6 Free Agents)'
             : enrichedReport.signalTierLabel ||
               (finalTier === 'SNIPER' ? '⚡ SNIPER (5/6+ MTF)' : '🎯 HIGH-PROB (74%+ MTF)'),
-        smcReason: `${agentVerdict.summary} · ${baseSignal.smcReason || ''}`.trim(),
+        smcReason: `${agentVerdict.summary} · 3-Tier ${finalFunnel.score}/100 (A${rtGs.groupA}/B${rtGs.groupB}/C${rtGs.groupC}/D${rtGs.groupD}) · ${baseSignal.smcReason || ''}`.trim(),
         createdAt: exactTriggerMs,
         formattedDhakaTime: dhaka.formatted,
         source: 'AUTO_SCANNER',
         livePriceAtSignal: vip.livePriceAtSignal,
         setupStatus: vip.setupStatus,
-        slBasisLabel: vip.slBasisLabel,
+        slBasisLabel: rtSlBasis,
         entryPrice: vip.entryPrice,
         entry: vip.entryPrice,
         entryStart: vip.entryStart,
         entryEnd: vip.entryEnd,
         entryZone: vip.entryZone,
-        recommendedLeverage: vip.leverage,
+        recommendedLeverage: rtScaledLev,
         marginMode: vip.marginMode,
-        stopLoss: vip.stopLoss,
+        stopLoss: rtFinalSl,
         slPercent: vip.slPercent,
         slPercentAbs: vip.slPercentAbs,
         slRoiPercent: vip.slRoiPercent,

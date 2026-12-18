@@ -29,6 +29,15 @@ import {
 } from '../services/globalPortfolioSync';
 import { HomeTradingViewTerminal } from './HomeTradingViewTerminal';
 
+export interface WorkerHeartbeatSummary {
+  status: 'ONLINE' | 'DEGRADED';
+  wsConnected: boolean;
+  lastScanAt: number;
+  lastWsTickAt: number;
+  scansCompleted: number;
+  uptimeSec: number;
+}
+
 export interface InstitutionalHomeDashboardProps {
   rtStats: RealtimeEngineStats;
   autoScanEnabled: boolean;
@@ -46,6 +55,7 @@ export interface InstitutionalHomeDashboardProps {
   signals?: CentralSignalRecord[];
   livePrices?: Record<string, number>;
   globalPortfolioSummary?: GlobalPortfolioSummaryDoc | null;
+  workerHeartbeat?: WorkerHeartbeatSummary | null;
   onOpenPortfolioFilter?: (
     filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
   ) => void;
@@ -81,6 +91,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
   signals = EMPTY_SIGNALS,
   livePrices = EMPTY_LIVE_PRICES,
   globalPortfolioSummary = null,
+  workerHeartbeat = null,
   onOpenPortfolioFilter,
   onInspectSymbol,
 }) => {
@@ -327,7 +338,24 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {workerHeartbeat ? (
+              <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 text-[10px] font-bold flex items-center gap-1.5">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    workerHeartbeat.wsConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-pulse'
+                  }`}
+                />
+                24/7 Server {workerHeartbeat.status}
+                {workerHeartbeat.lastScanAt > 0
+                  ? ` · Scan ${Math.max(0, Math.round((Date.now() - workerHeartbeat.lastScanAt) / 1000))}s ago`
+                  : ''}
+              </span>
+            ) : (
+              <span className="px-2.5 py-0.5 rounded-full bg-slate-800/80 text-slate-400 border border-slate-700 text-[10px] font-bold">
+                24/7 Server Connecting...
+              </span>
+            )}
             <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
               Real-Time Synced

@@ -65,7 +65,7 @@ import {
   Smartphone
 } from 'lucide-react';
 import { SidebarMenuDrawer } from './components/SidebarMenuDrawer';
-import { InstitutionalHomeDashboard } from './components/InstitutionalHomeDashboard';
+import { InstitutionalHomeDashboard, WorkerHeartbeatSummary } from './components/InstitutionalHomeDashboard';
 import { IndicatorsTogglePanel } from './components/IndicatorsTogglePanel';
 import {
   AnalyticsIndicatorsPanel,
@@ -610,6 +610,7 @@ export default function App() {
     }
   }, [activeTab, signalCenterRecords.length, markSignalsNotificationsRead]);
   const [globalPortfolioSummary, setGlobalPortfolioSummary] = useState<GlobalPortfolioSummaryDoc | null>(null);
+  const [workerHeartbeat, setWorkerHeartbeat] = useState<WorkerHeartbeatSummary | null>(null);
   const [signalSubFilter, setSignalSubFilter] = useState<'all' | 'qualified' | 'long' | 'short' | 'rejected' | 'active' | 'completed' | 'tphit' | 'slhit' | 'expired'>('all');
   const [signalSearch, setSignalSearch] = useState<string>('');
   const [selectedSignalDetail, setSelectedSignalDetail] = useState<CentralSignalRecord | null>(null);
@@ -2295,13 +2296,30 @@ export default function App() {
             earlyExitReason: typeof raw.earlyExitReason === 'string' ? raw.earlyExitReason : undefined,
           });
 
-          normalizedIncoming.push(normalized);
+          const serverHitLevels: number[] = Array.isArray(raw.tpLevelsHit)
+            ? raw.tpLevelsHit.map((lvl: unknown) => Number(lvl)).filter((lvl: number) => Number.isFinite(lvl) && lvl >= 1)
+            : raw.signalStatus === 'TP HIT'
+            ? [1]
+            : [];
+          const normalizedWithHits: CentralSignalRecord =
+            serverHitLevels.length > 0 && normalized.tpTargets?.length
+              ? {
+                  ...normalized,
+                  tpTargets: normalized.tpTargets.map((t) =>
+                    !t.hit && serverHitLevels.includes(t.level)
+                      ? { ...t, hit: true, hitTimestamp: Number(raw.tp1HitAt) || Number(raw.updatedAt) || Date.now() }
+                      : t
+                  ),
+                }
+              : normalized;
+
+          normalizedIncoming.push(normalizedWithHits);
 
           if (firebaseEmailVerified) {
-            const statusKey = `${id}:${normalized.signalStatus}`;
+            const statusKey = `${id}:${normalizedWithHits.signalStatus}`;
             if (!syncedServerSignalIdsRef.current.has(statusKey)) {
               syncedServerSignalIdsRef.current.add(statusKey);
-              pushSignalToCloud(normalized);
+              pushSignalToCloud(normalizedWithHits);
             }
           }
         }
@@ -2636,6 +2654,7 @@ export default function App() {
               }
             });
             newlyStaleSignals.forEach((staleSig) => {
+              if (staleSig.timeStopAlertAt && Date.now() - staleSig.timeStopAlertAt > 15_000) return;
               const reason = staleSig.earlyExitReason || 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
               void sendStaleTradeTelegramAlert(staleSig, reason);
               setSignalCenterAlert({
@@ -2650,12 +2669,36 @@ export default function App() {
       }
     };
 
+    const fetchWorkerHeartbeat = async () => {
+      try {
+        const res = await fetch('/api/worker/heartbeat', { cache: 'no-store' });
+        if (!res.ok || !active) return;
+        const data = await res.json().catch(() => null);
+        if (data && (data.status === 'ONLINE' || data.status === 'DEGRADED')) {
+          setWorkerHeartbeat({
+            status: data.status,
+            wsConnected: Boolean(data.wsConnected),
+            lastScanAt: Number(data.lastScanAt) || 0,
+            lastWsTickAt: Number(data.lastWsTickAt) || 0,
+            scansCompleted: Number(data.scansCompleted) || 0,
+            uptimeSec: Number(data.uptimeSec) || 0,
+          });
+        }
+      } catch {
+        // Ignore offline state
+      }
+    };
+
     const pingHealthKeepAlive = () => {
       void fetch('/api/health', { cache: 'no-store' }).catch(() => {});
     };
 
+    void fetchWorkerHeartbeat();
     void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
 
+    const heartbeatTimer = window.setInterval(() => {
+      void fetchWorkerHeartbeat();
+    }, 25_000);
     const signalSyncTimer = window.setInterval(() => {
       void syncServerSignals();
     }, 30_000);
@@ -2666,10 +2709,12 @@ export default function App() {
 
     const handleResumeSync = () => {
       if (document.visibilityState === 'visible') {
+        void fetchWorkerHeartbeat();
         void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
       }
     };
     const handleOnlineSync = () => {
+      void fetchWorkerHeartbeat();
       void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
     };
     document.addEventListener('visibilitychange', handleResumeSync);
@@ -2677,6 +2722,7 @@ export default function App() {
 
     return () => {
       active = false;
+      clearInterval(heartbeatTimer);
       clearInterval(signalSyncTimer);
       clearInterval(reconcileTimer);
       clearInterval(keepAliveTimer);
@@ -6664,6 +6710,7 @@ export default function App() {
           signals={signalCenterRecords}
           livePrices={rtStats.livePrices}
           globalPortfolioSummary={globalPortfolioSummary}
+          workerHeartbeat={workerHeartbeat}
           onOpenPortfolioFilter={(filter) => {
             setPortfolioFilter(filter);
             setActiveTab('portfolio-overview');

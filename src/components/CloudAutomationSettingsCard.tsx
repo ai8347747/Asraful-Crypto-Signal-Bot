@@ -78,15 +78,31 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
     slHits: number;
     lastSuccessfulScan: number;
     isScanning: boolean;
+    wsConnected: boolean;
+    wsSymbolsTracked: number;
+    lastWsTickAt: number;
+    postMortemsCount: number;
+    uptimeSec: number;
+    telegramConfigured: boolean;
   } | null>(null);
   const [isTriggeringServerScan, setIsTriggeringServerScan] = useState(false);
   const [serverScanNotice, setServerScanNotice] = useState<string | null>(null);
 
   const loadServerBotStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/scanner/status', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
+      const [statusRes, hbRes] = await Promise.allSettled([
+        fetch('/api/scanner/status', { cache: 'no-store' }),
+        fetch('/api/worker/heartbeat', { cache: 'no-store' }),
+      ]);
+      const data =
+        statusRes.status === 'fulfilled' && statusRes.value.ok
+          ? await statusRes.value.json().catch(() => null)
+          : null;
+      const hb =
+        hbRes.status === 'fulfilled' && hbRes.value.ok
+          ? await hbRes.value.json().catch(() => null)
+          : null;
+
       if (data && typeof data.scansCompleted === 'number') {
         setServerBotStats({
           scannerStatus: String(data.scannerStatus || 'ACTIVE (24/7 SERVER BOT)'),
@@ -96,8 +112,14 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
           activeSignalsCount: Number(data.activeSignalsCount) || 0,
           tpHits: Number(data.tpHits) || 0,
           slHits: Number(data.slHits) || 0,
-          lastSuccessfulScan: Number(data.lastSuccessfulScan) || Date.now(),
-          isScanning: Boolean(data.isScanning),
+          lastSuccessfulScan: Number(hb?.lastScanAt ?? data.lastSuccessfulScan) || 0,
+          isScanning: Boolean(hb?.isScanning ?? data.isScanning),
+          wsConnected: Boolean(hb?.wsConnected ?? data.wsConnected),
+          wsSymbolsTracked: Number(hb?.wsSymbolsTracked ?? data.wsSymbolsTracked) || 0,
+          lastWsTickAt: Number(hb?.lastWsTickAt ?? data.lastWsTickAt) || 0,
+          postMortemsCount: Number(hb?.postMortemsCount ?? data.postMortemsCount) || 0,
+          uptimeSec: Number(hb?.uptimeSec ?? data.uptime) || 0,
+          telegramConfigured: Boolean(hb?.telegramConfigured ?? data.telegramConfigured),
         });
       }
     } catch {
@@ -201,24 +223,58 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
         </div>
 
         {serverBotStats && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10.5px]">
-            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
-              <div className="text-slate-400">Scans Completed</div>
-              <div className="text-white font-bold text-xs">{serverBotStats.scansCompleted}</div>
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10.5px]">
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Scans Completed</div>
+                <div className="text-white font-bold text-xs">{serverBotStats.scansCompleted}</div>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Pairs Analyzed</div>
+                <div className="text-cyan-300 font-bold text-xs">{serverBotStats.pairsAnalyzed} Crypto USDT</div>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Active Server Signals</div>
+                <div className="text-emerald-300 font-bold text-xs">{serverBotStats.activeSignalsCount}</div>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">TP1 / SL Tracked</div>
+                <div className="text-white font-bold text-xs">
+                  <span className="text-emerald-400">{serverBotStats.tpHits} TP</span> /{' '}
+                  <span className="text-rose-400">{serverBotStats.slHits} SL</span>
+                </div>
+              </div>
             </div>
-            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
-              <div className="text-slate-400">Pairs Analyzed</div>
-              <div className="text-cyan-300 font-bold text-xs">{serverBotStats.pairsAnalyzed} Crypto USDT</div>
-            </div>
-            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
-              <div className="text-slate-400">Active Server Signals</div>
-              <div className="text-emerald-300 font-bold text-xs">{serverBotStats.activeSignalsCount}</div>
-            </div>
-            <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
-              <div className="text-slate-400">TP1 / SL Tracked</div>
-              <div className="text-white font-bold text-xs">
-                <span className="text-emerald-400">{serverBotStats.tpHits} TP</span> /{' '}
-                <span className="text-rose-400">{serverBotStats.slHits} SL</span>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10.5px]">
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Binance Futures WS</div>
+                <div className={`font-bold text-xs ${serverBotStats.wsConnected ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  {serverBotStats.wsConnected
+                    ? `LIVE (${serverBotStats.wsSymbolsTracked} pairs)`
+                    : 'Reconnecting...'}
+                </div>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Last Scan</div>
+                <div className="text-white font-bold text-xs">
+                  {serverBotStats.lastSuccessfulScan > 0
+                    ? `${Math.max(0, Math.round((Date.now() - serverBotStats.lastSuccessfulScan) / 1000))}s ago`
+                    : 'Running...'}
+                </div>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Server Post-Mortems</div>
+                <div className="text-cyan-300 font-bold text-xs">{serverBotStats.postMortemsCount} Audited</div>
+              </div>
+              <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-3 py-2">
+                <div className="text-slate-400">Worker Uptime</div>
+                <div className="text-slate-200 font-bold text-xs">
+                  {serverBotStats.uptimeSec >= 3600
+                    ? `${(serverBotStats.uptimeSec / 3600).toFixed(1)}h`
+                    : `${Math.max(1, Math.round(serverBotStats.uptimeSec / 60))}m`}
+                  {serverBotStats.telegramConfigured ? ' · TG Ready' : ''}
+                </div>
               </div>
             </div>
           </div>
@@ -563,7 +619,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
               </div>
             </div>
             <p className="mt-1.5 text-[10.5px] text-slate-400">
-              For <code className="text-amber-300 font-mono">FIREBASE_SERVICE_ACCOUNT</code>, paste the full JSON key downloaded from Firebase Console → Project Settings → Service Accounts → Generate new private key.
+              Note: Server-side Firebase Admin access via <code className="text-amber-300 font-mono">FIREBASE_SERVICE_ACCOUNT</code> only applies if your Firebase project is upgraded from AI Studio Starter Tier to a user-owned Google Cloud billing project. For 24/7 Telegram alerts without Firestore Admin, the built-in Express server worker (<code className="text-cyan-300 font-mono">serverScannerWorker</code>) works directly with <code className="text-amber-300 font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="text-amber-300 font-mono">TELEGRAM_CHAT_ID</code>.
             </p>
           </li>
 

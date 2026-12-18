@@ -10,6 +10,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { callPythonAnalyze, callPythonPostMortem } from './serverPythonBridge.ts';
+import {
+  checkFunnelEarlyExitTrigger,
+  evaluateThreeTierFunnel,
+} from './src/utils/threeTierFunnelEngine.ts';
 
 export interface ServerDiscoveredSignal {
   id: string;
@@ -48,6 +52,52 @@ export interface ServerDiscoveredSignal {
   earlyExitReason?: string;
   lastCheckedAt?: number;
   lastLivePrice?: number;
+  tpLevelsHit?: number[];
+}
+
+export interface ServerPostMortemRecord {
+  id: string;
+  signalId: string;
+  symbol: string;
+  mode: 'TP' | 'SL';
+  direction: 'LONG' | 'SHORT';
+  timeframe: string;
+  entryPrice: number;
+  stopLoss: number;
+  hitPrice: number;
+  leverage: number;
+  maxFavorableExcursionPct: number;
+  entryAt: number;
+  hitAt: number;
+  summary: string;
+  verdictCount: number;
+  warnedCount: number;
+  faultyCount: number;
+  report: Record<string, unknown> | null;
+  createdAt: number;
+}
+
+export interface WorkerHeartbeatStatus {
+  docId: 'heartbeat';
+  status: 'ONLINE' | 'DEGRADED';
+  workerPid: number;
+  uptimeSec: number;
+  wsConnected: boolean;
+  wsSymbolsTracked: number;
+  wsReconnectCount: number;
+  lastWsTickAt: number;
+  lastScanAt: number;
+  nextScanAt: number;
+  isScanning: boolean;
+  scansCompleted: number;
+  pairsAnalyzed: number;
+  activeSignalsCount: number;
+  tpHits: number;
+  slHits: number;
+  postMortemsCount: number;
+  telegramConfigured: boolean;
+  exchangeConnectivity: string;
+  storageMode: string;
 }
 
 export interface SignalReconciliationInput {
@@ -104,6 +154,8 @@ export interface ServerScannerStats {
   lastBroadcastTimestamp: number;
   workerPid: number;
   retryQueueSize: number;
+  wsConnected?: boolean;
+  lastWsTickAt?: number;
 }
 
 interface RawCandle {
@@ -531,6 +583,22 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   }
   const stochRsiK =
     n >= 3 ? (stochRaw[n - 1] + stochRaw[n - 2] + stochRaw[n - 3]) / 3 : stochRaw[n - 1] ?? 50;
+  const prevStochK =
+    n >= 4 ? (stochRaw[n - 2] + stochRaw[n - 3] + stochRaw[n - 4]) / 3 : stochRsiK;
+  const prev2StochK =
+    n >= 5 ? (stochRaw[n - 3] + stochRaw[n - 4] + stochRaw[n - 5]) / 3 : prevStochK;
+  const stochRsiD = (stochRsiK + prevStochK + prev2StochK) / 3;
+
+  // Kaufman Efficiency Ratio (10) to detect noisy chop before entry
+  let ker10 = 0.35;
+  if (n >= 12) {
+    const netChange = Math.abs(closes[n - 1] - closes[n - 11]);
+    let volatilitySum = 0;
+    for (let i = n - 10; i < n; i++) {
+      volatilitySum += Math.abs(closes[i] - closes[i - 1]);
+    }
+    ker10 = volatilitySum > 1e-12 ? netChange / volatilitySum : 0;
+  }
 
   let cci20 = 0;
   if (n >= 20) {
@@ -567,7 +635,7 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   const climaxExhaustionBlocked = climaxFlags.length >= 2 && volumeRatio >= 2.0;
 
   // Calibrated Anti-Chop, Anti-Chase & Institutional Entry Quality Flags
-  const notChoppy = choppiness14 < 61.5;
+  const notChoppy = choppiness14 < 61.5 && ker10 >= 0.16;
   const isZPumpExhaustion = zScore20 > 2.0 && volumeRatio > 5.0;
   const isZDumpExhaustion = zScore20 < -2.0 && volumeRatio > 5.0;
   const notZChase = Math.abs(zScore20) < 2.55 && !isZPumpExhaustion && !isZDumpExhaustion;
@@ -582,6 +650,23 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
       ? (last.close > e50 && e20 > e50) || last.close > e200
       : (last.close < e50 && e20 < e50) || last.close < e200;
 
+  // Rule 1 TS Active Indicator Warnings (blocks entry if Supertrend warns OR >= 3 indicators warn)
+  const tsWarnings: string[] = [];
+  if (!supertrendAligned) tsWarnings.push('Supertrend');
+  if (ker10 < 0.16) tsWarnings.push('Kaufman Efficiency Ratio');
+  if (adx14 < 18) tsWarnings.push('ADX Chop');
+  if (choppiness14 >= 61.5) tsWarnings.push('Choppiness Index');
+  if (!hmaSlopeAligned) tsWarnings.push('HMA(21)');
+  if (!notZChase) tsWarnings.push('Z-Score Overextension');
+  if (climaxExhaustionBlocked) tsWarnings.push('Climax Exhaustion');
+  if (direction === 'LONG' ? stochRsiK > 88 && stochRsiK < stochRsiD : stochRsiK < 12 && stochRsiK > stochRsiD) {
+    tsWarnings.push('StochRSI Exhaustion');
+  }
+  if (direction === 'LONG' ? macdCur < macdSig && macdHist < prevHist : macdCur > macdSig && macdHist > prevHist) {
+    tsWarnings.push('MACD Momentum');
+  }
+  const warningVetoBlocked = !supertrendAligned || tsWarnings.length >= 3;
+
   return {
     direction,
     passedCount,
@@ -590,6 +675,9 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
     atr14,
     adx14,
     rsi14,
+    stochRsiK,
+    stochRsiD,
+    ker10,
     volumeRatio,
     choppiness14,
     zScore20,
@@ -597,11 +685,14 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
     supertrendAligned,
     climaxExhaustionBlocked,
     climaxFlags,
+    tsWarnings,
+    warningVetoBlocked,
     htfTrendAligned:
       direction === 'LONG'
         ? last.close > e20 && e20 > e50
         : last.close < e20 && e20 < e50,
     entryQualityPassed:
+      !warningVetoBlocked &&
       !climaxExhaustionBlocked &&
       supertrendAligned &&
       notChoppy &&
@@ -695,9 +786,9 @@ async function fetchTopPairs(): Promise<PairTicker[]> {
 async function fetchCandles(
   symbol: string,
   interval: '5m' | '15m' | '1h',
-  limit = 160
+  limit = 600
 ): Promise<RawCandle[]> {
-  const safeLimit = Math.min(250, Math.max(20, limit));
+  const safeLimit = Math.min(1000, Math.max(20, limit));
   const fapi = await fetchJsonTimeout(
     `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${safeLimit}`,
     5000
@@ -935,6 +1026,23 @@ export async function evaluateSignalAgainstLiveMarket(
       earlyExitReason = 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
     }
 
+    // Rule 4c (Funnel Early Exit Trigger): Supertrend(10, 2.5/2.0) or Chandelier(22, 2.5) flip against open position
+    if (status === 'ACTIVE' && checkedCandles >= 2 && candles.length >= 35 && !earlyExitReason) {
+      const earlyCheck = checkFunnelEarlyExitTrigger(candles.slice(0, -1), input.direction);
+      if (earlyCheck.triggered && earlyCheck.reason) {
+        const signedSpotPct = ((isLong ? livePrice - entry : entry - livePrice) / entry) * 100;
+        if (signedSpotPct >= 0.25 && !effectiveSlTrailed) {
+          effectiveSl = beWithFeesPrice;
+          effectiveSlTrailed = true;
+          slBasisLabel = 'Early-Exit Lock (Breakeven+Fees)';
+        } else if (!effectiveSlTrailed && Number.isFinite(effectiveSl) && effectiveSl > 0) {
+          effectiveSl = roundPrice((effectiveSl + entry) / 2);
+          slBasisLabel = 'Early-Exit Tightened SL (50% Reduced Risk)';
+        }
+        earlyExitReason = earlyCheck.reason;
+      }
+    }
+
     const liveRoi = ((isLong ? livePrice - entry : entry - livePrice) / entry) * leverage * 100;
     const hitTp1Now =
       (Number.isFinite(tp1) && tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) ||
@@ -988,11 +1096,42 @@ export async function evaluateSignalAgainstLiveMarket(
   };
 }
 
+const WORKER_DATA_DIR = (process.env.DATA_DIR || '').trim() || os.tmpdir();
 const PERSISTED_SCANNER_STATE_PATH = path.join(
-  os.tmpdir(),
+  WORKER_DATA_DIR,
   'asraful_247_scanner_state_v2.json'
 );
-const MONITOR_INTERVAL_MS = 15_000;
+const MONITOR_INTERVAL_MS = 10_000;
+const WS_STALE_MS = 35_000;
+const BINANCE_FUTURES_WS_MINITICKER = 'wss://fstream.binance.com/ws/!miniTicker@arr';
+
+async function sendServerTelegramHtml(html: string): Promise<'SENT' | 'PENDING' | 'FAILED'> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!botToken || !chatId) return 'PENDING';
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: html,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      }),
+      signal: ctrl.signal,
+    });
+    const data: any = await res.json().catch(() => null);
+    return res.ok && data?.ok ? 'SENT' : 'FAILED';
+  } catch {
+    return 'FAILED';
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
   fundingRatePct: number | null;
@@ -1024,10 +1163,6 @@ async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
 }
 
 async function broadcastTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<'SENT' | 'PENDING' | 'FAILED'> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
-  if (!botToken || !chatId) return 'PENDING';
-
   const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
   const dirIcon = sig.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
   const html =
@@ -1040,37 +1175,55 @@ async function broadcastTelegramIfConfigured(sig: ServerDiscoveredSignal): Promi
     `🔥 Structural SL (1.4x ATR) : <code>$${formatPrice(sig.stopLoss)}</code>\n` +
     `🕒 Time : ${sig.formattedDhakaTime} (BST)`;
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: html,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-      signal: ctrl.signal,
-    });
-    const data: any = await res.json().catch(() => null);
-    return res.ok && data?.ok ? 'SENT' : 'FAILED';
-  } catch {
-    return 'FAILED';
-  } finally {
-    clearTimeout(timer);
-  }
+  return sendServerTelegramHtml(html);
+}
+
+async function broadcastBreakevenTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<void> {
+  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+  const html =
+    `🛡️ <b>Breakeven SL Activated — 24/7 Server Bot</b>\n` +
+    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction})\n` +
+    `✅ Status : <b>SL (BE ✓) · 0.0% Risk Locked</b>\n` +
+    `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → Active SL : <code>$${formatPrice(sig.stopLoss)}</code>\n` +
+    `📈 Peak MFE : <b>+${(sig.maxFavorableExcursionPct ?? 0).toFixed(2)}%</b>`;
+
+  await sendServerTelegramHtml(html);
+}
+
+async function broadcastTpHitTelegramIfConfigured(
+  sig: ServerDiscoveredSignal,
+  tpLevel: number,
+  hitPrice?: number
+): Promise<void> {
+  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+  const px = hitPrice || (tpLevel === 1 ? sig.tp1 : tpLevel === 2 ? sig.tp2 : sig.tp3);
+  const roiPct = Math.abs(((px - sig.entryPrice) / Math.max(1e-9, sig.entryPrice)) * 100 * sig.recommendedLeverage);
+  const html =
+    `🎯 <b>TP${tpLevel} HIT! — 24/7 Server Bot</b>\n` +
+    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction} ${sig.recommendedLeverage}x)\n` +
+    `💰 Target Price : <code>$${formatPrice(px)}</code> (<b>+${roiPct.toFixed(1)}% ROI</b>)\n` +
+    `🛡️ Stop Loss : <code>$${formatPrice(sig.stopLoss)}</code> (SL Moved to BE ✓)`;
+
+  await sendServerTelegramHtml(html);
+}
+
+async function broadcastSlHitTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<void> {
+  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+  const px = sig.slHitPrice || sig.stopLoss;
+  const roiLoss = -Math.abs(((px - sig.entryPrice) / Math.max(1e-9, sig.entryPrice)) * 100 * sig.recommendedLeverage);
+  const html =
+    `🛑 <b>SL HIT — Post-Mortem Queued (24/7 Server Bot)</b>\n` +
+    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction} ${sig.recommendedLeverage}x)\n` +
+    `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → SL Hit : <code>$${formatPrice(px)}</code> (<b>${roiLoss.toFixed(1)}% ROI</b>)\n` +
+    `📊 Peak MFE : +${(sig.maxFavorableExcursionPct ?? 0).toFixed(2)}% • Audit recorded on server.`;
+
+  await sendServerTelegramHtml(html);
 }
 
 async function broadcastStaleTradeTelegramIfConfigured(
   sig: ServerDiscoveredSignal,
   reason: string
 ): Promise<void> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
-  if (!botToken || !chatId) return;
-
   const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
   const ageHrs = ((Date.now() - sig.createdAt) / 3600000).toFixed(1);
   const html =
@@ -1080,33 +1233,26 @@ async function broadcastStaleTradeTelegramIfConfigured(
     `🛡️ Action : <code>${reason}</code>\n` +
     `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → Tightened SL : <code>$${formatPrice(sig.stopLoss)}</code>`;
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
-  try {
-    await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: html,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-      signal: ctrl.signal,
-    });
-  } catch {
-    // Non-fatal alert error
-  } finally {
-    clearTimeout(timer);
-  }
+  await sendServerTelegramHtml(html);
 }
 
 export class Server247ScannerWorker {
   private signals = new Map<string, ServerDiscoveredSignal>();
+  private postMortems = new Map<string, ServerPostMortemRecord>();
+  private wsLivePrices = new Map<string, number>();
   private timeStopAlertSentSet = new Set<string>();
+  private sentAlertKeys = new Set<string>();
   private startupTimeoutHandle: NodeJS.Timeout | null = null;
   private intervalHandle: NodeJS.Timeout | null = null;
   private monitorHandle: NodeJS.Timeout | null = null;
+  private wsWatchdogHandle: NodeJS.Timeout | null = null;
+  private wsReconnectTimer: NodeJS.Timeout | null = null;
+  private wsClient: WebSocket | null = null;
+  private wsConnected = false;
+  private wsReconnectDelayMs = 2000;
+  private wsReconnectCount = 0;
+  private lastWsTickAt = 0;
+  private isStopped = false;
   private isScanning = false;
   private isMonitoring = false;
   private scansCompleted = 0;
@@ -1118,7 +1264,7 @@ export class Server247ScannerWorker {
   private lastSuccessfulScan = Date.now();
   private nextScanAt = Date.now() + 10000;
   private lastBroadcastTimestamp = 0;
-  private exchangeConnectivity = 'BINANCE FUTURES & BYBIT V5 ONLINE';
+  private exchangeConnectivity = 'BINANCE FUTURES WS & BYBIT V5 ONLINE';
 
   constructor() {
     this.loadPersistedState();
@@ -1143,6 +1289,18 @@ export class Server247ScannerWorker {
           }
         }
       }
+      if (Array.isArray(parsed?.postMortems)) {
+        for (const pm of parsed.postMortems) {
+          if (pm && typeof pm.id === 'string' && typeof pm.symbol === 'string') {
+            this.postMortems.set(pm.id, pm as ServerPostMortemRecord);
+          }
+        }
+      }
+      if (Array.isArray(parsed?.sentAlertKeys)) {
+        for (const k of parsed.sentAlertKeys.slice(-500)) {
+          if (typeof k === 'string') this.sentAlertKeys.add(k);
+        }
+      }
       if (Number.isFinite(Number(parsed?.scansCompleted))) this.scansCompleted = Number(parsed.scansCompleted);
       if (Number.isFinite(Number(parsed?.qualifiedCount))) this.qualifiedCount = Number(parsed.qualifiedCount);
       if (Number.isFinite(Number(parsed?.rejectedCount))) this.rejectedCount = Number(parsed.rejectedCount);
@@ -1156,6 +1314,7 @@ export class Server247ScannerWorker {
 
   private persistState(): void {
     try {
+      fs.mkdirSync(WORKER_DATA_DIR, { recursive: true });
       const payload = {
         savedAt: Date.now(),
         scansCompleted: this.scansCompleted,
@@ -1164,7 +1323,9 @@ export class Server247ScannerWorker {
         successfulBroadcasts: this.successfulBroadcasts,
         failedBroadcasts: this.failedBroadcasts,
         lastBroadcastTimestamp: this.lastBroadcastTimestamp,
+        sentAlertKeys: Array.from(this.sentAlertKeys).slice(-500),
         signals: this.getSignals().slice(0, MAX_STORED_SIGNALS),
+        postMortems: this.getPostMortems().slice(0, 100),
       };
       const tmpPath = `${PERSISTED_SCANNER_STATE_PATH}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
@@ -1174,8 +1335,100 @@ export class Server247ScannerWorker {
     }
   }
 
+  private connectBinanceWebSocket(): void {
+    if (this.isStopped || typeof WebSocket !== 'function') return;
+    if (this.wsClient && (this.wsClient.readyState === WebSocket.OPEN || this.wsClient.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    try {
+      const ws = new WebSocket(BINANCE_FUTURES_WS_MINITICKER);
+      this.wsClient = ws;
+
+      ws.addEventListener('open', () => {
+        this.wsConnected = true;
+        this.wsReconnectDelayMs = 2000;
+        this.lastWsTickAt = Date.now();
+        this.exchangeConnectivity = 'BINANCE FUTURES WS LIVE 24/7';
+      });
+
+      ws.addEventListener('message', (event) => {
+        try {
+          const raw = typeof event.data === 'string' ? event.data : String(event.data || '');
+          const parsed = JSON.parse(raw);
+          const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.data) ? parsed.data : [];
+          if (!list.length) return;
+          const now = Date.now();
+          let updatedAny = false;
+          for (const item of list) {
+            const sym = String(item?.s || '').toUpperCase();
+            const px = Number(item?.c);
+            if (sym && isValidUsdtPair(sym) && Number.isFinite(px) && px > 0) {
+              this.wsLivePrices.set(sym, px);
+              updatedAny = true;
+            }
+          }
+          if (updatedAny) {
+            this.lastWsTickAt = now;
+            this.wsConnected = true;
+          }
+        } catch {
+          // Ignore malformed WS frame
+        }
+      });
+
+      const handleDisconnect = () => {
+        if (this.wsClient === ws) {
+          this.wsClient = null;
+        }
+        this.wsConnected = false;
+        this.scheduleWsReconnect();
+      };
+
+      ws.addEventListener('close', handleDisconnect);
+      ws.addEventListener('error', () => {
+        try {
+          ws.close();
+        } catch {
+          handleDisconnect();
+        }
+      });
+    } catch {
+      this.wsConnected = false;
+      this.scheduleWsReconnect();
+    }
+  }
+
+  private scheduleWsReconnect(): void {
+    if (this.isStopped || this.wsReconnectTimer) return;
+    const delay = this.wsReconnectDelayMs;
+    this.wsReconnectDelayMs = Math.min(30_000, Math.round(this.wsReconnectDelayMs * 1.6));
+    this.wsReconnectCount += 1;
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = null;
+      this.connectBinanceWebSocket();
+    }, delay);
+  }
+
   public start(): void {
     if (this.intervalHandle || this.startupTimeoutHandle) return;
+    this.isStopped = false;
+    // Connect persistent Binance Futures WebSocket live ticker stream
+    this.connectBinanceWebSocket();
+    this.wsWatchdogHandle = setInterval(() => {
+      if (this.isStopped) return;
+      if (!this.wsConnected || (this.lastWsTickAt > 0 && Date.now() - this.lastWsTickAt > WS_STALE_MS)) {
+        try {
+          this.wsClient?.close();
+        } catch {
+          // ignore
+        }
+        this.wsClient = null;
+        this.wsConnected = false;
+        this.connectBinanceWebSocket();
+      }
+    }, 20_000);
+
     // Defer first scan by 8s so Express binds PORT and passes Cloud Run startup checks cleanly
     this.startupTimeoutHandle = setTimeout(() => {
       this.startupTimeoutHandle = null;
@@ -1191,6 +1444,7 @@ export class Server247ScannerWorker {
   }
 
   public stop(): void {
+    this.isStopped = true;
     if (this.startupTimeoutHandle) {
       clearTimeout(this.startupTimeoutHandle);
       this.startupTimeoutHandle = null;
@@ -1203,11 +1457,61 @@ export class Server247ScannerWorker {
       clearInterval(this.monitorHandle);
       this.monitorHandle = null;
     }
+    if (this.wsWatchdogHandle) {
+      clearInterval(this.wsWatchdogHandle);
+      this.wsWatchdogHandle = null;
+    }
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this.wsClient) {
+      try {
+        this.wsClient.close();
+      } catch {
+        // ignore
+      }
+      this.wsClient = null;
+    }
+    this.wsConnected = false;
     this.persistState();
   }
 
   public getSignals(): ServerDiscoveredSignal[] {
     return Array.from(this.signals.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  public getPostMortems(): ServerPostMortemRecord[] {
+    return Array.from(this.postMortems.values()).sort((a, b) => b.hitAt - a.hitAt);
+  }
+
+  public getHeartbeat(): WorkerHeartbeatStatus {
+    const all = this.getSignals();
+    const activeSignalsCount = all.filter((s) => s.signalStatus === 'ACTIVE').length;
+    const tpHits = all.filter((s) => s.signalStatus === 'TP HIT').length;
+    const slHits = all.filter((s) => s.signalStatus === 'SL HIT').length;
+    return {
+      docId: 'heartbeat',
+      status: 'ONLINE',
+      workerPid: process.pid,
+      uptimeSec: Math.round(process.uptime()),
+      wsConnected: this.wsConnected,
+      wsSymbolsTracked: this.wsLivePrices.size,
+      wsReconnectCount: this.wsReconnectCount,
+      lastWsTickAt: this.lastWsTickAt,
+      lastScanAt: this.lastSuccessfulScan,
+      nextScanAt: this.nextScanAt,
+      isScanning: this.isScanning,
+      scansCompleted: this.scansCompleted,
+      pairsAnalyzed: this.pairsAnalyzed,
+      activeSignalsCount,
+      tpHits,
+      slHits,
+      postMortemsCount: this.postMortems.size,
+      telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID),
+      exchangeConnectivity: this.exchangeConnectivity,
+      storageMode: 'SERVER_PERSISTED_CLIENT_FIRESTORE_SYNC',
+    };
   }
 
   public trackSignal(raw: Partial<ServerDiscoveredSignal>): ServerDiscoveredSignal | null {
@@ -1312,7 +1616,9 @@ export class Server247ScannerWorker {
 
   public async monitorActiveSignals(knownPriceMap?: Map<string, number>): Promise<number> {
     if (this.isMonitoring) return 0;
-    const activeList = Array.from(this.signals.values()).filter((s) => s.signalStatus === 'ACTIVE');
+    const activeList = Array.from(this.signals.values()).filter(
+      (s) => s.signalStatus === 'ACTIVE' || s.signalStatus === 'TP HIT'
+    );
     if (activeList.length === 0) return 0;
 
     this.isMonitoring = true;
@@ -1323,6 +1629,8 @@ export class Server247ScannerWorker {
         const chunk = activeList.slice(i, i + BATCH);
         await Promise.all(
           chunk.map(async (sig) => {
+            const wsPrice = this.wsLivePrices.get(sig.symbol) ?? null;
+            const liveKnownPrice = knownPriceMap?.get(sig.symbol) ?? wsPrice;
             const evalRes = await evaluateSignalAgainstLiveMarket(
               {
                 id: sig.id,
@@ -1340,7 +1648,7 @@ export class Server247ScannerWorker {
                 timeStopTriggered: sig.timeStopTriggered,
                 createdAt: sig.createdAt,
               },
-              knownPriceMap?.get(sig.symbol) ?? null
+              liveKnownPrice
             );
 
             sig.lastCheckedAt = Date.now();
@@ -1358,6 +1666,11 @@ export class Server247ScannerWorker {
               if (evalRes.slBasisLabel) sig.slBasisLabel = evalRes.slBasisLabel;
               sig.updatedAt = Date.now();
               updatedCount += 1;
+              const beKey = `${sig.id}:BE`;
+              if (!this.sentAlertKeys.has(beKey)) {
+                this.sentAlertKeys.add(beKey);
+                void broadcastBreakevenTelegramIfConfigured(sig);
+              }
             } else if (evalRes.updatedStopLoss && evalRes.updatedStopLoss !== sig.stopLoss && evalRes.signalStatus === 'ACTIVE') {
               sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
               sig.stopLoss = evalRes.updatedStopLoss;
@@ -1379,26 +1692,47 @@ export class Server247ScannerWorker {
             }
 
             if (evalRes.signalStatus === 'TP HIT') {
-              sig.signalStatus = 'TP HIT';
-              sig.slTrailedToBreakeven = true;
-              sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
-              sig.stopLoss = sig.entryPrice;
-              sig.tp1HitAt = evalRes.hitAt || Date.now();
-              sig.updatedAt = Date.now();
-              updatedCount += 1;
-              void this.triggerBackgroundPythonPostMortem(sig, 'TP', evalRes.hitAt, evalRes.hitPrice);
+              const prevHits = new Set(sig.tpLevelsHit || []);
+              const newLevels = evalRes.tpLevelsHit.filter((lvl) => !prevHits.has(lvl));
+              const wasActive = sig.signalStatus === 'ACTIVE';
+              if (wasActive) {
+                sig.signalStatus = 'TP HIT';
+                sig.slTrailedToBreakeven = true;
+                sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
+                sig.stopLoss = sig.entryPrice;
+                sig.tp1HitAt = evalRes.hitAt || Date.now();
+                sig.updatedAt = Date.now();
+                updatedCount += 1;
+                void this.triggerBackgroundPythonPostMortem(sig, 'TP', evalRes.hitAt, evalRes.hitPrice);
+              }
+              if (newLevels.length > 0) {
+                sig.tpLevelsHit = Array.from(new Set([...prevHits, ...newLevels])).sort((a, b) => a - b);
+                updatedCount += 1;
+                for (const lvl of newLevels) {
+                  const tpKey = `${sig.id}:TP${lvl}`;
+                  if (!this.sentAlertKeys.has(tpKey)) {
+                    this.sentAlertKeys.add(tpKey);
+                    void broadcastTpHitTelegramIfConfigured(sig, lvl, evalRes.hitPrice);
+                  }
+                }
+              }
             } else if (evalRes.signalStatus === 'COMPLETED') {
               sig.signalStatus = 'ACTIVE';
               sig.slTrailedToBreakeven = true;
               sig.earlyExitReason = evalRes.earlyExitReason || sig.earlyExitReason;
               sig.updatedAt = Date.now();
               updatedCount += 1;
-            } else if (evalRes.signalStatus === 'SL HIT') {
+            } else if (evalRes.signalStatus === 'SL HIT' && sig.signalStatus === 'ACTIVE') {
               sig.signalStatus = 'SL HIT';
               sig.slHitAt = evalRes.hitAt || Date.now();
               sig.slHitPrice = evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
               sig.updatedAt = Date.now();
               updatedCount += 1;
+              const slKey = `${sig.id}:SL`;
+              if (!this.sentAlertKeys.has(slKey)) {
+                this.sentAlertKeys.add(slKey);
+                void broadcastSlHitTelegramIfConfigured(sig);
+              }
               void this.triggerBackgroundPythonPostMortem(sig, 'SL', sig.slHitAt, sig.slHitPrice);
             }
           })
@@ -1422,31 +1756,70 @@ export class Server247ScannerWorker {
     hitAt?: number,
     hitPrice?: number
   ): Promise<void> {
+    const resolvedHitAt = hitAt || Date.now();
+    const resolvedHitPrice = hitPrice || (mode === 'TP' ? sig.tp1 : sig.stopLoss);
     try {
       const tfLower = String(sig.timeframe || '15m').toLowerCase();
       const interval: '5m' | '15m' | '1h' =
         tfLower === '5m' ? '5m' : tfLower === '1h' ? '1h' : '15m';
       const candles = await fetchCandles(sig.symbol, interval, 240);
-      if (candles.length < 40) return;
-      await callPythonPostMortem({
+      let pyReport: any = null;
+      if (candles.length >= 40) {
+        pyReport = await callPythonPostMortem({
+          symbol: sig.symbol,
+          mode,
+          direction: sig.direction,
+          timeframe: interval,
+          entry_price: sig.entryPrice,
+          stop_loss: sig.stopLoss,
+          original_stop_loss: sig.originalStopLoss ?? sig.stopLoss,
+          tp_targets: [
+            { level: 1, price: sig.tp1, hit: mode === 'TP', hitTimestamp: hitAt },
+            { level: 2, price: sig.tp2 },
+            { level: 3, price: sig.tp3 },
+          ],
+          entry_timestamp: sig.createdAt,
+          hit_timestamp: resolvedHitAt,
+          hit_price: resolvedHitPrice,
+          leverage: sig.recommendedLeverage,
+          candles,
+        });
+      }
+
+      const auditItems: any[] = Array.isArray(pyReport?.auditItems) ? pyReport.auditItems : [];
+      const warnedCount = auditItems.filter((a) => /warned/i.test(String(a?.auditVerdict || ''))).length;
+      const faultyCount = auditItems.filter((a) => /false|misleading|lagged/i.test(String(a?.auditVerdict || ''))).length;
+
+      const pmId = `pm_${sig.id}_${mode}`;
+      const record: ServerPostMortemRecord = {
+        id: pmId,
+        signalId: sig.id,
         symbol: sig.symbol,
         mode,
         direction: sig.direction,
-        timeframe: interval,
-        entry_price: sig.entryPrice,
-        stop_loss: sig.stopLoss,
-        original_stop_loss: sig.originalStopLoss ?? sig.stopLoss,
-        tp_targets: [
-          { level: 1, price: sig.tp1, hit: mode === 'TP', hitTimestamp: hitAt },
-          { level: 2, price: sig.tp2 },
-          { level: 3, price: sig.tp3 },
-        ],
-        entry_timestamp: sig.createdAt,
-        hit_timestamp: hitAt || Date.now(),
-        hit_price: hitPrice || (mode === 'TP' ? sig.tp1 : sig.stopLoss),
+        timeframe: sig.timeframe,
+        entryPrice: sig.entryPrice,
+        stopLoss: sig.originalStopLoss ?? sig.stopLoss,
+        hitPrice: resolvedHitPrice,
         leverage: sig.recommendedLeverage,
-        candles,
-      });
+        maxFavorableExcursionPct: sig.maxFavorableExcursionPct ?? 0,
+        entryAt: sig.createdAt,
+        hitAt: resolvedHitAt,
+        summary:
+          String(pyReport?.summary || '') ||
+          `${sig.symbol} ${sig.direction} ${mode} Hit @ $${formatPrice(resolvedHitPrice)} (MFE +${(sig.maxFavorableExcursionPct ?? 0).toFixed(2)}%)`,
+        verdictCount: auditItems.length,
+        warnedCount,
+        faultyCount,
+        report: pyReport,
+        createdAt: Date.now(),
+      };
+      this.postMortems.set(pmId, record);
+      if (this.postMortems.size > 100) {
+        const sorted = this.getPostMortems().slice(0, 100);
+        this.postMortems = new Map(sorted.map((r) => [r.id, r]));
+      }
+      this.persistState();
     } catch {
       // Non-fatal background learning update
     }
@@ -1463,7 +1836,10 @@ export class Server247ScannerWorker {
     for (let i = 0; i < safeInputs.length; i += BATCH) {
       const chunk = safeInputs.slice(i, i + BATCH);
       const chunkRes = await Promise.all(
-        chunk.map((item) => evaluateSignalAgainstLiveMarket(item))
+        chunk.map((item) => {
+          const sym = String(item.symbol || '').toUpperCase();
+          return evaluateSignalAgainstLiveMarket(item, this.wsLivePrices.get(sym) ?? null);
+        })
       );
       results.push(...chunkRes);
     }
@@ -1480,8 +1856,8 @@ export class Server247ScannerWorker {
       telegramStatus:
         process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID
           ? 'CONNECTED & AUTO-BROADCASTING'
-          : 'STANDBY (CONFIGURED IN APP / GITHUB SECRETS)',
-      exchangeConnectivity: this.exchangeConnectivity,
+          : 'STANDBY (CONFIGURED IN APP / SERVER ENV)',
+      exchangeConnectivity: this.wsConnected ? 'BINANCE FUTURES WS & BYBIT V5 LIVE 24/7' : this.exchangeConnectivity,
       isScanning: this.isScanning,
       scansCompleted: this.scansCompleted,
       pairsAnalyzed: this.pairsAnalyzed,
@@ -1498,6 +1874,8 @@ export class Server247ScannerWorker {
       lastBroadcastTimestamp: this.lastBroadcastTimestamp,
       workerPid: process.pid,
       retryQueueSize,
+      wsConnected: this.wsConnected,
+      lastWsTickAt: this.lastWsTickAt,
     };
   }
 
@@ -1516,8 +1894,10 @@ export class Server247ScannerWorker {
         return { scanned: 0, newSignals: 0 };
       }
 
-      this.exchangeConnectivity = `${pairs[0].source.toUpperCase()} LIVE 24/7`;
-      const livePriceMap = new Map(pairs.map((p) => [p.symbol, p.lastPrice]));
+      this.exchangeConnectivity = this.wsConnected
+        ? `${pairs[0].source.toUpperCase()} + WS LIVE 24/7`
+        : `${pairs[0].source.toUpperCase()} LIVE 24/7`;
+      const livePriceMap = new Map(pairs.map((p) => [p.symbol, this.wsLivePrices.get(p.symbol) ?? p.lastPrice]));
 
       // 1. Update live TP1 (+10% ROI) / SL hit status on ALL open server-tracked signals (including candle-wick check)
       await this.monitorActiveSignals(livePriceMap);
@@ -1661,14 +2041,6 @@ export class Server247ScannerWorker {
               }
 
               const isLong = p.direction === 'LONG';
-              const minSlDist = Math.max(1.45 * p.atr14, entryPrice * 0.009);
-              const cappedSlDist = Math.min(entryPrice * (MAX_SL_DISTANCE_PCT / 100), minSlDist);
-              const rawSl = isLong ? entryPrice - cappedSlDist : entryPrice + cappedSlDist;
-              const stopLoss = roundPrice(Math.max(0.00001, rawSl));
-              const slDistancePct = Math.max(0.5, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
-
-              // Reject wide/wild SL distances (>2.6%)
-              if (slDistancePct > MAX_SL_DISTANCE_PCT) continue;
 
               // Free Binance Futures Derivatives Flow & Basis Backwardation Guard
               const flowGuard = await fetchFreeBinanceFlowGuard(pair.symbol);
@@ -1689,8 +2061,48 @@ export class Server247ScannerWorker {
                 continue;
               }
 
-              // Forward raw OHLCV + orderflow to Python FastAPI Quant/ML microservice (/analyze)
+              // Strict, Non-Bypassable 3-Tier Validation Funnel Across ALL 39 Indicators
               const primaryCandles = item.tf === '1H' ? c1h : c15;
+              const funnel = evaluateThreeTierFunnel({
+                symbol: pair.symbol,
+                timeframe: item.tf.toLowerCase(),
+                candles: primaryCandles,
+                btcCandles: pair.symbol !== 'BTCUSDT' && cachedBtc15.length >= 40 ? cachedBtc15 : undefined,
+                orderflow: {
+                  basisPct: flowGuard.basisPct,
+                  fundingRatePct: flowGuard.fundingRatePct,
+                },
+                directionHint: p.direction,
+              });
+              if (!funnel.qualified || funnel.selectedEval.verdict === 'WAIT_PULLBACK / BLOCKED') {
+                if (funnel.selectedEval.tier2.vetoes.length > 0 || funnel.selectedEval.tier1.blocks.length > 0) {
+                  console.log(
+                    `[3-Tier Funnel] ${pair.symbol} ${item.tf} ${p.direction} -> WAIT_PULLBACK / BLOCKED (${funnel.score}/${funnel.minRequiredScore}): ${funnel.selectedEval.blockReasons.slice(0, 2).join(' | ')}`
+                  );
+                }
+                continue;
+              }
+
+              // Structural SL: min(OB/FVG Low, Swing Low) - 0.5*ATR14 for LONG (mirrored for SHORT), capped at MAX_SL_DISTANCE_PCT
+              const fallbackSlDist = Math.min(
+                entryPrice * (MAX_SL_DISTANCE_PCT / 100),
+                Math.max(1.45 * p.atr14, entryPrice * 0.009)
+              );
+              let rawSl = isLong ? entryPrice - fallbackSlDist : entryPrice + fallbackSlDist;
+              const structSl = funnel.selectedEval.structuralStopLoss;
+              if (Number.isFinite(structSl) && structSl > 0) {
+                const structDist = isLong ? entryPrice - structSl : structSl - entryPrice;
+                if (structDist >= entryPrice * 0.005 && structDist <= entryPrice * (MAX_SL_DISTANCE_PCT / 100)) {
+                  rawSl = structSl;
+                }
+              }
+              const stopLoss = roundPrice(Math.max(0.00001, rawSl));
+              const slDistancePct = Math.max(0.5, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
+
+              // Reject wide/wild SL distances (>2.6%)
+              if (slDistancePct > MAX_SL_DISTANCE_PCT) continue;
+
+              // Forward raw OHLCV + orderflow to Python FastAPI Quant/ML microservice (/analyze)
               const pyQuant = await callPythonAnalyze({
                 symbol: pair.symbol,
                 timeframe: item.tf.toLowerCase(),
@@ -1699,9 +2111,12 @@ export class Server247ScannerWorker {
                 btc_candles: pair.symbol !== 'BTCUSDT' && cachedBtc15.length >= 40 ? cachedBtc15 : undefined,
                 orderflow: flowGuard,
               });
-              let resolvedConfidence = p.confidence;
+              let resolvedConfidence = Math.round(0.55 * p.confidence + 0.45 * funnel.score);
               let pyTelemetryTag = '';
               if (pyQuant) {
+                if (pyQuant.threeTierFunnel && !pyQuant.threeTierFunnel.qualified) {
+                  continue;
+                }
                 const criticalVetoes: Array<{ id: string }> = Array.isArray(pyQuant.vetoes) ? pyQuant.vetoes : [];
                 const blockedCritical = criticalVetoes.some(
                   (v) =>
@@ -1712,7 +2127,7 @@ export class Server247ScannerWorker {
                 );
                 if (blockedCritical) continue;
 
-                // Rule 1 (Python 18-Indicator Audit): Block if Supertrend OR BTC Guard warns against trade OR >=3 items warn against trade
+                // Rule 1 (Python Indicator Audit): Block if Supertrend OR BTC Guard warns against trade OR >=3 items warn against trade
                 const pyItems: Array<{ id?: string; signal?: string }> = Array.isArray(pyQuant.items) ? pyQuant.items : [];
                 const opposingSig = isLong ? 'BEARISH' : 'BULLISH';
                 const pyWarned = pyItems.filter(
@@ -1733,7 +2148,7 @@ export class Server247ScannerWorker {
                 }
 
                 if (typeof pyQuant.confidence === 'number') {
-                  resolvedConfidence = Math.round(0.45 * p.confidence + 0.55 * pyQuant.confidence);
+                  resolvedConfidence = Math.round(0.35 * p.confidence + 0.35 * funnel.score + 0.30 * pyQuant.confidence);
                 }
                 const mtfBadge = pyQuant.quantMetrics?.mtfEnsemble?.badge;
                 const chandBadge = pyQuant.quantMetrics?.chandelier?.badge;
@@ -1742,8 +2157,11 @@ export class Server247ScannerWorker {
                 }
               }
 
-              // High-WR leverage calibration (~11% risk at protected structural SL -> fast TP1 +10% ROI & Breakeven lock)
-              const leverage = Math.min(20, Math.max(4, Math.round(11 / slDistancePct)));
+              // High-WR leverage calibration (~11% risk at protected structural SL, scaled by Sharpe regime factor)
+              const leverage = Math.min(
+                20,
+                Math.max(3, Math.round((11 / slDistancePct) * funnel.selectedEval.leverageScaleFactor))
+              );
               const tp1DistPct = 10 / leverage;
               const tp1 = roundPrice(
                 isLong
@@ -1771,6 +2189,8 @@ export class Server247ScannerWorker {
               const nowMs = Date.now();
               const bucket60m = Math.floor(nowMs / (60 * 60 * 1000));
               const id = `srv_${pair.symbol}_${item.tf}_${p.direction}_${bucket60m}`;
+              const gs = funnel.selectedEval.groupScores;
+              console.log(`[3-Tier Funnel PASS] ${pair.symbol} ${item.tf} ${funnel.verdict} (${funnel.score}/100): ${funnel.funnelLogs.join(' || ')}`);
 
               const sig: ServerDiscoveredSignal = {
                 id,
@@ -1794,7 +2214,8 @@ export class Server247ScannerWorker {
                 telegramStatus: 'PENDING',
                 source: 'AUTO_SCANNER',
                 timeframe: item.tf,
-                smcReason: `${tier === 'SNIPER' ? 'Sniper MTF+BTC' : 'High-Prob MTF'} (${p.passedCount}/6 • RSI ${p.rsi14.toFixed(1)} • ADX ${p.adx14.toFixed(1)} • Vol ${p.volumeRatio.toFixed(2)}x • R:R ${rrRatio}${pyTelemetryTag})`,
+                slBasisLabel: `Structural OB/Swing - 0.5*ATR14`,
+                smcReason: `${tier === 'SNIPER' ? 'Sniper 3-Tier' : 'High-Prob 3-Tier'} (${funnel.score}/100 • A${gs.groupA}/B${gs.groupB}/C${gs.groupC}/D${gs.groupD} • RSI ${p.rsi14.toFixed(1)} • ADX ${p.adx14.toFixed(1)} • Vol ${p.volumeRatio.toFixed(2)}x • R:R ${rrRatio}${pyTelemetryTag})`,
                 formattedDhakaTime: formatDhakaTime(nowMs),
                 createdAt: nowMs,
                 updatedAt: nowMs,

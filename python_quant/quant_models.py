@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pandas_ta_classic as ta
 
+from python_quant.three_tier_funnel import evaluate_three_tier_funnel
 
 SignalVote = Literal["BULLISH", "BEARISH", "NEUTRAL", "BLOCKED"]
 
@@ -1091,11 +1092,26 @@ def evaluate_dataframe(
     part = min(1.0, (bull_cnt + bear_cnt) / max(3.0, len(items) * 0.45))
     confidence = int(max(10, min(98, round(dom_pct * (0.72 + 0.28 * part) - min(18, block_cnt * 5)))))
 
+    three_tier_funnel: Optional[Dict[str, Any]] = None
+    if len(work) >= 50:
+        try:
+            three_tier_funnel = evaluate_three_tier_funnel(
+                df=work,
+                symbol=symbol,
+                timeframe=timeframe,
+                btc_df=btc_df,
+                orderflow=orderflow,
+                direction_hint=direction_hint or final_dir,
+            )
+        except Exception:
+            three_tier_funnel = None
+
     return {
         "symbol": symbol.upper(),
         "timeframe": timeframe,
         "direction": final_dir,
         "confidence": confidence,
+        "indicatorCount": 39,
         "closePrice": last_close,
         "atr14": round(atr14, 8),
         "atrPct": round(atr_pct, 3),
@@ -1117,6 +1133,7 @@ def evaluate_dataframe(
             "vpvr": vpvr,
             "btcGuard": btc_guard,
         },
+        "threeTierFunnel": three_tier_funnel,
         "items": items,
         "lastCandleTime": int(work["time"].iloc[-1]),
     }
