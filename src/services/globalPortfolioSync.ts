@@ -1,6 +1,7 @@
 import {
   doc,
   getDoc,
+  getDocFromServer,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -9,6 +10,7 @@ import {
 import {
   auth,
   db,
+  formatFirestoreError,
   handleFirestoreError,
   OperationType,
 } from './firebaseClient';
@@ -26,22 +28,63 @@ export interface PortfolioPriceLookupOptions {
   discoveredPriceMap?: Record<string, number>;
 }
 
+export interface BstDateInfo {
+  dateKey: string;
+  year: number;
+  month: number;
+  day: number;
+  weekday: number;
+  hour: number;
+  minute: number;
+  formattedTime: string;
+}
+
 export interface TodayPortfolioClassification {
   bucket: TodayPortfolioBucket;
   roiPct: number;
+  displayRoiPct: number;
   peakRoiPct: number;
   tp10Hit: boolean;
   slHit: boolean;
   isClosedLoss: boolean;
+  isBreakeven: boolean;
+  highestTpLevel: number;
+  outcomeLabel: string;
+  sparklinePath: string;
   livePrice: number;
 }
 
 export interface TodayPortfolioPartition {
+  dateKey: string;
   todaySignals: CentralSignalRecord[];
   gainers10: CentralSignalRecord[];
   lossCoins: CentralSignalRecord[];
   pendingCoins: CentralSignalRecord[];
   classifications: Record<string, TodayPortfolioClassification>;
+}
+
+export interface DailySignalPartitionAndStats {
+  dateKey: string;
+  signals: CentralSignalRecord[];
+  gainers10: CentralSignalRecord[];
+  lossCoins: CentralSignalRecord[];
+  pendingCoins: CentralSignalRecord[];
+  total: number;
+  wins: number;
+  losses: number;
+  pending: number;
+  winRatePct: number;
+  avgRoiPct: number;
+}
+
+export interface GroupedBstSignalsResult {
+  byDate: Record<string, DailySignalPartitionAndStats>;
+  classifications: Record<string, TodayPortfolioClassification>;
+  evaluated: Array<{
+    sig: CentralSignalRecord;
+    info: TodayPortfolioClassification;
+    bst: BstDateInfo;
+  }>;
 }
 
 export interface CanonicalPortfolioMetrics {
@@ -66,30 +109,109 @@ export interface GlobalPortfolioSummaryDoc extends CanonicalPortfolioMetrics {
 }
 
 /**
+ * Formats a `YYYY-MM-DD` BST date key from year, 0-indexed month, and 1-indexed day.
+ */
+export function formatBstDateKey(year: number, monthZeroIdx: number, day: number): string {
+  return `${year}-${String(monthZeroIdx + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Converts a UTC epoch timestamp (ms) into canonical Asia/Dhaka (BST, UTC+6, no DST) calendar components.
+ * Ensures Home, Portfolio, and History Calendar always evaluate dates identically on every device timezone.
+ */
+export function getBstDateInfo(tsMs: number): BstDateInfo {
+  const safeMs = Number.isFinite(tsMs) ? tsMs : Date.now();
+  const bstDate = new Date(safeMs + BST_OFFSET_MS);
+  const year = bstDate.getUTCFullYear();
+  const month = bstDate.getUTCMonth();
+  const day = bstDate.getUTCDate();
+  const weekday = bstDate.getUTCDay();
+  const hour = bstDate.getUTCHours();
+  const minute = bstDate.getUTCMinutes();
+  const dateKey = formatBstDateKey(year, month, day);
+  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+  const amPm = hour >= 12 ? 'PM' : 'AM';
+  const formattedTime = `${String(hour12).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${amPm}`;
+
+  return {
+    dateKey,
+    year,
+    month,
+    day,
+    weekday,
+    hour,
+    minute,
+    formattedTime,
+  };
+}
+
+/**
+ * Returns timezone-independent calendar layout info for a given BST year & 0-indexed month.
+ */
+export function getBstMonthInfo(
+  year: number,
+  monthZeroIdx: number
+): { daysInMonth: number; firstDayOfWeek: number } {
+  const normalizedDate = new Date(Date.UTC(year, monthZeroIdx, 1));
+  const normYear = normalizedDate.getUTCFullYear();
+  const normMonth = normalizedDate.getUTCMonth();
+  const firstDayOfWeek = normalizedDate.getUTCDay();
+  const daysInMonth = new Date(Date.UTC(normYear, normMonth + 1, 0)).getUTCDate();
+  return { daysInMonth, firstDayOfWeek };
+}
+
+/**
  * Returns the canonical Bangladesh Standard Time (Asia/Dhaka, UTC+6, no DST)
- * trading day key (`YYYY-MM-DD`) and exact UTC epoch start timestamp.
- * Guarantees Web Preview and Android APK always share the exact same "Today" window
- * regardless of device timezone.
+ * trading day key (`YYYY-MM-DD`) and exact UTC epoch start/end timestamps.
+ * Guarantees Web Preview, Published Web App, History Calendar, and Android APK always share
+ * the exact same "Today" window regardless of device timezone.
  */
 export function getCanonicalBstDayBounds(nowMs: number = Date.now()): {
   dateKey: string;
   dayStartMs: number;
+  dayEndMs: number;
 } {
   const bstDate = new Date(nowMs + BST_OFFSET_MS);
   const year = bstDate.getUTCFullYear();
   const month = bstDate.getUTCMonth();
   const day = bstDate.getUTCDate();
-  const dateKey = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const dateKey = formatBstDateKey(year, month, day);
   const dayStartMs = Date.UTC(year, month, day) - BST_OFFSET_MS;
-  return { dateKey, dayStartMs };
+  const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+  return { dateKey, dayStartMs, dayEndMs };
+}
+
+function normalizeStatusToken(rawStatus: unknown): string {
+  return String(rawStatus ?? 'ACTIVE')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+}
+
+export function isOpenActiveSignalStatus(
+  rawStatus: unknown,
+  slTrailedToBreakeven: boolean = false
+): boolean {
+  const s = normalizeStatusToken(rawStatus);
+  return (
+    s === 'ACTIVE' ||
+    s === 'PENDING' ||
+    s === 'OPEN' ||
+    s === 'RUNNING' ||
+    s === 'IN PROGRESS' ||
+    s === 'LIVE' ||
+    s === 'QUALIFIED' ||
+    s === 'GENERATED' ||
+    (s === 'COMPLETED' && slTrailedToBreakeven)
+  );
 }
 
 /**
  * Classifies a signal into one of 3 strictly mutually exclusive buckets:
- * 1. WIN_10  (10%+ ROI): Reached >= +10% ROI via TP level >= 10% ROI or peak/closed/live ROI >= 10%.
- * 2. LOSS    (Loss Coins): Strictly hit SL or closed/stopped out without reaching +10% ROI.
- *    Active/open/running signals with floating drawdown that have NOT hit SL stay in PENDING.
- * 3. PENDING (Active / Running): Neither reached +10% ROI nor hit SL / closed out.
+ * 1. WIN_10  (10%+ ROI / Win): Reached >= +10% ROI via TP level >= 10% ROI or peak/closed/live ROI >= 10%.
+ * 2. LOSS    (Loss Coins): Strictly hit SL or closed/stopped out with a real negative loss without reaching +10% ROI.
+ *    Active/open/running signals (including BE active) that have NOT hit SL stay in PENDING.
+ * 3. PENDING (Active / Running): Neither reached +10% ROI nor hit SL / closed loss.
  */
 export function classifyTodayPortfolioSignal(
   sig: CentralSignalRecord,
@@ -99,7 +221,7 @@ export function classifyTodayPortfolioSignal(
   const entry = Number(sig.entryPrice || sig.entry || 0);
   const stopLoss = Number(sig.stopLoss || 0);
   const originalStopLoss = Number(sig.originalStopLoss || 0);
-  const isLong = sig.direction === 'LONG';
+  const isLong = String(sig.direction || 'LONG').toUpperCase() !== 'SHORT';
   const leverage = Math.max(1, Number(sig.recommendedLeverage || 10));
 
   const livePrice = Number(
@@ -109,14 +231,15 @@ export function classifyTodayPortfolioSignal(
       entry
   );
 
-  const status = String(sig.signalStatus || 'ACTIVE').toUpperCase().trim();
+  const rawStatusField = (sig as unknown as { status?: unknown }).status;
+  const status = normalizeStatusToken(sig.signalStatus || rawStatusField || 'ACTIVE');
   const isBreakevenActive =
     Boolean(sig.slTrailedToBreakeven) ||
     /breakeven|BE\s*✓/i.test(String(sig.slBasisLabel || ''));
 
   const isExplicitSlStatus =
-    status === 'SL HIT' || status === 'SL_HIT' || status === 'LOSS';
-  const isExplicitTpHit = status === 'TP HIT' || status === 'TP_HIT';
+    status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
+  const isExplicitTpHit = status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON';
   const isExplicitClosedStatus =
     status === 'CLOSED' ||
     status === 'COMPLETED' ||
@@ -161,9 +284,32 @@ export function classifyTodayPortfolioSignal(
       ? sig.maxFavorableExcursionPct * leverage
       : 0;
 
+  const tpTargets = Array.isArray(sig.tpTargets) ? sig.tpTargets : [];
+  const hitTps = tpTargets.filter((t) => Boolean(t && t.hit));
+  const highestTpLevel = hitTps.reduce((max, t, idx) => {
+    const lvl = Number(t.level) || idx + 1;
+    return lvl > max ? lvl : max;
+  }, 0);
+
+  let highestHitTpRoiPct = 0;
+  for (let idx = 0; idx < tpTargets.length; idx++) {
+    const t = tpTargets[idx];
+    if (!t || !t.hit) continue;
+    const tPrice = Number(t.price || 0);
+    const tRoi =
+      typeof t.leveragedRoiPct === 'number' && Number.isFinite(t.leveragedRoiPct)
+        ? t.leveragedRoiPct
+        : entry > 0 && tPrice > 0
+        ? (Math.abs(tPrice - entry) / entry) * leverage * 100
+        : idx === 0
+        ? 10
+        : 0;
+    if (tRoi > highestHitTpRoiPct) highestHitTpRoiPct = tRoi;
+  }
+
   const tp10Hit =
     isExplicitTpHit ||
-    (sig.tpTargets || []).some((t, idx) => {
+    tpTargets.some((t, idx) => {
       if (!t || !t.hit) return false;
       const tPrice = Number(t.price || 0);
       const tRoi =
@@ -193,13 +339,28 @@ export function classifyTodayPortfolioSignal(
   const reached10Pct = tp10Hit || peakRoiPct >= 10;
 
   if (reached10Pct) {
+    const winDisplayRoiPct = tp10Hit
+      ? Math.max(liveRoiPct, highestHitTpRoiPct, 10)
+      : Math.max(liveRoiPct, peakRoiPct);
+    const outcomeLabel =
+      highestTpLevel > 0
+        ? `TP${highestTpLevel} HIT (Win)`
+        : tp10Hit
+        ? 'TP HIT (Win)'
+        : '10%+ ROI (Win)';
+
     return {
       bucket: 'WIN_10',
       roiPct: liveRoiPct,
+      displayRoiPct: Number(winDisplayRoiPct.toFixed(1)),
       peakRoiPct,
       tp10Hit,
       slHit: false,
       isClosedLoss: false,
+      isBreakeven: isBreakevenActive,
+      highestTpLevel,
+      outcomeLabel,
+      sparklinePath: 'M 0 26 L 20 20 L 40 15 L 60 9 L 80 4',
       livePrice,
     };
   }
@@ -219,49 +380,60 @@ export function classifyTodayPortfolioSignal(
     return {
       bucket: 'LOSS',
       roiPct,
+      displayRoiPct: Number(roiPct.toFixed(1)),
       peakRoiPct,
       tp10Hit: false,
       slHit,
       isClosedLoss: true,
+      isBreakeven: false,
+      highestTpLevel: 0,
+      outcomeLabel: slHit ? 'SL HIT (Loss)' : 'CLOSED (Loss)',
+      sparklinePath: 'M 0 10 L 18 14 L 36 11 L 56 22 L 80 27',
       livePrice,
     };
   }
 
+  const pendingOutcomeLabel = isBreakevenActive
+    ? 'ACTIVE (SL BE ✓)'
+    : status === 'EXPIRED'
+    ? 'EXPIRED (Pending)'
+    : status === 'REJECTED'
+    ? 'FILTERED (Pending)'
+    : 'PENDING';
+
   return {
     bucket: 'PENDING',
     roiPct: liveRoiPct,
+    displayRoiPct: Number(liveRoiPct.toFixed(1)),
     peakRoiPct,
     tp10Hit: false,
     slHit: false,
     isClosedLoss: false,
+    isBreakeven: isBreakevenActive,
+    highestTpLevel: 0,
+    outcomeLabel: pendingOutcomeLabel,
+    sparklinePath: isBreakevenActive
+      ? 'M 0 18 L 20 12 L 42 15 L 62 16 L 80 16'
+      : liveRoiPct >= 0
+      ? 'M 0 26 L 20 20 L 40 15 L 60 9 L 80 4'
+      : 'M 0 12 L 22 15 L 44 18 L 62 20 L 80 22',
     livePrice,
   };
 }
 
-/**
- * Partitions Today's signals (BST UTC+6) into the 3 mutually exclusive buckets so
- * Home Summary cards and Portfolio filter tabs always produce identical counts:
- * gainers10.length + lossCoins.length + pendingCoins.length === todaySignals.length.
- */
-export function partitionTodayPortfolioSignals(
-  signals: CentralSignalRecord[],
-  opts: PortfolioPriceLookupOptions = {},
-  nowMs: number = Date.now()
-): TodayPortfolioPartition {
-  const { dayStartMs } = getCanonicalBstDayBounds(nowMs);
-  const todaySignals: CentralSignalRecord[] = [];
+function finalizeDailyStats(
+  dateKey: string,
+  items: Array<{ sig: CentralSignalRecord; info: TodayPortfolioClassification }>
+): DailySignalPartitionAndStats {
+  const signals: CentralSignalRecord[] = [];
   const gainers10: CentralSignalRecord[] = [];
   const lossCoins: CentralSignalRecord[] = [];
   const pendingCoins: CentralSignalRecord[] = [];
-  const classifications: Record<string, TodayPortfolioClassification> = {};
+  let roiSum = 0;
 
-  for (const sig of signals || []) {
-    const info = classifyTodayPortfolioSignal(sig, opts);
-    classifications[sig.id] = info;
-
-    if ((sig.createdAt || 0) < dayStartMs) continue;
-    todaySignals.push(sig);
-
+  for (const { sig, info } of items) {
+    signals.push(sig);
+    roiSum += info.displayRoiPct;
     if (info.bucket === 'WIN_10') {
       gainers10.push(sig);
     } else if (info.bucket === 'LOSS') {
@@ -271,18 +443,128 @@ export function partitionTodayPortfolioSignals(
     }
   }
 
+  const total = signals.length;
+  const wins = gainers10.length;
+  const losses = lossCoins.length;
+  const pending = pendingCoins.length;
+  const resolved = wins + losses;
+  const winRatePct = resolved > 0 ? Number(((wins / resolved) * 100).toFixed(1)) : 0;
+  const avgRoiPct = total > 0 ? Number((roiSum / total).toFixed(1)) : 0;
+
   return {
-    todaySignals,
+    dateKey,
+    signals,
     gainers10,
     lossCoins,
     pendingCoins,
+    total,
+    wins,
+    losses,
+    pending,
+    winRatePct,
+    avgRoiPct,
+  };
+}
+
+/**
+ * Single Source of Truth grouping ALL signals strictly by their creation date (`sig.createdAt`)
+ * in Asia/Dhaka (BST, UTC+6) using identical `classifyTodayPortfolioSignal` buckets:
+ * Guarantee: `total === wins + losses + pending` for every single calendar day and for Home "Today".
+ */
+export function groupSignalsByBstDate(
+  signals: CentralSignalRecord[],
+  opts: PortfolioPriceLookupOptions = {}
+): GroupedBstSignalsResult {
+  const classifications: Record<string, TodayPortfolioClassification> = {};
+  const evaluated: GroupedBstSignalsResult['evaluated'] = [];
+  const groupedItems: Record<
+    string,
+    Array<{ sig: CentralSignalRecord; info: TodayPortfolioClassification }>
+  > = {};
+
+  for (const sig of signals || []) {
+    const info = classifyTodayPortfolioSignal(sig, opts);
+    classifications[sig.id] = info;
+
+    const createdAtMs = Number(sig.createdAt) || 0;
+    if (createdAtMs <= 0) {
+      continue;
+    }
+
+    const bst = getBstDateInfo(createdAtMs);
+    evaluated.push({ sig, info, bst });
+    if (!groupedItems[bst.dateKey]) {
+      groupedItems[bst.dateKey] = [];
+    }
+    groupedItems[bst.dateKey].push({ sig, info });
+  }
+
+  const byDate: Record<string, DailySignalPartitionAndStats> = {};
+  for (const [dateKey, items] of Object.entries(groupedItems)) {
+    byDate[dateKey] = finalizeDailyStats(dateKey, items);
+  }
+
+  return {
+    byDate,
+    classifications,
+    evaluated,
+  };
+}
+
+/**
+ * Computes daily stats (`total`, `wins` / 10%+ ROI, `losses`, `pending`, `winRatePct`, `avgRoiPct`)
+ * for a specific BST date key (defaults to Today in Asia/Dhaka UTC+6).
+ */
+export function computeBstDatePartitionAndStats(
+  signals: CentralSignalRecord[],
+  opts: PortfolioPriceLookupOptions = {},
+  targetDateKey?: string,
+  nowMs: number = Date.now()
+): {
+  stats: DailySignalPartitionAndStats;
+  classifications: Record<string, TodayPortfolioClassification>;
+} {
+  const dateKey = targetDateKey || getCanonicalBstDayBounds(nowMs).dateKey;
+  const grouped = groupSignalsByBstDate(signals, opts);
+  const stats = grouped.byDate[dateKey] || finalizeDailyStats(dateKey, []);
+  return {
+    stats,
+    classifications: grouped.classifications,
+  };
+}
+
+/**
+ * Partitions Today's signals strictly by `sig.createdAt` in Asia/Dhaka (BST UTC+6) into the
+ * 3 mutually exclusive buckets so Home Summary cards, Portfolio filter tabs, and History Calendar Today
+ * always produce 100% identical numbers without mixing previous days' open trades:
+ * gainers10.length + lossCoins.length + pendingCoins.length === todaySignals.length.
+ */
+export function partitionTodayPortfolioSignals(
+  signals: CentralSignalRecord[],
+  opts: PortfolioPriceLookupOptions = {},
+  nowMs: number = Date.now()
+): TodayPortfolioPartition {
+  const { dateKey } = getCanonicalBstDayBounds(nowMs);
+  const { stats, classifications } = computeBstDatePartitionAndStats(
+    signals,
+    opts,
+    dateKey,
+    nowMs
+  );
+
+  return {
+    dateKey: stats.dateKey,
+    todaySignals: stats.signals,
+    gainers10: stats.gainers10,
+    lossCoins: stats.lossCoins,
+    pendingCoins: stats.pendingCoins,
     classifications,
   };
 }
 
 /**
  * Computes canonical Portfolio Summary metrics (Total Coins, 10%+ ROI, Loss Coins, Pending,
- * Win Rate, Active/TP/SL totals) from the shared global Firestore signals snapshot.
+ * Win Rate, Active/TP/SL totals) from the exact same shared daily selector as History Calendar.
  */
 export function computeCanonicalPortfolioSummary(
   signals: CentralSignalRecord[],
@@ -299,11 +581,13 @@ export function computeCanonicalPortfolioSummary(
   );
 
   const tpHitCount = allSignals.filter(
-    (s) => s.signalStatus === 'TP HIT' || Boolean(s.tpTargets?.[0]?.hit)
+    (s) => partition.classifications[s.id]?.bucket === 'WIN_10'
   ).length;
-  const slHitCount = allSignals.filter((s) => Boolean(partition.classifications[s.id]?.slHit)).length;
+  const slHitCount = allSignals.filter(
+    (s) => partition.classifications[s.id]?.bucket === 'LOSS'
+  ).length;
   const activeSignalsCount = allSignals.filter(
-    (s) => s.signalStatus === 'ACTIVE' || (s.signalStatus === 'COMPLETED' && Boolean(s.slTrailedToBreakeven))
+    (s) => partition.classifications[s.id]?.bucket === 'PENDING'
   ).length;
   const resolvedCount = tpHitCount + slHitCount;
   const winRatePct =
@@ -323,56 +607,103 @@ export function computeCanonicalPortfolioSummary(
   };
 }
 
+function mapGlobalPortfolioDoc(
+  data: Record<string, unknown>,
+  fromCache: boolean
+): GlobalPortfolioSummaryDoc {
+  const rawUpdatedAt = data.updatedAt as { toMillis?: () => number } | undefined;
+  const totalCoins = Math.max(0, Number(data.totalCoins) || 0);
+  const gainers10Count = Math.min(totalCoins, Math.max(0, Number(data.gainers10Count) || 0));
+  const lossCount = Math.min(
+    Math.max(0, totalCoins - gainers10Count),
+    Math.max(0, Number(data.lossCount) || 0)
+  );
+  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount);
+
+  return {
+    id: typeof data.id === 'string' ? data.id : GLOBAL_PORTFOLIO_DOC_ID,
+    dateKey: typeof data.dateKey === 'string' ? data.dateKey : getCanonicalBstDayBounds().dateKey,
+    totalCoins,
+    gainers10Count,
+    lossCount,
+    pendingCount,
+    totalSignalsAllTime: Math.max(0, Number(data.totalSignalsAllTime) || 0),
+    activeSignalsCount: Math.max(0, Number(data.activeSignalsCount) || 0),
+    tpHitCount: Math.max(0, Number(data.tpHitCount) || 0),
+    slHitCount: Math.max(0, Number(data.slHitCount) || 0),
+    winRatePct: Math.min(100, Math.max(0, Number(data.winRatePct) || 0)),
+    sharedFeed: data.sharedFeed !== false,
+    ownerId: typeof data.ownerId === 'string' ? data.ownerId : 'cloud-scanner',
+    updatedAtMs:
+      typeof rawUpdatedAt?.toMillis === 'function' ? rawUpdatedAt.toMillis() : Date.now(),
+    fromCache,
+  };
+}
+
 /**
  * Subscribes directly to the shared global Firestore document `/global_portfolio/summary`
- * via real-time `onSnapshot`. Never relies on localStorage or device-specific anonymous IDs.
+ * via immediate initial fetch + real-time `onSnapshot`. Never relies on localStorage.
  */
 export function subscribeGlobalPortfolioSummary(
-  onSummaryReceived: (summary: GlobalPortfolioSummaryDoc | null) => void
+  onSummaryReceived: (summary: GlobalPortfolioSummaryDoc | null) => void,
+  onError?: (err: { code: string; message: string; path: string }) => void
 ): () => void {
   const path = `${GLOBAL_PORTFOLIO_COLLECTION}/${GLOBAL_PORTFOLIO_DOC_ID}`;
   const summaryRef = doc(db, GLOBAL_PORTFOLIO_COLLECTION, GLOBAL_PORTFOLIO_DOC_ID);
+  let disposed = false;
 
-  return onSnapshot(
+  void (async () => {
+    try {
+      let snap;
+      try {
+        snap = await getDocFromServer(summaryRef);
+      } catch {
+        snap = await getDoc(summaryRef);
+      }
+      if (disposed) return;
+      if (!snap.exists()) {
+        onSummaryReceived(null);
+      } else {
+        onSummaryReceived(
+          mapGlobalPortfolioDoc(snap.data() as Record<string, unknown>, snap.metadata.fromCache)
+        );
+      }
+    } catch (error) {
+      const formatted = formatFirestoreError(error, OperationType.GET, `${path}:init`);
+      if (onError && !disposed) {
+        onError({ code: formatted.code, message: formatted.message, path });
+      }
+    }
+  })();
+
+  const unsubscribe = onSnapshot(
     summaryRef,
     (snap) => {
+      if (disposed) return;
       if (!snap.exists()) {
         onSummaryReceived(null);
         return;
       }
-      const data = snap.data() as Record<string, unknown>;
-      const rawUpdatedAt = data.updatedAt as { toMillis?: () => number } | undefined;
-      const totalCoins = Math.max(0, Number(data.totalCoins) || 0);
-      const gainers10Count = Math.min(totalCoins, Math.max(0, Number(data.gainers10Count) || 0));
-      const lossCount = Math.min(
-        Math.max(0, totalCoins - gainers10Count),
-        Math.max(0, Number(data.lossCount) || 0)
+      onSummaryReceived(
+        mapGlobalPortfolioDoc(snap.data() as Record<string, unknown>, snap.metadata.fromCache)
       );
-      const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount);
-
-      onSummaryReceived({
-        id: typeof data.id === 'string' ? data.id : GLOBAL_PORTFOLIO_DOC_ID,
-        dateKey: typeof data.dateKey === 'string' ? data.dateKey : getCanonicalBstDayBounds().dateKey,
-        totalCoins,
-        gainers10Count,
-        lossCount,
-        pendingCount,
-        totalSignalsAllTime: Math.max(0, Number(data.totalSignalsAllTime) || 0),
-        activeSignalsCount: Math.max(0, Number(data.activeSignalsCount) || 0),
-        tpHitCount: Math.max(0, Number(data.tpHitCount) || 0),
-        slHitCount: Math.max(0, Number(data.slHitCount) || 0),
-        winRatePct: Math.min(100, Math.max(0, Number(data.winRatePct) || 0)),
-        sharedFeed: data.sharedFeed !== false,
-        ownerId: typeof data.ownerId === 'string' ? data.ownerId : 'cloud-scanner',
-        updatedAtMs:
-          typeof rawUpdatedAt?.toMillis === 'function' ? rawUpdatedAt.toMillis() : Date.now(),
-        fromCache: snap.metadata.fromCache,
-      });
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, path);
+      const formatted = formatFirestoreError(error, OperationType.GET, path);
+      if (onError && !disposed) {
+        onError({ code: formatted.code, message: formatted.message, path });
+      }
     }
   );
+
+  return () => {
+    disposed = true;
+    try {
+      unsubscribe();
+    } catch {
+      // Ignore unsubscribe error
+    }
+  };
 }
 
 /**

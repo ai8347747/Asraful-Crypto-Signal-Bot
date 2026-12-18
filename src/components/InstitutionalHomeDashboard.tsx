@@ -56,6 +56,8 @@ export interface InstitutionalHomeDashboardProps {
   livePrices?: Record<string, number>;
   globalPortfolioSummary?: GlobalPortfolioSummaryDoc | null;
   workerHeartbeat?: WorkerHeartbeatSummary | null;
+  firestoreSyncStatus?: 'connecting' | 'synced' | 'error';
+  onRetryFirestoreSync?: () => void;
   onOpenPortfolioFilter?: (
     filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
   ) => void;
@@ -92,6 +94,8 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
   livePrices = EMPTY_LIVE_PRICES,
   globalPortfolioSummary = null,
   workerHeartbeat = null,
+  firestoreSyncStatus = 'synced',
+  onRetryFirestoreSync,
   onOpenPortfolioFilter,
   onInspectSymbol,
 }) => {
@@ -356,10 +360,26 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
                 24/7 Server Connecting...
               </span>
             )}
-            <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              Real-Time Synced
-            </span>
+            {firestoreSyncStatus === 'error' ? (
+              <button
+                type="button"
+                onClick={onRetryFirestoreSync}
+                className="px-2.5 py-0.5 rounded-full bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                Cloud Sync Error · Retry
+              </button>
+            ) : firestoreSyncStatus === 'connecting' ? (
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                Syncing Cloud...
+              </span>
+            ) : (
+              <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                Real-Time Synced
+              </span>
+            )}
           </div>
         </div>
 

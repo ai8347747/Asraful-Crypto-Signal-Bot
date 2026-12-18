@@ -255,6 +255,7 @@ import {
   subscribeBinanceAggTrades,
 } from './utils/orderflowFootprintEngine';
 import {
+  firebaseConfig,
   subscribeFirebaseAuth,
   signInWithGoogleForSync,
   signOutFirebase,
@@ -276,6 +277,8 @@ import {
 import {
   clearSignalsInFirestore,
   deleteSignalFromFirestore,
+  fetchFirestoreSignalsOnce,
+  FirestoreSyncFailure,
   flushPendingSignalSyncs,
   getPendingDeletedIds,
   getPendingSignalIds,
@@ -649,6 +652,8 @@ export default function App() {
   const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
   const [firebaseUserEmail, setFirebaseUserEmail] = useState<string | null>(null);
   const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean>(false);
+  const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
+  const [firestoreSyncError, setFirestoreSyncError] = useState<FirestoreSyncFailure | null>(null);
   const [pushEnabled, setPushEnabled] = useState<boolean>(() => getSavedPushPreferences().enabled);
   const [pushLoading, setPushLoading] = useState<boolean>(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
@@ -1337,99 +1342,159 @@ export default function App() {
     };
   }, [firebaseAuthReady, firebaseEmailVerified]);
 
-  // 1. Direct real-time `onSnapshot` subscription to the shared global Firestore `signals` collection
-  // Identical across Web Preview, Published Web App, and Android APK (no per-user/anonymous split, no localStorage fallback).
-  useEffect(() => {
-    const unsubscribe = subscribeFirestoreSignals(
-      false,
-      null,
-      ({ signals: cloudSignals, fromCache }) => {
-        const pendingDeletedIds = getPendingDeletedIds();
-        if (!fromCache) {
-          firestoreSyncedOnceRef.current = true;
+  const applyCloudSignalsSnapshot = useCallback(
+    (cloudSignals: CentralSignalRecord[], fromCache: boolean) => {
+      const pendingDeletedIds = getPendingDeletedIds();
+      const pendingUpsertIds = getPendingSignalIds();
+      if (!fromCache || cloudSignals.length > 0) {
+        firestoreSyncedOnceRef.current = true;
+      }
+
+      setSignalCenterRecords((prev) => {
+        const prevMap = new Map(prev.map((s) => [s.id, s]));
+        const cloudIdSet = new Set<string>();
+        const nextRecords: CentralSignalRecord[] = [];
+
+        for (const cloudSig of cloudSignals) {
+          if (pendingDeletedIds.has(cloudSig.id)) continue;
+          cloudIdSet.add(cloudSig.id);
+          const existing = prevMap.get(cloudSig.id);
+          const mergedTpTargets =
+            existing?.tpTargets && existing.tpTargets.length >= 8
+              ? existing.tpTargets.map((t, idx) =>
+                  idx === 0 && cloudSig.signalStatus === 'TP HIT' && !t.hit
+                    ? { ...t, hit: true }
+                    : t
+                )
+              : cloudSig.tpTargets;
+
+          // Preserve a resolved TP/SL state if local/server already confirmed a real exchange hit;
+          // keep BE-trailed COMPLETED signals ACTIVE until TP1 or real SL hits.
+          const rawCloudStatus =
+            cloudSig.signalStatus === 'COMPLETED' && Boolean(cloudSig.slTrailedToBreakeven)
+              ? 'ACTIVE'
+              : cloudSig.signalStatus;
+          const rawExistingStatus =
+            existing && existing.signalStatus === 'COMPLETED' && Boolean(existing.slTrailedToBreakeven)
+              ? 'ACTIVE'
+              : existing?.signalStatus;
+          const resolvedStatus =
+            rawCloudStatus === 'TP HIT' || rawCloudStatus === 'SL HIT'
+              ? rawCloudStatus
+              : existing && (rawExistingStatus === 'TP HIT' || rawExistingStatus === 'SL HIT')
+              ? rawExistingStatus
+              : rawCloudStatus;
+
+          const normalized = normalizeSignalRecord(
+            existing
+              ? {
+                  ...existing,
+                  ...cloudSig,
+                  signalStatus: resolvedStatus,
+                  tpTargets: mergedTpTargets,
+                  slTrailedToBreakeven:
+                    Boolean(cloudSig.slTrailedToBreakeven) || Boolean(existing.slTrailedToBreakeven),
+                  slHitAt: cloudSig.slHitAt ?? existing.slHitAt,
+                  slHitPrice: cloudSig.slHitPrice ?? existing.slHitPrice,
+                  sizing: existing.sizing ?? cloudSig.sizing,
+                  telemetry: existing.telemetry ?? cloudSig.telemetry,
+                }
+              : cloudSig
+          );
+          nextRecords.push(normalized);
         }
 
-        setSignalCenterRecords((prev) => {
-          const prevMap = new Map(prev.map((s) => [s.id, s]));
-          const cloudIdSet = new Set<string>();
-          const nextRecords: CentralSignalRecord[] = [];
-
-          for (const cloudSig of cloudSignals) {
-            if (pendingDeletedIds.has(cloudSig.id)) continue;
-            cloudIdSet.add(cloudSig.id);
-            const existing = prevMap.get(cloudSig.id);
-            const mergedTpTargets =
-              existing?.tpTargets && existing.tpTargets.length >= 8
-                ? existing.tpTargets.map((t, idx) =>
-                    idx === 0 && cloudSig.signalStatus === 'TP HIT' && !t.hit
-                      ? { ...t, hit: true }
-                      : t
-                  )
-                : cloudSig.tpTargets;
-
-            // Preserve a resolved TP/SL state if local/server already confirmed a real exchange hit;
-            // keep BE-trailed COMPLETED signals ACTIVE until TP1 or real SL hits.
-            const rawCloudStatus =
-              cloudSig.signalStatus === 'COMPLETED' && Boolean(cloudSig.slTrailedToBreakeven)
-                ? 'ACTIVE'
-                : cloudSig.signalStatus;
-            const rawExistingStatus =
-              existing && existing.signalStatus === 'COMPLETED' && Boolean(existing.slTrailedToBreakeven)
-                ? 'ACTIVE'
-                : existing?.signalStatus;
-            const resolvedStatus =
-              rawCloudStatus === 'TP HIT' || rawCloudStatus === 'SL HIT'
-                ? rawCloudStatus
-                : existing && (rawExistingStatus === 'TP HIT' || rawExistingStatus === 'SL HIT')
-                ? rawExistingStatus
-                : rawCloudStatus;
-
-            const normalized = normalizeSignalRecord(
-              existing
-                ? {
-                    ...existing,
-                    ...cloudSig,
-                    signalStatus: resolvedStatus,
-                    tpTargets: mergedTpTargets,
-                    slTrailedToBreakeven:
-                      Boolean(cloudSig.slTrailedToBreakeven) || Boolean(existing.slTrailedToBreakeven),
-                    slHitAt: cloudSig.slHitAt ?? existing.slHitAt,
-                    slHitPrice: cloudSig.slHitPrice ?? existing.slHitPrice,
-                    sizing: existing.sizing ?? cloudSig.sizing,
-                    telemetry: existing.telemetry ?? cloudSig.telemetry,
-                  }
-                : cloudSig
-            );
-            nextRecords.push(normalized);
+        // Preserve only unsynced pending local writes or live server-discovered signals not yet mirrored to Firestore
+        for (const localSig of prev) {
+          if (cloudIdSet.has(localSig.id) || pendingDeletedIds.has(localSig.id)) continue;
+          if (
+            pendingUpsertIds.has(localSig.id) ||
+            localSig.id.startsWith('srv_') ||
+            localSig.source === 'AUTO_SCANNER' ||
+            localSig.source === 'LIVE_SCANNER'
+          ) {
+            nextRecords.push(localSig);
           }
+        }
 
-          // Preserve live 24/7 server-discovered or locally generated signals not yet written to Firestore
-          for (const localSig of prev) {
-            if (cloudIdSet.has(localSig.id) || pendingDeletedIds.has(localSig.id)) continue;
-            if (localSig.id.startsWith('srv_') || localSig.source === 'AUTO_SCANNER' || localSig.source === 'LIVE_SCANNER') {
-              nextRecords.push(localSig);
-            }
-          }
+        const sorted = nextRecords
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, 500);
+        savePersistedSignals(sorted);
+        return sorted;
+      });
+    },
+    []
+  );
 
-          const sorted = nextRecords
-            .sort((a, b) => b.createdAt - a.createdAt)
-            .slice(0, 500);
-          savePersistedSignals(sorted);
-          return sorted;
-        });
+  const refreshFirestoreSignalsNow = useCallback(async () => {
+    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
+    setFirestoreSyncStatus('connecting');
+    try {
+      const snap = await fetchFirestoreSignalsOnce({
+        isAdminUser,
+        userEmail: firebaseUserEmail,
+      });
+      applyCloudSignalsSnapshot(snap.signals, snap.fromCache);
+      setFirestoreSyncError(null);
+      setFirestoreSyncStatus('synced');
+      return snap.signals.length;
+    } catch (err) {
+      const errCode =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || 'unknown')
+          : 'sync-error';
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error('[Firestore Manual Refresh Error]', err);
+      setFirestoreSyncStatus('error');
+      setFirestoreSyncError({
+        code: errCode,
+        message: errMsg,
+        path: 'signals',
+      });
+      return -1;
+    }
+  }, [applyCloudSignalsSnapshot, firebaseEmailVerified, firebaseUserEmail]);
+
+  // 1. Direct real-time `onSnapshot` + initial `getDocs` subscription to Firestore `signals` collection.
+  // Waits for Firebase Auth (`onAuthStateChanged`) readiness so admin/owner queries attach valid tokens immediately,
+  // while keeping public `sharedFeed == true` reads active for unauthenticated live viewers.
+  useEffect(() => {
+    if (!firebaseAuthReady) return;
+    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
+    setFirestoreSyncStatus('connecting');
+
+    const unsubscribe = subscribeFirestoreSignals(
+      isAdminUser,
+      firebaseUserEmail,
+      ({ signals: cloudSignals, fromCache }) => {
+        applyCloudSignalsSnapshot(cloudSignals, fromCache);
+        setFirestoreSyncError(null);
+        setFirestoreSyncStatus('synced');
+      },
+      (err) => {
+        setFirestoreSyncStatus('error');
+        setFirestoreSyncError(err);
       }
     );
     return unsubscribe;
-  }, []);
+  }, [firebaseAuthReady, firebaseEmailVerified, firebaseUserEmail, applyCloudSignalsSnapshot]);
 
   // 2. Direct real-time `onSnapshot` subscription to shared global Firestore `/global_portfolio/summary`
-  // Ensures Portfolio Summary, Total Coins, 10%+ ROI, and Loss Coins stay 100% identical across Web Preview and Android APK.
+  // Ensures Portfolio Summary, Total Coins, 10%+ ROI, and Loss Coins stay 100% identical across Web Preview, Published Web App, and Android APK.
   useEffect(() => {
-    const unsubscribe = subscribeGlobalPortfolioSummary((summary) => {
-      setGlobalPortfolioSummary(summary);
-    });
+    if (!firebaseAuthReady) return;
+    const unsubscribe = subscribeGlobalPortfolioSummary(
+      (summary) => {
+        setGlobalPortfolioSummary(summary);
+      },
+      (err) => {
+        console.error('[Global Portfolio Summary Error]', err);
+        setFirestoreSyncError((prev) => prev ?? err);
+      }
+    );
     return unsubscribe;
-  }, []);
+  }, [firebaseAuthReady]);
 
   // 3. Debounced publisher: keeps `/global_portfolio/summary` synchronized in Firestore whenever an email-verified user
   // receives updated live signals or live TP1/SL price outcomes (skips no-op writes for quota efficiency).
@@ -2235,7 +2300,8 @@ export default function App() {
     const syncServerSignals = async () => {
       try {
         const res = await fetch('/api/scanner/signals', { cache: 'no-store' });
-        if (!res.ok || !active) return;
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json') || !active) return;
         const payload = await res.json();
         const serverSignals: any[] = Array.isArray(payload?.signals) ? payload.signals : [];
         if (serverSignals.length === 0 || !active) return;
@@ -2504,7 +2570,8 @@ export default function App() {
             })),
           }),
         });
-        if (!res.ok || !active) return;
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json') || !active) return;
         const data = await res.json();
         const results: any[] = Array.isArray(data?.results) ? data.results : [];
         if (results.length === 0 || !active) return;
@@ -2672,7 +2739,8 @@ export default function App() {
     const fetchWorkerHeartbeat = async () => {
       try {
         const res = await fetch('/api/worker/heartbeat', { cache: 'no-store' });
-        if (!res.ok || !active) return;
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json') || !active) return;
         const data = await res.json().catch(() => null);
         if (data && (data.status === 'ONLINE' || data.status === 'DEGRADED')) {
           setWorkerHeartbeat({
@@ -5272,6 +5340,51 @@ export default function App() {
         })}
       </div>
 
+      {firestoreSyncError && (
+        <div
+          role="alert"
+          className="bg-rose-950/70 border-b border-rose-500/40 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-rose-200">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>
+              <strong className="text-rose-100">Firestore Sync Error ({firestoreSyncError.code}):</strong>{' '}
+              Unable to load live trades from{' '}
+              <code className="text-rose-100 font-mono">
+                {firebaseConfig.projectId}/{firestoreSyncError.path}
+              </code>
+              . {firestoreSyncError.message}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {firestoreSyncError.code === 'permission-denied' && !firebaseEmailVerified && (
+              <button
+                type="button"
+                onClick={() => void signInWithGoogleForSync()}
+                className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
+              >
+                Sign in with Google
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void refreshFirestoreSignalsNow()}
+              className="px-3 py-1 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold text-[11px] transition-colors cursor-pointer"
+            >
+              Retry Sync
+            </button>
+            <button
+              type="button"
+              onClick={() => setFirestoreSyncError(null)}
+              aria-label="Dismiss Firestore error"
+              className="px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-bold text-[11px] cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {pendingCloudSyncCount > 0 && !firebaseEmailVerified && (
         <div className="bg-cyan-950/50 border-b border-cyan-500/30 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="text-cyan-200 font-medium">
@@ -6424,6 +6537,7 @@ export default function App() {
           <CalendarAnalyticsPanel
             signals={signalCenterRecords}
             livePrices={rtStats.livePrices}
+            discoveredPairs={discoveredPairs}
             onSelectSignal={(sig) => setSelectedSignalDetail(sig)}
           />
         </main>
@@ -6711,6 +6825,8 @@ export default function App() {
           livePrices={rtStats.livePrices}
           globalPortfolioSummary={globalPortfolioSummary}
           workerHeartbeat={workerHeartbeat}
+          firestoreSyncStatus={firestoreSyncStatus}
+          onRetryFirestoreSync={() => void refreshFirestoreSignalsNow()}
           onOpenPortfolioFilter={(filter) => {
             setPortfolioFilter(filter);
             setActiveTab('portfolio-overview');
@@ -8958,9 +9074,15 @@ export default function App() {
               </span>
               <button
                 onClick={() => {
-                  setSignalCenterRecords(loadPersistedSignals());
-                  rtEngineRef.current?.forceEvaluateAll();
-                  setSignalCenterAlert({ type: 'info', message: 'Synced persisted Signal Center repository & evaluated all 11 live pairs.' });
+                  void refreshFirestoreSignalsNow().then((count) => {
+                    rtEngineRef.current?.forceEvaluateAll();
+                    if (count >= 0) {
+                      setSignalCenterAlert({
+                        type: 'info',
+                        message: `Synced ${count} live signal${count === 1 ? '' : 's'} directly from Firestore.`,
+                      });
+                    }
+                  });
                 }}
                 className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all shadow-lg flex items-center gap-2"
               >

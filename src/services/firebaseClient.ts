@@ -57,13 +57,22 @@ export const auth: Auth = getAuth(firebaseApp);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export function handleFirestoreError(
+export function formatFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+): {
+  code: string;
+  message: string;
+  info: FirestoreErrorInfo;
+} {
+  const errCode =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || 'unknown')
+      : 'unknown';
+  const errMsg = error instanceof Error ? error.message : String(error);
+  const info: FirestoreErrorInfo = {
+    error: errMsg,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -79,16 +88,36 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error(
+    `[Firestore Error] (${errCode}) ${operationType} on ${path || 'unknown'} [project=${firebaseConfig.projectId}, db=${firebaseConfig.firestoreDatabaseId}]:`,
+    errMsg,
+    info
+  );
+  return {
+    code: errCode,
+    message: errMsg,
+    info,
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const formatted = formatFirestoreError(error, operationType, path);
+  throw new Error(JSON.stringify(formatted.info));
 }
 
 async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (Firestore client is offline).');
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('the client is offline')) {
+      console.error(
+        `[Firestore Connection Check] Client is offline for project=${firebaseConfig.projectId}, db=${firebaseConfig.firestoreDatabaseId}.`
+      );
     }
   }
 }
@@ -106,9 +135,17 @@ export async function signOutFirebase(): Promise<void> {
 export function subscribeFirebaseAuth(
   callback: (state: { authReady: boolean; user: User | null }) => void
 ): () => void {
-  return onAuthStateChanged(auth, (user) => {
-    callback({ authReady: true, user });
-  });
+  return onAuthStateChanged(
+    auth,
+    (user) => {
+      callback({ authReady: true, user });
+    },
+    (error) => {
+      console.error('[Firebase Auth] onAuthStateChanged error:', error);
+      callback({ authReady: true, user: null });
+    }
+  );
 }
 
 export { firebaseConfig };
+

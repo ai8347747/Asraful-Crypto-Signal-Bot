@@ -10,10 +10,18 @@ import {
   Award,
 } from 'lucide-react';
 import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
+import { DiscoveredPair } from '../services/multiExchangeFeed';
+import {
+  formatBstDateKey,
+  getBstDateInfo,
+  getBstMonthInfo,
+  groupSignalsByBstDate,
+} from '../services/globalPortfolioSync';
 
 export interface CalendarAnalyticsPanelProps {
   signals: CentralSignalRecord[];
   livePrices?: Record<string, number>;
+  discoveredPairs?: DiscoveredPair[];
   onSelectSignal: (sig: CentralSignalRecord) => void;
 }
 
@@ -23,158 +31,106 @@ const MONTH_NAMES = [
 ];
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-interface ComputedSignalOutcome {
-  isWin: boolean;
-  isLoss: boolean;
-  isBreakeven: boolean;
-  roiPct: number;
-  outcomeLabel: string;
-  sparklinePath: string;
-}
-
-function evaluateSignalOutcome(
-  sig: CentralSignalRecord,
-  livePrices?: Record<string, number>
-): ComputedSignalOutcome {
-  const entry = Number(sig.entryPrice || sig.entry || 0);
-  const sl = Number(sig.stopLoss || 0);
-  const lev = Math.max(1, Number(sig.recommendedLeverage || 10));
-  const isLong = sig.direction === 'LONG';
-  const tpTargets = Array.isArray(sig.tpTargets) ? sig.tpTargets : [];
-  const hitTps = tpTargets.filter((t) => Boolean(t.hit));
-  const highestHitTp = hitTps.length > 0 ? hitTps[hitTps.length - 1] : null;
-  const highestTpLevel = hitTps.length > 0 ? Math.max(...hitTps.map((t) => Number(t.level) || 1)) : 0;
-
-  const isWin = sig.signalStatus === 'TP HIT' || hitTps.length > 0;
-  const isBreakeven =
-    !isWin &&
-    ((sig.signalStatus === 'SL HIT' && Boolean(sig.slTrailedToBreakeven)) ||
-      (entry > 0 && sl > 0 && Math.abs(sl - entry) / entry < 1e-6 && sig.signalStatus === 'SL HIT'));
-  const isLoss = sig.signalStatus === 'SL HIT' && !isWin && !isBreakeven;
-
-  const sym = (sig.symbol || '').toUpperCase();
-  const livePx = Number(livePrices?.[sym] || 0);
-
-  let referenceExit = entry;
-  if (isWin && highestHitTp && Number(highestHitTp.price) > 0) {
-    referenceExit = Number(highestHitTp.price);
-  } else if (isLoss) {
-    referenceExit = Number(sig.slHitPrice || sl || entry);
-  } else if (isBreakeven) {
-    referenceExit = entry;
-  } else if (livePx > 0) {
-    referenceExit = livePx;
-  }
-
-  let rawPct = 0;
-  if (entry > 0 && referenceExit > 0) {
-    rawPct = isLong
-      ? ((referenceExit - entry) / entry) * 100
-      : ((entry - referenceExit) / entry) * 100;
-  }
-  const roiPct = Number((rawPct * lev).toFixed(1));
-
-  let outcomeLabel = 'ACTIVE';
-  if (isWin) {
-    outcomeLabel = highestTpLevel > 0 ? `TP${highestTpLevel} HIT (Win)` : 'TP HIT (Win)';
-  } else if (isBreakeven) {
-    outcomeLabel = 'BREAKEVEN (BE)';
-  } else if (isLoss) {
-    outcomeLabel = 'SL HIT (Loss)';
-  } else if (sig.signalStatus === 'EXPIRED') {
-    outcomeLabel = 'EXPIRED';
-  } else if (sig.signalStatus === 'REJECTED') {
-    outcomeLabel = 'FILTERED';
-  }
-
-  // Deterministic sparkline trajectory based on real ROI & status (no random mock numbers)
-  const sparklinePath = isLoss
-    ? 'M 0 10 L 18 14 L 36 11 L 56 22 L 80 27'
-    : isBreakeven
-    ? 'M 0 18 L 20 12 L 42 15 L 62 16 L 80 16'
-    : roiPct >= 0
-    ? 'M 0 26 L 20 20 L 40 15 L 60 9 L 80 4'
-    : 'M 0 12 L 22 15 L 44 18 L 62 20 L 80 22';
-
-  return {
-    isWin,
-    isLoss,
-    isBreakeven,
-    roiPct,
-    outcomeLabel,
-    sparklinePath,
-  };
-}
+const WEEKDAYS_FULL = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+];
 
 export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
   signals,
   livePrices,
+  discoveredPairs = [],
   onSelectSignal,
 }) => {
   const [subTab, setSubTab] = useState<'calendar' | 'insights' | 'heatmap'>('calendar');
   const userPickedDateRef = useRef(false);
 
-  const latestSignalDate = useMemo(() => {
-    if (!signals || signals.length === 0) return new Date();
+  const discoveredPriceMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of discoveredPairs) {
+      const liveMark =
+        p.markPrice || p.prices?.binance || p.prices?.bybit || p.prices?.okx || p.prices?.bitget || 0;
+      if (Number.isFinite(liveMark) && liveMark > 0) {
+        map[p.symbol.toUpperCase()] = liveMark;
+      }
+    }
+    return map;
+  }, [discoveredPairs]);
+
+  // Anchor default view to the latest signal date in canonical Asia/Dhaka (BST, UTC+6)
+  const latestSignalBst = useMemo(() => {
+    if (!signals || signals.length === 0) return getBstDateInfo(Date.now());
     const maxTs = signals.reduce((max, s) => {
       const ts = Number(s.createdAt) || 0;
       return ts > max ? ts : max;
     }, 0);
-    return maxTs > 0 ? new Date(maxTs) : new Date();
+    return getBstDateInfo(maxTs > 0 ? maxTs : Date.now());
   }, [signals]);
 
-  const [currentDate, setCurrentDate] = useState<Date>(
-    () => new Date(latestSignalDate.getFullYear(), latestSignalDate.getMonth(), 1)
-  );
-  const [selectedDay, setSelectedDay] = useState<number>(() => latestSignalDate.getDate());
+  const [selectedYearMonth, setSelectedYearMonth] = useState<{ year: number; month: number }>(() => ({
+    year: latestSignalBst.year,
+    month: latestSignalBst.month,
+  }));
+  const [selectedDay, setSelectedDay] = useState<number>(() => latestSignalBst.day);
 
   useEffect(() => {
     if (!userPickedDateRef.current && signals.length > 0) {
-      setCurrentDate(new Date(latestSignalDate.getFullYear(), latestSignalDate.getMonth(), 1));
-      setSelectedDay(latestSignalDate.getDate());
+      setSelectedYearMonth({
+        year: latestSignalBst.year,
+        month: latestSignalBst.month,
+      });
+      setSelectedDay(latestSignalBst.day);
     }
-  }, [signals.length, latestSignalDate]);
+  }, [signals.length, latestSignalBst]);
 
-  const year = currentDate.getFullYear();
-  const month = currentDate.getMonth();
-  const prevMonthDate = new Date(year, month - 1, 1);
-  const prevMonthYear = prevMonthDate.getFullYear();
-  const prevMonthIdx = prevMonthDate.getMonth();
+  const { year, month } = selectedYearMonth;
+  const prevMonthNormalized = new Date(Date.UTC(year, month - 1, 1));
+  const prevMonthYear = prevMonthNormalized.getUTCFullYear();
+  const prevMonthIdx = prevMonthNormalized.getUTCMonth();
   const prevMonthShort = MONTH_NAMES[prevMonthIdx].slice(0, 3);
 
   const handlePrevMonth = () => {
     userPickedDateRef.current = true;
-    const next = new Date(year, month - 1, 1);
-    setCurrentDate(next);
-    const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+    const prev = new Date(Date.UTC(year, month - 1, 1));
+    const nextYear = prev.getUTCFullYear();
+    const nextMonth = prev.getUTCMonth();
+    setSelectedYearMonth({ year: nextYear, month: nextMonth });
+    const { daysInMonth: maxDay } = getBstMonthInfo(nextYear, nextMonth);
     setSelectedDay((d) => Math.min(d, maxDay));
   };
 
   const handleNextMonth = () => {
     userPickedDateRef.current = true;
-    const next = new Date(year, month + 1, 1);
-    setCurrentDate(next);
-    const maxDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+    const next = new Date(Date.UTC(year, month + 1, 1));
+    const nextYear = next.getUTCFullYear();
+    const nextMonth = next.getUTCMonth();
+    setSelectedYearMonth({ year: nextYear, month: nextMonth });
+    const { daysInMonth: maxDay } = getBstMonthInfo(nextYear, nextMonth);
     setSelectedDay((d) => Math.min(d, maxDay));
   };
 
-  // Evaluate all signals using livePrices + TP/SL history
-  const evaluatedSignals = useMemo(
+  // Single Source of Truth grouping strictly by sig.createdAt in Asia/Dhaka (BST, UTC+6)
+  const groupedSignals = useMemo(
     () =>
-      signals.map((sig) => ({
-        sig,
-        outcome: evaluateSignalOutcome(sig, livePrices),
-        dt: new Date(sig.createdAt || Date.now()),
-      })),
-    [signals, livePrices]
+      groupSignalsByBstDate(signals, {
+        livePrices,
+        discoveredPriceMap,
+      }),
+    [signals, livePrices, discoveredPriceMap]
   );
 
-  // Month-scoped signals & previous-month signals for accurate calendar summary cards
+  const evaluatedSignals = groupedSignals.evaluated;
+
+  // Month-scoped signals & previous-month signals in BST
   const monthSignals = useMemo(
     () =>
       evaluatedSignals.filter(
-        ({ dt }) => dt.getFullYear() === year && dt.getMonth() === month
+        ({ bst }) => bst.year === year && bst.month === month
       ),
     [evaluatedSignals, year, month]
   );
@@ -182,16 +138,17 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
   const prevMonthSignalsCount = useMemo(
     () =>
       evaluatedSignals.filter(
-        ({ dt }) => dt.getFullYear() === prevMonthYear && dt.getMonth() === prevMonthIdx
+        ({ bst }) => bst.year === prevMonthYear && bst.month === prevMonthIdx
       ).length,
     [evaluatedSignals, prevMonthYear, prevMonthIdx]
   );
 
-  // Use selected month if it has signals, otherwise fall back to overall dataset count for clarity
+  // Month summary cards using the exact same WIN_10 / LOSS / PENDING buckets
   const summarySource = monthSignals.length > 0 ? monthSignals : evaluatedSignals;
   const totalSignalsCount = monthSignals.length;
-  const winsCount = summarySource.filter((item) => item.outcome.isWin).length;
-  const lossesCount = summarySource.filter((item) => item.outcome.isLoss).length;
+  const winsCount = summarySource.filter((item) => item.info.bucket === 'WIN_10').length;
+  const lossesCount = summarySource.filter((item) => item.info.bucket === 'LOSS').length;
+  const pendingCount = summarySource.filter((item) => item.info.bucket === 'PENDING').length;
   const resolvedTotal = winsCount + lossesCount;
   const overallWinRate = resolvedTotal > 0 ? (winsCount / resolvedTotal) * 100 : 0;
 
@@ -203,76 +160,99 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
     return `${diffPct >= 0 ? '+' : ''}${diffPct}% vs ${prevMonthShort}`;
   }, [totalSignalsCount, prevMonthSignalsCount, month, prevMonthShort]);
 
-  // Days in month
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const firstDayOfWeek = new Date(year, month, 1).getDay();
+  // Days in BST month (independent of browser local timezone)
+  const { daysInMonth, firstDayOfWeek } = useMemo(
+    () => getBstMonthInfo(year, month),
+    [year, month]
+  );
 
-  // Map signals to calendar days
+  // Map canonical BST daily stats directly to calendar day cells
   const dayStatsMap = useMemo(() => {
     const map: Record<
       number,
       {
-        items: Array<{ sig: CentralSignalRecord; outcome: ComputedSignalOutcome }>;
+        dateKey: string;
+        items: Array<{
+          sig: CentralSignalRecord;
+          info: (typeof evaluatedSignals)[number]['info'];
+          bst: (typeof evaluatedSignals)[number]['bst'];
+        }>;
+        total: number;
         wins: number;
         losses: number;
+        pending: number;
+        winRatePct: number;
+        avgRoiPct: number;
       }
     > = {};
-    for (let d = 1; d <= daysInMonth; d++) {
-      map[d] = { items: [], wins: 0, losses: 0 };
-    }
 
-    for (const item of monthSignals) {
-      const d = item.dt.getDate();
-      if (map[d]) {
-        map[d].items.push({ sig: item.sig, outcome: item.outcome });
-        if (item.outcome.isWin) map[d].wins += 1;
-        else if (item.outcome.isLoss) map[d].losses += 1;
-      }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dateKey = formatBstDateKey(year, month, d);
+      const dayStats = groupedSignals.byDate[dateKey];
+      const items = dayStats
+        ? dayStats.signals.map((sig) => ({
+            sig,
+            info: groupedSignals.classifications[sig.id],
+            bst: getBstDateInfo(Number(sig.createdAt) || Date.now()),
+          }))
+        : [];
+      map[d] = {
+        dateKey,
+        items,
+        total: dayStats?.total ?? 0,
+        wins: dayStats?.wins ?? 0,
+        losses: dayStats?.losses ?? 0,
+        pending: dayStats?.pending ?? 0,
+        winRatePct: dayStats?.winRatePct ?? 0,
+        avgRoiPct: dayStats?.avgRoiPct ?? 0,
+      };
     }
     return map;
-  }, [monthSignals, daysInMonth]);
+  }, [groupedSignals, year, month, daysInMonth]);
 
-  // Selected day signals
+  // Selected day stats (100% synced with Home Summary when viewing Today)
   const clampedSelectedDay = Math.min(Math.max(1, selectedDay), daysInMonth);
-  const selectedDayData = dayStatsMap[clampedSelectedDay] || { items: [], wins: 0, losses: 0 };
-  const selectedDayDateObj = new Date(year, month, clampedSelectedDay);
-  const weekdayName = selectedDayDateObj.toLocaleDateString('en-US', { weekday: 'long' });
+  const selectedDayData = dayStatsMap[clampedSelectedDay] || {
+    dateKey: formatBstDateKey(year, month, clampedSelectedDay),
+    items: [],
+    total: 0,
+    wins: 0,
+    losses: 0,
+    pending: 0,
+    winRatePct: 0,
+    avgRoiPct: 0,
+  };
+  const weekdayIdx = new Date(Date.UTC(year, month, clampedSelectedDay)).getUTCDay();
+  const weekdayName = WEEKDAYS_FULL[weekdayIdx];
   const monthName = MONTH_NAMES[month];
 
   const selectedWins = selectedDayData.wins;
   const selectedLosses = selectedDayData.losses;
-  const selectedResolved = selectedWins + selectedLosses;
-  const selectedWinRate = selectedResolved > 0 ? (selectedWins / selectedResolved) * 100 : 0;
+  const selectedPending = selectedDayData.pending;
+  const selectedWinRate = selectedDayData.winRatePct;
+  const selectedAvgRoi = `${selectedDayData.avgRoiPct >= 0 ? '+' : ''}${selectedDayData.avgRoiPct.toFixed(1)}%`;
 
-  const selectedAvgRoi = useMemo(() => {
-    if (selectedDayData.items.length === 0) return '0.0%';
-    const avg =
-      selectedDayData.items.reduce((acc, item) => acc + item.outcome.roiPct, 0) /
-      selectedDayData.items.length;
-    return `${avg >= 0 ? '+' : ''}${avg.toFixed(1)}%`;
-  }, [selectedDayData.items]);
-
-  // Live Insights computations
+  // Live Insights computations using unified classification & displayRoiPct
   const insightsData = useMemo(() => {
     const longs = evaluatedSignals.filter((i) => i.sig.direction === 'LONG');
     const shorts = evaluatedSignals.filter((i) => i.sig.direction === 'SHORT');
-    const longWins = longs.filter((i) => i.outcome.isWin).length;
-    const longLosses = longs.filter((i) => i.outcome.isLoss).length;
-    const shortWins = shorts.filter((i) => i.outcome.isWin).length;
-    const shortLosses = shorts.filter((i) => i.outcome.isLoss).length;
+    const longWins = longs.filter((i) => i.info.bucket === 'WIN_10').length;
+    const longLosses = longs.filter((i) => i.info.bucket === 'LOSS').length;
+    const shortWins = shorts.filter((i) => i.info.bucket === 'WIN_10').length;
+    const shortLosses = shorts.filter((i) => i.info.bucket === 'LOSS').length;
 
     const grossWinRoi = evaluatedSignals
-      .filter((i) => i.outcome.roiPct > 0)
-      .reduce((acc, i) => acc + i.outcome.roiPct, 0);
+      .filter((i) => i.info.displayRoiPct > 0)
+      .reduce((acc, i) => acc + i.info.displayRoiPct, 0);
     const grossLossRoi = Math.abs(
       evaluatedSignals
-        .filter((i) => i.outcome.roiPct < 0)
-        .reduce((acc, i) => acc + i.outcome.roiPct, 0)
+        .filter((i) => i.info.displayRoiPct < 0)
+        .reduce((acc, i) => acc + i.info.displayRoiPct, 0)
     );
     const profitFactor = grossLossRoi > 0 ? grossWinRoi / grossLossRoi : grossWinRoi > 0 ? grossWinRoi : 0;
     const expectancy =
       evaluatedSignals.length > 0
-        ? evaluatedSignals.reduce((acc, i) => acc + i.outcome.roiPct, 0) / evaluatedSignals.length
+        ? evaluatedSignals.reduce((acc, i) => acc + i.info.displayRoiPct, 0) / evaluatedSignals.length
         : 0;
 
     // Pair performance breakdown
@@ -281,9 +261,9 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
       const sym = item.sig.symbol;
       const cur = pairMap.get(sym) || { total: 0, wins: 0, losses: 0, totalRoi: 0 };
       cur.total += 1;
-      if (item.outcome.isWin) cur.wins += 1;
-      if (item.outcome.isLoss) cur.losses += 1;
-      cur.totalRoi += item.outcome.roiPct;
+      if (item.info.bucket === 'WIN_10') cur.wins += 1;
+      if (item.info.bucket === 'LOSS') cur.losses += 1;
+      cur.totalRoi += item.info.displayRoiPct;
       pairMap.set(sym, cur);
     }
     const topPairs = Array.from(pairMap.entries())
@@ -307,7 +287,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
     };
   }, [evaluatedSignals]);
 
-  // Live Heatmap (Weekday x 4-hour bucket)
+  // Live Heatmap (Weekday x 4-hour bucket in canonical Asia/Dhaka BST UTC+6)
   const heatmapData = useMemo(() => {
     const hourBuckets = ['00-04', '04-08', '08-12', '12-16', '16-20', '20-24'];
     const grid: Array<Array<{ wins: number; losses: number; total: number }>> = Array.from(
@@ -316,11 +296,11 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
     );
 
     for (const item of evaluatedSignals) {
-      const wd = item.dt.getDay();
-      const hb = Math.min(5, Math.floor(item.dt.getHours() / 4));
+      const wd = item.bst.weekday;
+      const hb = Math.min(5, Math.floor(item.bst.hour / 4));
       grid[wd][hb].total += 1;
-      if (item.outcome.isWin) grid[wd][hb].wins += 1;
-      else if (item.outcome.isLoss) grid[wd][hb].losses += 1;
+      if (item.info.bucket === 'WIN_10') grid[wd][hb].wins += 1;
+      else if (item.info.bucket === 'LOSS') grid[wd][hb].losses += 1;
     }
 
     return { hourBuckets, grid };
@@ -390,6 +370,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
             <div className="flex items-center gap-2 text-lg font-black text-white tracking-wide">
               <CalendarIcon className="w-5 h-5 text-emerald-400" />
               <span>{monthName} {year}</span>
+              <span className="text-[10px] font-mono text-slate-400 font-semibold">(BST)</span>
             </div>
             <button
               type="button"
@@ -400,20 +381,20 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
             </button>
           </div>
 
-          {/* 3. Top 3 Summary Cards (100% Real-Time Ledger Data) */}
+          {/* 3. Top 3 Summary Cards (100% Synced with Home & Portfolio) */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono">
             {/* Card 1: Win Rate */}
             <div className="bg-[#121722] border border-slate-800/90 p-5 rounded-2xl shadow-xl flex items-center justify-between">
               <div className="space-y-1">
                 <div className="text-[11px] text-slate-400 font-sans flex items-center gap-1.5">
                   <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Win Rate</span>
+                  <span>Win Rate (10%+ ROI)</span>
                 </div>
                 <div className="text-3xl font-black text-white tracking-tight">
                   {overallWinRate.toFixed(1)}%
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  {winsCount}/{resolvedTotal} Wins
+                  {winsCount}/{resolvedTotal} Resolved Wins
                 </div>
               </div>
               <div className="relative w-12 h-12 flex items-center justify-center">
@@ -453,14 +434,18 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
               </div>
             </div>
 
-            {/* Card 3: Profit / SL */}
+            {/* Card 3: 10%+ ROI / Loss / Pending */}
             <div className="bg-[#121722] border border-slate-800/90 p-5 rounded-2xl shadow-xl space-y-2">
               <div className="text-[11px] text-slate-400 font-sans flex items-center gap-1.5">
                 <Award className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Profit / SL</span>
+                <span>10%+ ROI / Loss / Pending</span>
               </div>
-              <div className="text-2xl font-black text-white tracking-tight">
-                <span className="text-emerald-400">{winsCount} TP</span> / <span className="text-rose-400">{lossesCount} SL</span>
+              <div className="text-xl sm:text-2xl font-black text-white tracking-tight tabular-nums">
+                <span className="text-emerald-400">{winsCount} Win</span>{' '}
+                <span className="text-slate-600">/</span>{' '}
+                <span className="text-rose-400">{lossesCount} Loss</span>{' '}
+                <span className="text-slate-600">/</span>{' '}
+                <span className="text-amber-400">{pendingCount} Open</span>
               </div>
               {/* Dual progress bar */}
               <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden flex">
@@ -499,8 +484,17 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
               {Array.from({ length: daysInMonth }).map((_, i) => {
                 const dayNum = i + 1;
-                const stats = dayStatsMap[dayNum] || { items: [], wins: 0, losses: 0 };
-                const hasSignals = stats.items.length > 0;
+                const stats = dayStatsMap[dayNum] || {
+                  dateKey: '',
+                  items: [],
+                  total: 0,
+                  wins: 0,
+                  losses: 0,
+                  pending: 0,
+                  winRatePct: 0,
+                  avgRoiPct: 0,
+                };
+                const hasSignals = stats.total > 0;
                 const dayResolved = stats.wins + stats.losses;
                 const dayWr = dayResolved > 0 ? Math.round((stats.wins / dayResolved) * 100) : null;
                 const isSelected = clampedSelectedDay === dayNum;
@@ -521,7 +515,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         : 'bg-[#0B0E17] border border-slate-900 opacity-60'
                     }`}
                   >
-                    {/* Mobile Compact Cell Layout: Date + Single Clean Badge/Dot Only (Zero Overflow) */}
+                    {/* Mobile Compact Cell Layout */}
                     <div className="flex sm:hidden flex-col items-center justify-between w-full h-full py-0.5">
                       <span
                         className={`text-[11px] font-black leading-none tabular-nums ${
@@ -534,13 +528,13 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         <span
                           className={`px-1 py-0.5 rounded text-[9px] font-extrabold leading-none tabular-nums max-w-full truncate ${
                             dayWr === null
-                              ? 'bg-sky-500/20 text-sky-300'
+                              ? 'bg-amber-500/20 text-amber-300'
                               : dayWr >= 50
                               ? 'bg-emerald-500/20 text-emerald-300'
                               : 'bg-rose-500/20 text-rose-300'
                           }`}
                         >
-                          {dayWr !== null ? `${dayWr}%` : `${stats.items.length}s`}
+                          {dayWr !== null ? `${dayWr}%` : `${stats.total}s`}
                         </span>
                       ) : (
                         <span className="h-3" aria-hidden="true" />
@@ -560,13 +554,13 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         <span
                           className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border tabular-nums ${
                             dayWr === null
-                              ? 'text-slate-300 bg-slate-800/70 border-slate-700'
+                              ? 'text-amber-300 bg-amber-950/50 border-amber-500/30'
                               : dayWr >= 50
                               ? 'text-emerald-400 bg-emerald-950/60 border-emerald-500/30'
                               : 'text-rose-400 bg-rose-950/60 border-rose-500/30'
                           }`}
                         >
-                          {dayWr !== null ? `${dayWr}% W/R` : '--'}
+                          {dayWr !== null ? `${dayWr}% W/R` : `${stats.pending} Open`}
                         </span>
                       )}
                     </div>
@@ -575,11 +569,12 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                       <div className="hidden sm:block space-y-1">
                         <div className="text-[10px] font-bold text-white flex items-center gap-1 tabular-nums">
                           <Zap className="w-3 h-3 text-sky-400 shrink-0" />
-                          <span>{stats.items.length} Sig</span>
+                          <span>{stats.total} Sig</span>
                         </div>
                         <div className="flex items-center gap-2 text-[9px] font-mono tabular-nums">
                           <span className="text-emerald-400">● {stats.wins}</span>
                           <span className="text-rose-400">● {stats.losses}</span>
+                          <span className="text-amber-400">● {stats.pending}</span>
                         </div>
                       </div>
                     )}
@@ -591,26 +586,29 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
           {/* 5. Selected Day Detailed Breakdown Panel */}
           <div className="bg-[#0D121D] border border-slate-800/90 rounded-3xl p-4 sm:p-6 shadow-2xl space-y-5">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-4 border-b border-slate-800/80">
+            <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 pb-4 border-b border-slate-800/80">
               <div>
                 <h3 className="text-base sm:text-lg font-black text-white">
                   {weekdayName}, {clampedSelectedDay} {monthName} {year}
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                  {clampedSelectedDay} {monthName.slice(0, 3)} {year} • Total Signals: {selectedDayData.items.length}
+                  {clampedSelectedDay} {monthName.slice(0, 3)} {year} (BST UTC+6) • Total Signals: {selectedDayData.total}
                 </p>
               </div>
-              <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto font-mono text-xs tabular-nums">
+              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto font-mono text-xs tabular-nums">
                 <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 font-bold text-center">
-                  Signals: {selectedDayData.items.length}
+                  Total: {selectedDayData.total}
                 </span>
                 <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-bold text-center">
-                  Wins: {selectedWins} ({selectedWinRate.toFixed(1)}%)
+                  Wins (10%+): {selectedWins} ({selectedWinRate.toFixed(1)}%)
                 </span>
                 <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 font-bold text-center">
                   Loss: {selectedLosses}
                 </span>
-                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-sky-950/60 border border-sky-500/40 text-sky-300 font-bold text-center">
+                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-300 font-bold text-center">
+                  Pending: {selectedPending}
+                </span>
+                <span className="col-span-2 sm:col-span-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-sky-950/60 border border-sky-500/40 text-sky-300 font-bold text-center">
                   Avg ROI: {selectedAvgRoi}
                 </span>
               </div>
@@ -618,17 +616,18 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
             {selectedDayData.items.length === 0 ? (
               <div className="py-12 text-center text-xs font-mono text-slate-500">
-                No signals recorded on this day. Select a highlighted calendar day above to inspect live signal performance.
+                No signals recorded on this BST day. Select a highlighted calendar day above to inspect live signal performance.
               </div>
             ) : (
               <div className="space-y-3">
-                {selectedDayData.items.map(({ sig, outcome }) => {
+                {selectedDayData.items.map(({ sig, info, bst }) => {
                   const isLong = sig.direction === 'LONG';
                   const entry = Number(sig.entryPrice || sig.entry || 0);
                   const lev = Number(sig.recommendedLeverage || 10);
-                  const d = new Date(sig.createdAt || Date.now());
-                  const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                  const roiBadge = `${outcome.roiPct >= 0 ? '+' : ''}${outcome.roiPct.toFixed(1)}% ${outcome.isLoss ? 'SL' : 'ROI'}`;
+                  const timeStr = `${bst.formattedTime} BST`;
+                  const isWin = info.bucket === 'WIN_10';
+                  const isLoss = info.bucket === 'LOSS';
+                  const roiBadge = `${info.displayRoiPct >= 0 ? '+' : ''}${info.displayRoiPct.toFixed(1)}% ${isLoss ? 'SL' : 'ROI'}`;
 
                   return (
                     <div
@@ -660,13 +659,13 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         <div className="text-right font-mono">
                           <div
                             className={`text-sm font-extrabold ${
-                              outcome.isWin
+                              isWin
                                 ? 'text-emerald-400'
-                                : outcome.isLoss
+                                : isLoss
                                 ? 'text-rose-400'
-                                : outcome.isBreakeven
+                                : info.isBreakeven
                                 ? 'text-amber-300'
-                                : outcome.roiPct >= 0
+                                : info.displayRoiPct >= 0
                                 ? 'text-sky-400'
                                 : 'text-rose-300'
                             }`}
@@ -675,16 +674,16 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                           </div>
                           <div
                             className={`inline-block text-[10px] font-bold mt-1 px-2 py-0.5 rounded-md border ${
-                              outcome.isWin
+                              isWin
                                 ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
-                                : outcome.isLoss
+                                : isLoss
                                 ? 'bg-rose-950/70 border-rose-500/40 text-rose-300'
-                                : outcome.isBreakeven
+                                : info.isBreakeven
                                 ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
                                 : 'bg-sky-950/70 border-sky-500/40 text-sky-300'
                             }`}
                           >
-                            {outcome.outcomeLabel}
+                            {info.outcomeLabel}
                           </div>
                         </div>
 
@@ -692,9 +691,9 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         <div className="w-20 h-9 hidden sm:block">
                           <svg viewBox="0 0 80 32" className="w-full h-full">
                             <path
-                              d={outcome.sparklinePath}
+                              d={info.sparklinePath}
                               fill="none"
-                              stroke={outcome.isLoss || outcome.roiPct < 0 ? '#fb7185' : '#34d399'}
+                              stroke={isLoss || info.displayRoiPct < 0 ? '#fb7185' : '#34d399'}
                               strokeWidth="2.2"
                               strokeLinecap="round"
                             />
@@ -774,7 +773,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2">
               <TrendingUp className="w-5 h-5 text-emerald-400" />
-              <h2 className="text-lg font-bold text-white">Win Rate Heatmap (Day × Session UTC/Local)</h2>
+              <h2 className="text-lg font-bold text-white">Win Rate Heatmap (Day × Session BST UTC+6)</h2>
             </div>
             <span className="text-xs font-mono text-slate-400">
               Computed from {evaluatedSignals.length} live signals

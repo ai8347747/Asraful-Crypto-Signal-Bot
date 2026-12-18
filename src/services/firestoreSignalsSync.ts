@@ -3,6 +3,8 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   query,
@@ -10,10 +12,13 @@ import {
   setDoc,
   updateDoc,
   where,
+  type Query,
+  type DocumentData,
 } from 'firebase/firestore';
 import {
   auth,
   db,
+  formatFirestoreError,
   handleFirestoreError,
   OperationType,
 } from './firebaseClient';
@@ -31,6 +36,12 @@ interface PendingSyncStore {
 export interface FirestoreSignalsSnapshot {
   signals: CentralSignalRecord[];
   fromCache: boolean;
+}
+
+export interface FirestoreSyncFailure {
+  code: string;
+  message: string;
+  path: string;
 }
 
 export function sanitizeSignalDocId(rawId: string): string {
@@ -131,38 +142,152 @@ export function clearPendingSyncStore(): void {
   }
 }
 
-function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): CentralSignalRecord {
-  const entryPrice = Number(data.entryPrice) || 0;
-  const stopLoss = Number(data.stopLoss) || 0;
+export function parseFirestoreEpochMs(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // Convert 10-digit Unix epoch seconds to milliseconds
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    return null;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof value === 'object') {
+    const obj = value as {
+      toMillis?: () => number;
+      seconds?: unknown;
+      _seconds?: unknown;
+      nanoseconds?: unknown;
+      _nanoseconds?: unknown;
+    };
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    const secsRaw = obj.seconds ?? obj._seconds;
+    if (typeof secsRaw === 'number' && Number.isFinite(secsRaw) && secsRaw > 0) {
+      const nanosRaw = Number(obj.nanoseconds ?? obj._nanoseconds ?? 0) || 0;
+      return Math.round(secsRaw * 1000 + nanosRaw / 1e6);
+    }
+  }
+  return null;
+}
+
+export function normalizeFirestoreSignalStatus(
+  rawStatus: unknown,
+  slTrailedToBreakeven: boolean = false
+): CentralSignalRecord['signalStatus'] {
+  const upper = String(rawStatus ?? 'ACTIVE')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+
+  if (
+    upper === 'TP HIT' ||
+    upper === 'TPHIT' ||
+    upper === 'TP1' ||
+    upper === 'TP2' ||
+    upper === 'TP3' ||
+    upper === 'WIN' ||
+    upper === 'WON'
+  ) {
+    return 'TP HIT';
+  }
+  if (
+    upper === 'SL HIT' ||
+    upper === 'SLHIT' ||
+    upper === 'LOSS' ||
+    upper === 'LOST' ||
+    upper === 'STOPPED' ||
+    upper === 'STOP LOSS'
+  ) {
+    return 'SL HIT';
+  }
+  if (
+    upper === 'ACTIVE' ||
+    upper === 'PENDING' ||
+    upper === 'OPEN' ||
+    upper === 'RUNNING' ||
+    upper === 'IN PROGRESS' ||
+    upper === 'LIVE' ||
+    upper === ''
+  ) {
+    return 'ACTIVE';
+  }
+  if (upper === 'COMPLETED') {
+    return slTrailedToBreakeven ? 'ACTIVE' : 'COMPLETED';
+  }
+  if (upper === 'QUALIFIED') return 'QUALIFIED';
+  if (upper === 'GENERATED') return 'GENERATED';
+  if (upper === 'REJECTED') return 'REJECTED';
+  if (upper === 'EXPIRED' || upper === 'CLOSED') return 'EXPIRED';
+  return 'ACTIVE';
+}
+
+export function mapFirestoreDocToSignal(
+  docId: string,
+  data: Record<string, unknown>
+): CentralSignalRecord {
+  const entryPrice = Number(data.entryPrice ?? data.entry) || 0;
+  const rawStopLoss = Number(data.stopLoss ?? data.sl ?? data.originalStopLoss) || 0;
+  const originalStopLoss = Number(data.originalStopLoss) || rawStopLoss;
   const tp1 = Number(data.tp1) || entryPrice;
   const tp2 = Number(data.tp2) || tp1;
   const tp3 = Number(data.tp3) || tp2;
-  const leverage = Number(data.recommendedLeverage) || 10;
+  const leverage = Number(data.recommendedLeverage ?? data.leverage) || 10;
 
-  const rawTs = data.createdAt as { toMillis?: () => number } | undefined;
   const createdAtMs =
-    typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
-      ? data.createdAtMs
-      : typeof rawTs?.toMillis === 'function'
-      ? rawTs.toMillis()
-      : Date.now();
+    parseFirestoreEpochMs(data.createdAtMs) ??
+    parseFirestoreEpochMs(data.createdAt) ??
+    parseFirestoreEpochMs(data.timestamp) ??
+    parseFirestoreEpochMs(data.entryAt) ??
+    parseFirestoreEpochMs(data.updatedAt) ??
+    Date.now();
+
+  const slTrailedToBreakeven = Boolean(data.slTrailedToBreakeven);
+  const normalizedStatus = normalizeFirestoreSignalStatus(
+    data.signalStatus ?? data.status,
+    slTrailedToBreakeven
+  );
+
+  const rawDir = String(data.direction ?? data.side ?? 'LONG').toUpperCase().trim();
+  const direction: 'LONG' | 'SHORT' = rawDir === 'SHORT' || rawDir === 'SELL' ? 'SHORT' : 'LONG';
+
+  const rawTpTargets = Array.isArray(data.tpTargets) ? data.tpTargets : [];
+  const rawHitLevels: number[] = Array.isArray(data.tpLevelsHit)
+    ? data.tpLevelsHit.map((lvl) => Number(lvl)).filter((n) => Number.isFinite(n) && n >= 1)
+    : [];
 
   const rawRecord: CentralSignalRecord = {
     id: typeof data.id === 'string' && data.id ? data.id : docId,
-    symbol: String(data.symbol || 'BTCUSDT'),
+    symbol: String(data.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, ''),
     exchange: String(data.exchange || 'Binance Futures'),
-    direction: data.direction === 'SHORT' ? 'SHORT' : 'LONG',
+    direction,
     confidence: Number(data.confidence) || 70,
     entryPrice,
     entry: entryPrice,
-    entryZone: String(data.entryPrice || ''),
+    entryZone: String(entryPrice || ''),
     recommendedLeverage: leverage,
-    marginMode: data.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
-    stopLoss,
+    marginMode: String(data.marginMode || 'CROSS').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+    stopLoss: rawStopLoss,
+    originalStopLoss: originalStopLoss > 0 ? originalStopLoss : undefined,
     tp1,
     tp2,
     tp3,
-    tpTargets: [],
+    tpTargets: rawTpTargets as CentralSignalRecord['tpTargets'],
     riskRewardRatio: String(data.riskRewardRatio || '1:1.67'),
     rrRatio: String(data.riskRewardRatio || '1:1.67'),
     estimatedFeesUsdt: 0,
@@ -172,9 +297,9 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
         ? data.formattedDhakaTime
         : undefined,
     telegramStatus:
-      (data.telegramStatus as CentralSignalRecord['telegramStatus']) || 'SENT',
-    signalStatus:
-      (data.signalStatus as CentralSignalRecord['signalStatus']) || 'ACTIVE',
+      (String(data.telegramStatus || 'SENT').toUpperCase() as CentralSignalRecord['telegramStatus']) ||
+      'SENT',
+    signalStatus: normalizedStatus,
     smcReason:
       typeof data.smcReason === 'string'
         ? data.smcReason
@@ -183,52 +308,241 @@ function mapFirestoreDocToSignal(docId: string, data: Record<string, unknown>): 
     source:
       (data.source as CentralSignalRecord['source']) || 'CLOUD_SCANNER',
     signalTier:
-      data.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-    slTrailedToBreakeven: Boolean(data.slTrailedToBreakeven),
+      String(data.signalTier || '').toUpperCase() === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+    slTrailedToBreakeven,
+    slHitAt: parseFirestoreEpochMs(data.slHitAt) ?? undefined,
+    slHitPrice:
+      typeof data.slHitPrice === 'number' && Number.isFinite(data.slHitPrice)
+        ? data.slHitPrice
+        : undefined,
+    slBasisLabel: typeof data.slBasisLabel === 'string' ? data.slBasisLabel : undefined,
+    maxFavorableExcursionPct:
+      typeof data.maxFavorableExcursionPct === 'number' && Number.isFinite(data.maxFavorableExcursionPct)
+        ? data.maxFavorableExcursionPct
+        : undefined,
+    timeStopTriggered: Boolean(data.timeStopTriggered),
+    timeStopAlertAt: parseFirestoreEpochMs(data.timeStopAlertAt) ?? undefined,
+    earlyExitReason: typeof data.earlyExitReason === 'string' ? data.earlyExitReason : undefined,
   };
 
   const hydrated = normalizeSignalRecord(rawRecord);
+  const hydratedTpTargets =
+    rawHitLevels.length > 0 && hydrated.tpTargets?.length
+      ? hydrated.tpTargets.map((t) =>
+          !t.hit && rawHitLevels.includes(t.level)
+            ? { ...t, hit: true, hitTimestamp: parseFirestoreEpochMs(data.tp1HitAt) ?? createdAtMs }
+            : t
+        )
+      : hydrated.tpTargets;
+
   return {
     ...hydrated,
     entryPrice: entryPrice > 0 ? entryPrice : hydrated.entryPrice,
     entry: entryPrice > 0 ? entryPrice : hydrated.entry,
-    stopLoss: stopLoss > 0 ? stopLoss : hydrated.stopLoss,
+    stopLoss: rawStopLoss > 0 ? rawStopLoss : hydrated.stopLoss,
+    tpTargets: hydratedTpTargets,
+  };
+}
+
+function buildCompliantSignalQueries(
+  isAdminUser: boolean,
+  userEmail: string | null | undefined,
+  uid: string | null | undefined
+): { key: string; queryRef: Query<DocumentData> }[] {
+  const queries: { key: string; queryRef: Query<DocumentData> }[] = [
+    {
+      key: 'sharedFeed',
+      queryRef: query(
+        collection(db, SIGNALS_COLLECTION),
+        where('sharedFeed', '==', true),
+        limit(500)
+      ),
+    },
+  ];
+
+  const isVerifiedAdmin =
+    isAdminUser || (Boolean(uid) && userEmail === ADMIN_EMAIL && Boolean(auth.currentUser?.emailVerified));
+
+  if (isVerifiedAdmin) {
+    queries.push({
+      key: 'adminAll',
+      queryRef: query(collection(db, SIGNALS_COLLECTION), limit(500)),
+    });
+  } else if (uid && auth.currentUser?.emailVerified) {
+    queries.push({
+      key: 'ownerOwn',
+      queryRef: query(
+        collection(db, SIGNALS_COLLECTION),
+        where('ownerId', '==', uid),
+        limit(500)
+      ),
+    });
+  }
+
+  return queries;
+}
+
+function mergeBucketedSnapshots(
+  buckets: Map<string, CentralSignalRecord[]>
+): CentralSignalRecord[] {
+  const byId = new Map<string, CentralSignalRecord>();
+  for (const list of buckets.values()) {
+    for (const sig of list) {
+      if (!byId.has(sig.id)) {
+        byId.set(sig.id, sig);
+      }
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function fetchFirestoreSignalsOnce(opts?: {
+  isAdminUser?: boolean;
+  userEmail?: string | null;
+  uid?: string | null;
+}): Promise<FirestoreSignalsSnapshot> {
+  const queries = buildCompliantSignalQueries(
+    Boolean(opts?.isAdminUser),
+    opts?.userEmail ?? auth.currentUser?.email,
+    opts?.uid ?? auth.currentUser?.uid
+  );
+
+  const buckets = new Map<string, CentralSignalRecord[]>();
+  let fromCache = false;
+  let lastError: unknown = null;
+  let succeededCount = 0;
+
+  await Promise.all(
+    queries.map(async ({ key, queryRef }) => {
+      try {
+        let snap;
+        try {
+          snap = await getDocsFromServer(queryRef);
+        } catch {
+          snap = await getDocs(queryRef);
+        }
+        fromCache = fromCache || snap.metadata.fromCache;
+        const records: CentralSignalRecord[] = [];
+        snap.forEach((docSnap) => {
+          records.push(
+            mapFirestoreDocToSignal(docSnap.id, docSnap.data() as Record<string, unknown>)
+          );
+        });
+        buckets.set(key, records);
+        succeededCount += 1;
+      } catch (err) {
+        lastError = err;
+        formatFirestoreError(err, OperationType.LIST, `${SIGNALS_COLLECTION}(${key})`);
+      }
+    })
+  );
+
+  if (succeededCount === 0 && lastError) {
+    throw lastError;
+  }
+
+  return {
+    signals: mergeBucketedSnapshots(buckets),
+    fromCache,
   };
 }
 
 export function subscribeFirestoreSignals(
-  _isAdminUser: boolean,
-  _userEmail: string | null | undefined,
-  onSignalsReceived: (snapshot: FirestoreSignalsSnapshot) => void
+  isAdminUser: boolean,
+  userEmail: string | null | undefined,
+  onSignalsReceived: (snapshot: FirestoreSignalsSnapshot) => void,
+  onError?: (err: FirestoreSyncFailure) => void
 ): () => void {
-  // Single identical shared global query across Web Preview, Published Web App, and Android APK.
-  // Avoids separate per-user/anonymous or admin-only queries so every device renders the exact same dataset.
-  const signalsQuery = query(
-    collection(db, SIGNALS_COLLECTION),
-    where('sharedFeed', '==', true),
-    limit(250)
+  const uid = auth.currentUser?.uid ?? null;
+  const queries = buildCompliantSignalQueries(isAdminUser, userEmail, uid);
+  const buckets = new Map<string, CentralSignalRecord[]>();
+  const cacheFlags = new Map<string, boolean>();
+  let disposed = false;
+
+  const emitMerged = () => {
+    if (disposed) return;
+    const anyFromCache =
+      cacheFlags.size > 0 && Array.from(cacheFlags.values()).every(Boolean);
+    onSignalsReceived({
+      signals: mergeBucketedSnapshots(buckets),
+      fromCache: anyFromCache,
+    });
+  };
+
+  // Immediate server/initial fetch so published dashboard hydrates without waiting on delayed snapshot delivery
+  void Promise.all(
+    queries.map(async ({ key, queryRef }) => {
+      try {
+        const snap = await getDocs(queryRef);
+        if (disposed) return;
+        const records: CentralSignalRecord[] = [];
+        snap.forEach((docSnap) => {
+          records.push(
+            mapFirestoreDocToSignal(docSnap.id, docSnap.data() as Record<string, unknown>)
+          );
+        });
+        buckets.set(key, records);
+        cacheFlags.set(key, snap.metadata.fromCache);
+        emitMerged();
+      } catch (error) {
+        const formatted = formatFirestoreError(
+          error,
+          OperationType.LIST,
+          `${SIGNALS_COLLECTION}(${key}:init)`
+        );
+        if (key === 'sharedFeed' && onError && !disposed) {
+          onError({
+            code: formatted.code,
+            message: formatted.message,
+            path: SIGNALS_COLLECTION,
+          });
+        }
+      }
+    })
   );
 
-  const unsubscribe = onSnapshot(
-    signalsQuery,
-    (snapshot) => {
-      const records: CentralSignalRecord[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data() as Record<string, unknown>;
-        records.push(mapFirestoreDocToSignal(docSnap.id, data));
-      });
-      records.sort((a, b) => b.createdAt - a.createdAt);
-      onSignalsReceived({
-        signals: records,
-        fromCache: snapshot.metadata.fromCache,
-      });
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, SIGNALS_COLLECTION);
+  // Real-time onSnapshot listeners across sharedFeed (+ admin/owner queries if authenticated)
+  const unsubscribers = queries.map(({ key, queryRef }) =>
+    onSnapshot(
+      queryRef,
+      (snapshot) => {
+        if (disposed) return;
+        const records: CentralSignalRecord[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, unknown>;
+          records.push(mapFirestoreDocToSignal(docSnap.id, data));
+        });
+        buckets.set(key, records);
+        cacheFlags.set(key, snapshot.metadata.fromCache);
+        emitMerged();
+      },
+      (error) => {
+        const formatted = formatFirestoreError(
+          error,
+          OperationType.LIST,
+          `${SIGNALS_COLLECTION}(${key})`
+        );
+        if (key === 'sharedFeed' && onError && !disposed) {
+          onError({
+            code: formatted.code,
+            message: formatted.message,
+            path: SIGNALS_COLLECTION,
+          });
+        }
+      }
+    )
+  );
+
+  return () => {
+    disposed = true;
+    for (const unsub of unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe error
+      }
     }
-  );
-
-  return unsubscribe;
+  };
 }
 
 export async function syncSignalToFirestore(

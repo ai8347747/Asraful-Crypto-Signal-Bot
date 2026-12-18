@@ -1243,6 +1243,7 @@ async function syncGlobalPortfolioSummary(db, pairs) {
     const d = bstDate.getUTCDate();
     const dateKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const dayStartMs = Date.UTC(y, m, d) - BST_OFFSET_MS;
+    const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
 
     let totalCoins = 0;
     let gainers10Count = 0;
@@ -1253,39 +1254,83 @@ async function syncGlobalPortfolioSummary(db, pairs) {
 
     snap.docs.forEach((docSnap) => {
       const s = docSnap.data() || {};
-      const status = String(s.signalStatus || 'ACTIVE');
-      const slTrailed = Boolean(s.slTrailedToBreakeven);
-      const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
+      const status = String(s.signalStatus || s.status || 'ACTIVE')
+        .toUpperCase()
+        .replace(/[_-]+/g, ' ')
+        .trim();
+      const slTrailed =
+        Boolean(s.slTrailedToBreakeven) ||
+        /breakeven|BE\s*✓/i.test(String(s.slBasisLabel || ''));
 
-      if (status === 'ACTIVE') activeSignalsCount += 1;
-      if (status === 'TP HIT' || tp0Hit) tpHitCount += 1;
-      if (status === 'SL HIT' && !slTrailed && !tp0Hit) slHitCount += 1;
+      const sym = String(s.symbol || '').toUpperCase();
+      const entry = Number(s.entryPrice) || 1;
+      const livePrice = priceBySymbol.get(sym) || Number(s.livePriceAtSignal) || entry;
+      const isLong = String(s.direction || 'LONG').toUpperCase() !== 'SHORT';
+      const leverage = Math.max(1, Number(s.recommendedLeverage) || 10);
+      const delta = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
+      const liveRoiPct = delta * leverage * 100;
+      const mfeRoiPct =
+        typeof s.maxFavorableExcursionPct === 'number' && Number.isFinite(s.maxFavorableExcursionPct)
+          ? s.maxFavorableExcursionPct * leverage
+          : 0;
+
+      const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
+      const anyTpHit = status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON' || tp0Hit;
+      const isExplicitSlStatus =
+        status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
+      const isExplicitClosedStatus =
+        status === 'CLOSED' || status === 'COMPLETED' || status === 'EXPIRED' || status === 'REJECTED';
+
+      const stopLoss = Number(s.stopLoss) || 0;
+      const originalStopLoss = Number(s.originalStopLoss) || 0;
+      const realStopLoss = !slTrailed
+        ? stopLoss
+        : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
+        ? originalStopLoss
+        : 0;
+
+      const validExplicitSlHit = isExplicitSlStatus && !slTrailed;
+      const liveSlBreached =
+        !slTrailed &&
+        !isExplicitClosedStatus &&
+        realStopLoss > 0 &&
+        livePrice > 0 &&
+        (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
+
+      const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct);
+      const isWin10 = anyTpHit || peakRoiPct >= 10;
+      const slHit = !isWin10 && (validExplicitSlHit || liveSlBreached);
+      const closedWithRealLoss =
+        !isWin10 &&
+        !slHit &&
+        !slTrailed &&
+        status === 'CLOSED' &&
+        typeof s.slHitPrice === 'number' &&
+        s.slHitPrice > 0 &&
+        liveRoiPct <= 0 &&
+        ((isLong ? (s.slHitPrice - entry) / entry : (entry - s.slHitPrice) / entry) * leverage * 100) < -0.25;
+      const isLoss = slHit || closedWithRealLoss;
+
+      if (isWin10) tpHitCount += 1;
+      else if (isLoss) slHitCount += 1;
+      else activeSignalsCount += 1;
 
       const createdAtMs =
         typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
-          ? s.createdAtMs
+          ? s.createdAtMs < 1e12
+            ? s.createdAtMs * 1000
+            : s.createdAtMs
           : typeof s.createdAt?.toMillis === 'function'
           ? s.createdAt.toMillis()
           : 0;
-      if (createdAtMs < dayStartMs) return;
+
+      // Strictly filter Today by sig.createdAtMs in Asia/Dhaka (BST, UTC+6)
+      if (createdAtMs < dayStartMs || createdAtMs >= dayEndMs) return;
 
       totalCoins += 1;
-      const sym = String(s.symbol || '').toUpperCase();
-      const entry = Number(s.entryPrice) || 1;
-      const livePrice = priceBySymbol.get(sym) || entry;
-      const isLong = s.direction !== 'SHORT';
-      const leverage = Number(s.recommendedLeverage) || 10;
-      const delta = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-      const roiPct = delta * leverage * 100;
-      const anyTpHit = status === 'TP HIT' || tp0Hit;
-      const stopLoss = Number(s.stopLoss) || 0;
-      const slHit =
-        status === 'SL HIT' ||
-        (!anyTpHit && !slTrailed && stopLoss > 0 && (isLong ? livePrice <= stopLoss : livePrice >= stopLoss));
-
-      if (roiPct >= 10 || anyTpHit) {
+      if (isWin10) {
         gainers10Count += 1;
-      } else if (!anyTpHit && !slTrailed && (roiPct < 0 || slHit)) {
+      } else if (isLoss) {
         lossCount += 1;
       }
     });
