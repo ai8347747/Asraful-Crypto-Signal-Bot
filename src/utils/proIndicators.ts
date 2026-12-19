@@ -14,7 +14,7 @@
  *   9. Candle Price Action & Liquidity Sweep — body conviction & rejection wick check
  */
 
-import { TechnicalCandle } from './technicalEngine';
+import type { TechnicalCandle } from './technicalEngine.ts';
 
 export interface ProIndicatorsSnapshot {
   hma21: number;

@@ -2491,8 +2491,8 @@ Rules:
     lastTelegramApiError: undefined as string | undefined,
   };
 
-  // Background 24/7 Telegram Queue Dispatcher Loop (runs alongside Server247ScannerWorker)
-  const telegramQueueTimer = setInterval(async () => {
+  // Background 24/7 Telegram Queue Dispatcher Loop (started after Express binds PORT)
+  const startTelegramQueueLoop = () => setInterval(async () => {
     try {
       for (const item of telegramQueue) {
         if (item.status === 'PENDING') {
@@ -3199,12 +3199,20 @@ Rules:
   }
 
   const PORT = Number(process.env.PORT) || 3000;
+  let startedTelegramQueueTimer: NodeJS.Timeout | null = null;
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT} (${isDevMode ? 'development' : 'production'})`);
+    // Start background Telegram queue dispatcher after Express binds PORT
+    startedTelegramQueueTimer = startTelegramQueueLoop();
     // Start supervised Python FastAPI Quant/ML microservice on 127.0.0.1:8001
     startPythonQuantService();
     // Start 24/7 autonomous market scanner after Express binds PORT
     serverScanner.start();
+  });
+
+  httpServer.on('error', (err) => {
+    console.error(`HTTP server failed to bind 0.0.0.0:${PORT}:`, err);
+    process.exit(1);
   });
 
   // Clean SIGTERM/SIGINT shutdown so Cloud Run deployments & rollouts complete immediately
@@ -3215,7 +3223,7 @@ Rules:
     console.log(`Received ${signal}, shutting down cleanly...`);
     serverScanner.stop();
     stopPythonQuantService();
-    clearInterval(telegramQueueTimer);
+    if (startedTelegramQueueTimer) clearInterval(startedTelegramQueueTimer);
     const forceTimer = setTimeout(() => process.exit(0), 3000);
     forceTimer.unref();
     httpServer.close(async () => {
@@ -3229,4 +3237,7 @@ Rules:
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

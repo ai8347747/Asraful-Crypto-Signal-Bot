@@ -4,14 +4,14 @@
  * Operates strictly on real fetched OHLCV candlestick arrays (minimum 200 confirmed closed candles)
  * plus live Binance Futures Open Interest & live BTCUSDT multi-timeframe context.
  */
-import { analyzeSMC } from './smcEngine';
-import { detectHighBetaProfile } from './highBetaWeighting';
+import { analyzeSMC } from './smcEngine.ts';
+import { detectHighBetaProfile } from './highBetaWeighting.ts';
 import {
   evaluateClimaxExhaustionGate,
   evaluateMarketBreadthConflict,
   getGlobalMarketBreadthSnapshot,
   type ClimaxExhaustionGateResult,
-} from './proIndicators';
+} from './proIndicators.ts';
 
 export interface TechnicalCandle {
   time: number;
