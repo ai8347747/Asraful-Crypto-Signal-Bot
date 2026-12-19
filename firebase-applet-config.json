@@ -1,9 +1,11 @@
 {
+  "projectId": "asraful-crypto-signal",
+  "appId": "1:848223996582:web:bde2ad1f085ccf7eabc267",
   "apiKey": "AIzaSyD3E9SqBApbq2OMx5nVk70019Ud_rZLKh0",
   "authDomain": "asraful-crypto-signal.firebaseapp.com",
-  "projectId": "asraful-crypto-signal",
   "storageBucket": "asraful-crypto-signal.firebasestorage.app",
   "messagingSenderId": "848223996582",
-  "appId": "1:848223996582:web:bde2ad1f085ccf7eabc267",
-  "measurementId": "G-6Y391LFJ9J"
+  "measurementId": "G-6Y391LFJ9J",
+  "oAuthClientId": "848223996582-ml78v22nbaa6hr7q89n12lngi9c0j4st.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
 }

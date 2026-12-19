@@ -108,7 +108,20 @@
         },
         "stopLoss": {
           "type": "number",
-          "description": "Structural ATR stop-loss price."
+          "description": "Current active or breakeven-trailed stop-loss price."
+        },
+        "originalStopLoss": {
+          "type": "number",
+          "description": "Original structural stop-loss price preserved permanently when SL trails to breakeven."
+        },
+        "slBasisLabel": {
+          "type": "string",
+          "description": "Stop-loss basis or breakeven trail label.",
+          "maxLength": 96
+        },
+        "livePriceAtSignal": {
+          "type": "number",
+          "description": "Live exchange price at signal generation time."
         },
         "tp1": {
           "type": "number",
@@ -121,6 +134,39 @@
         "tp3": {
           "type": "number",
           "description": "Extended runner take-profit price."
+        },
+        "tpLevelsHit": {
+          "type": "array",
+          "description": "List of TP tier numbers (e.g. [1, 2]) hit on the live market."
+        },
+        "tp1HitAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when TP1 (+10% ROI) was hit."
+        },
+        "slHitAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when Stop-Loss was hit."
+        },
+        "slHitPrice": {
+          "type": "number",
+          "description": "Executed market price when Stop-Loss was hit."
+        },
+        "slHitReasonSummary": {
+          "type": "string",
+          "description": "Post-mortem summary of Stop-Loss or early exit trigger.",
+          "maxLength": 256
+        },
+        "roiPct": {
+          "type": "number",
+          "description": "Latest or realized leveraged ROI percentage."
+        },
+        "peakRoiPct": {
+          "type": "number",
+          "description": "Maximum favorable leveraged ROI percentage achieved."
+        },
+        "maxFavorableExcursionPct": {
+          "type": "number",
+          "description": "Maximum favorable spot price excursion percentage achieved."
         },
         "slDistancePct": {
           "type": "number",
@@ -194,6 +240,19 @@
           "type": "boolean",
           "description": "Whether SL has trailed to breakeven after TP1 hit."
         },
+        "timeStopTriggered": {
+          "type": "boolean",
+          "description": "Whether 24-bar time-stop protection triggered."
+        },
+        "timeStopAlertAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when time-stop triggered."
+        },
+        "earlyExitReason": {
+          "type": "string",
+          "description": "Early exit / stale trade alert reason.",
+          "maxLength": 160
+        },
         "createdAtMs": {
           "type": "number",
           "description": "Epoch milliseconds when signal was created."
@@ -228,12 +287,12 @@
     },
     "GlobalPortfolioSummary": {
       "title": "GlobalPortfolioSummary",
-      "description": "Shared global real-time portfolio summary document synchronized across web preview, published web app, and Android APK via Firestore onSnapshot.",
+      "description": "Shared global real-time portfolio summary and permanent per-day (YYYY-MM-DD BST) daily summary documents stored in Firestore.",
       "type": "object",
       "properties": {
         "id": {
           "type": "string",
-          "description": "Deterministic summary document ID (e.g. summary).",
+          "description": "Deterministic summary document ID (e.g. summary or YYYY-MM-DD).",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -247,15 +306,23 @@
         },
         "totalCoins": {
           "type": "number",
-          "description": "Total coins signaled today (BST day)."
+          "description": "Total coins signaled on this BST date."
         },
         "gainers10Count": {
           "type": "number",
-          "description": "Count of today's coins achieving 10%+ ROI or TP1 hit."
+          "description": "Count of coins on this BST date achieving 10%+ ROI or TP1 hit."
         },
         "lossCount": {
           "type": "number",
-          "description": "Count of today's coins currently in loss or SL hit."
+          "description": "Count of coins on this BST date in direct SL loss."
+        },
+        "pendingCount": {
+          "type": "number",
+          "description": "Count of still running/pending coins on this BST date."
+        },
+        "resolvedCount": {
+          "type": "number",
+          "description": "Count of resolved (Win + Loss) coins on this BST date."
         },
         "totalSignalsAllTime": {
           "type": "number",
@@ -275,7 +342,53 @@
         },
         "winRatePct": {
           "type": "number",
-          "description": "Overall resolved win rate percentage (0-100)."
+          "description": "Resolved win rate percentage (0-100)."
+        },
+        "netRoiPct": {
+          "type": "number",
+          "description": "Net sum ROI percentage for this BST date."
+        },
+        "avgRoiPct": {
+          "type": "number",
+          "description": "Average ROI percentage across signals on this BST date."
+        },
+        "breakevenEarlyExitCount": {
+          "type": "number",
+          "description": "Count of breakeven / STALE_TRADE signals on this BST date."
+        },
+        "longWins": {
+          "type": "number",
+          "description": "Count of LONG wins on this BST date."
+        },
+        "longTotal": {
+          "type": "number",
+          "description": "Total resolved or total LONG signals on this BST date."
+        },
+        "shortWins": {
+          "type": "number",
+          "description": "Count of SHORT wins on this BST date."
+        },
+        "shortTotal": {
+          "type": "number",
+          "description": "Total resolved or total SHORT signals on this BST date."
+        },
+        "bestCoinSymbol": {
+          "type": "string",
+          "description": "Best performing symbol on this BST date.",
+          "maxLength": 24
+        },
+        "bestCoinRoiPct": {
+          "type": "number",
+          "description": "ROI percentage of best performing coin on this BST date."
+        },
+        "worstCoinSymbol": {
+          "type": "string",
+          "description": "Worst performing symbol on this BST date.",
+          "maxLength": 24
+        },
+        "worstCoinRoiPct": {
+          "type": "number",
+          "description": "ROI percentage of worst performing coin on this BST date."
         },
         "sharedFeed": {
           "type": "boolean",

@@ -5,7 +5,6 @@ import {
   getDoc,
   getDocs,
   getDocsFromServer,
-  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -71,15 +70,17 @@ function writePendingSyncStore(store: PendingSyncStore): void {
       localStorage.removeItem(PENDING_SYNC_STORAGE_KEY);
       return;
     }
-    // Cap queued items to avoid exceeding storage bounds
-    if (keys.length > 200) {
+    try {
+      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(store));
+    } catch {
+      // Only trim oldest queued items if browser localStorage quota is actually exceeded
       const trimmed: Record<string, CentralSignalRecord> = {};
-      for (const k of keys.slice(-200)) {
+      for (const k of keys.slice(-Math.max(100, Math.floor(keys.length / 2)))) {
         trimmed[k] = store.upserts[k];
       }
       store.upserts = trimmed;
+      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(store));
     }
-    localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(store));
   } catch {
     // Ignore storage errors
   }
@@ -309,12 +310,29 @@ export function mapFirestoreDocToSignal(
     signalTier:
       String(data.signalTier || '').toUpperCase() === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
     slTrailedToBreakeven,
+    tp1HitAt: parseFirestoreEpochMs(data.tp1HitAt) ?? undefined,
     slHitAt: parseFirestoreEpochMs(data.slHitAt) ?? undefined,
     slHitPrice:
       typeof data.slHitPrice === 'number' && Number.isFinite(data.slHitPrice)
         ? data.slHitPrice
         : undefined,
+    slHitReasonSummary:
+      typeof data.slHitReasonSummary === 'string' && data.slHitReasonSummary
+        ? data.slHitReasonSummary
+        : undefined,
     slBasisLabel: typeof data.slBasisLabel === 'string' ? data.slBasisLabel : undefined,
+    livePriceAtSignal:
+      typeof data.livePriceAtSignal === 'number' && Number.isFinite(data.livePriceAtSignal)
+        ? data.livePriceAtSignal
+        : undefined,
+    roiPct:
+      typeof data.roiPct === 'number' && Number.isFinite(data.roiPct)
+        ? data.roiPct
+        : undefined,
+    peakRoiPct:
+      typeof data.peakRoiPct === 'number' && Number.isFinite(data.peakRoiPct)
+        ? data.peakRoiPct
+        : undefined,
     maxFavorableExcursionPct:
       typeof data.maxFavorableExcursionPct === 'number' && Number.isFinite(data.maxFavorableExcursionPct)
         ? data.maxFavorableExcursionPct
@@ -325,13 +343,22 @@ export function mapFirestoreDocToSignal(
   };
 
   const hydrated = normalizeSignalRecord(rawRecord);
+  const tp1HitTimestamp = parseFirestoreEpochMs(data.tp1HitAt) ?? createdAtMs;
   const hydratedTpTargets =
-    rawHitLevels.length > 0 && hydrated.tpTargets?.length
-      ? hydrated.tpTargets.map((t) =>
-          !t.hit && rawHitLevels.includes(t.level)
-            ? { ...t, hit: true, hitTimestamp: parseFirestoreEpochMs(data.tp1HitAt) ?? createdAtMs }
-            : t
-        )
+    (rawHitLevels.length > 0 || normalizedStatus === 'TP HIT') && hydrated.tpTargets?.length
+      ? hydrated.tpTargets.map((t, idx) => {
+          const isHit =
+            Boolean(t.hit) ||
+            rawHitLevels.includes(t.level) ||
+            (idx === 0 && normalizedStatus === 'TP HIT');
+          return isHit
+            ? {
+                ...t,
+                hit: true,
+                hitTimestamp: t.hitTimestamp ?? tp1HitTimestamp,
+              }
+            : t;
+        })
       : hydrated.tpTargets;
 
   return {
@@ -353,8 +380,7 @@ function buildCompliantSignalQueries(
       key: 'sharedFeed',
       queryRef: query(
         collection(db, SIGNALS_COLLECTION),
-        where('sharedFeed', '==', true),
-        limit(500)
+        where('sharedFeed', '==', true)
       ),
     },
   ];
@@ -365,15 +391,14 @@ function buildCompliantSignalQueries(
   if (isVerifiedAdmin) {
     queries.push({
       key: 'adminAll',
-      queryRef: query(collection(db, SIGNALS_COLLECTION), limit(500)),
+      queryRef: query(collection(db, SIGNALS_COLLECTION)),
     });
   } else if (uid && auth.currentUser?.emailVerified) {
     queries.push({
       key: 'ownerOwn',
       queryRef: query(
         collection(db, SIGNALS_COLLECTION),
-        where('ownerId', '==', uid),
-        limit(500)
+        where('ownerId', '==', uid)
       ),
     });
   }
@@ -544,6 +569,226 @@ export function subscribeFirestoreSignals(
   };
 }
 
+function computeSanitizedOutcomeFields(
+  signal: CentralSignalRecord,
+  existingData?: Record<string, unknown>
+): Record<string, unknown> {
+  const leverage = Math.min(50, Math.max(1, Math.round(signal.recommendedLeverage || 10)));
+  const entry = Number(signal.entryPrice) || 0;
+  const isLong = signal.direction !== 'SHORT';
+
+  const existingOriginalSl = Number(existingData?.originalStopLoss || 0);
+  const resolvedOriginalSl =
+    existingOriginalSl > 0
+      ? existingOriginalSl
+      : typeof signal.originalStopLoss === 'number' &&
+        Number.isFinite(signal.originalStopLoss) &&
+        signal.originalStopLoss > 0
+      ? signal.originalStopLoss
+      : Number(existingData?.stopLoss || signal.stopLoss) > 0
+      ? Number(existingData?.stopLoss || signal.stopLoss)
+      : undefined;
+
+  const existingHitLevels = Array.isArray(existingData?.tpLevelsHit)
+    ? existingData.tpLevelsHit.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 1)
+    : [];
+  const signalHitLevels = (signal.tpTargets || [])
+    .filter((t) => Boolean(t && t.hit))
+    .map((t) => Number(t.level))
+    .filter((n) => Number.isFinite(n) && n >= 1);
+  const mergedHitLevels = Array.from(new Set([...existingHitLevels, ...signalHitLevels]))
+    .sort((a, b) => a - b)
+    .slice(0, 10);
+  if (signal.signalStatus === 'TP HIT' && !mergedHitLevels.includes(1)) {
+    mergedHitLevels.unshift(1);
+  }
+
+  const tp1HitTimestamp =
+    parseFirestoreEpochMs(signal.tp1HitAt) ??
+    parseFirestoreEpochMs(signal.tpTargets?.find((t) => t.level === 1 && t.hit)?.hitTimestamp) ??
+    parseFirestoreEpochMs(existingData?.tp1HitAt);
+
+  const slHitTimestamp = parseFirestoreEpochMs(signal.slHitAt) ?? parseFirestoreEpochMs(existingData?.slHitAt);
+  const slHitPriceVal =
+    typeof signal.slHitPrice === 'number' && Number.isFinite(signal.slHitPrice) && signal.slHitPrice > 0
+      ? signal.slHitPrice
+      : typeof existingData?.slHitPrice === 'number' && existingData.slHitPrice > 0
+      ? existingData.slHitPrice
+      : undefined;
+
+  const mfeSpotPct = Math.min(
+    500,
+    Math.max(
+      0,
+      Number(
+        Math.max(
+          Number(existingData?.maxFavorableExcursionPct) || 0,
+          Number(signal.maxFavorableExcursionPct) || 0
+        ).toFixed(2)
+      )
+    )
+  );
+
+  let derivedRoiPct =
+    typeof signal.roiPct === 'number' && Number.isFinite(signal.roiPct)
+      ? signal.roiPct
+      : typeof signal.livePriceAtSignal === 'number' &&
+        signal.livePriceAtSignal > 0 &&
+        entry > 0
+      ? ((isLong ? signal.livePriceAtSignal - entry : entry - signal.livePriceAtSignal) / entry) *
+        leverage *
+        100
+      : undefined;
+
+  if (signal.signalStatus === 'SL HIT' && slHitPriceVal && entry > 0) {
+    derivedRoiPct = ((isLong ? slHitPriceVal - entry : entry - slHitPriceVal) / entry) * leverage * 100;
+  } else if (signal.signalStatus === 'TP HIT' && (derivedRoiPct === undefined || derivedRoiPct < 10)) {
+    const highestHitTarget = (signal.tpTargets || [])
+      .filter((t) => t.hit && Number.isFinite(t.price) && t.price > 0)
+      .slice(-1)[0];
+    if (highestHitTarget && entry > 0) {
+      derivedRoiPct =
+        (Math.abs(highestHitTarget.price - entry) / entry) * leverage * 100;
+    } else {
+      derivedRoiPct = Math.max(10, mfeSpotPct * leverage);
+    }
+  }
+
+  const clampedRoiPct =
+    typeof derivedRoiPct === 'number' && Number.isFinite(derivedRoiPct)
+      ? Math.min(5000, Math.max(-1000, Number(derivedRoiPct.toFixed(1))))
+      : undefined;
+
+  const rawPeakRoi = Math.max(
+    Number(existingData?.peakRoiPct) || 0,
+    Number(signal.peakRoiPct) || 0,
+    mfeSpotPct * leverage,
+    clampedRoiPct && clampedRoiPct > 0 ? clampedRoiPct : 0
+  );
+  const clampedPeakRoiPct = Math.min(5000, Math.max(-1000, Number(rawPeakRoi.toFixed(1))));
+
+  const out: Record<string, unknown> = {
+    maxFavorableExcursionPct: mfeSpotPct,
+    peakRoiPct: clampedPeakRoiPct,
+  };
+
+  if (resolvedOriginalSl !== undefined) out.originalStopLoss = resolvedOriginalSl;
+  if (typeof signal.slBasisLabel === 'string' && signal.slBasisLabel.trim()) {
+    out.slBasisLabel = signal.slBasisLabel.trim().slice(0, 96);
+  }
+  if (typeof signal.livePriceAtSignal === 'number' && Number.isFinite(signal.livePriceAtSignal) && signal.livePriceAtSignal > 0) {
+    out.livePriceAtSignal = signal.livePriceAtSignal;
+  }
+  if (mergedHitLevels.length > 0) {
+    out.tpLevelsHit = mergedHitLevels.slice(0, 10);
+  }
+  if (tp1HitTimestamp) {
+    out.tp1HitAt = tp1HitTimestamp;
+  }
+  if (slHitTimestamp) {
+    out.slHitAt = slHitTimestamp;
+  }
+  if (slHitPriceVal !== undefined) {
+    out.slHitPrice = slHitPriceVal;
+  }
+  if (typeof signal.slHitReasonSummary === 'string' && signal.slHitReasonSummary.trim()) {
+    out.slHitReasonSummary = signal.slHitReasonSummary.trim().slice(0, 256);
+  }
+  if (clampedRoiPct !== undefined) {
+    out.roiPct = clampedRoiPct;
+  }
+  if (Boolean(signal.timeStopTriggered) || Boolean(existingData?.timeStopTriggered)) {
+    out.timeStopTriggered = true;
+    const tsAlert =
+      parseFirestoreEpochMs(signal.timeStopAlertAt) ??
+      parseFirestoreEpochMs(existingData?.timeStopAlertAt);
+    if (tsAlert) out.timeStopAlertAt = tsAlert;
+    const reason = (signal.earlyExitReason || (existingData?.earlyExitReason as string | undefined) || '').trim();
+    if (reason) out.earlyExitReason = reason.slice(0, 160);
+  }
+
+  return out;
+}
+
+export function buildFirestoreSignalUpdatePatch(
+  signal: CentralSignalRecord,
+  normalizedSignalStatus: string,
+  normalizedTelegramStatus: string,
+  existingData: Record<string, unknown>,
+  updatedAtValue: unknown
+): Record<string, unknown> {
+  const outcomeFields = computeSanitizedOutcomeFields(signal, existingData);
+  return {
+    signalStatus: normalizedSignalStatus,
+    telegramStatus: normalizedTelegramStatus,
+    stopLoss: signal.stopLoss,
+    slTrailedToBreakeven: Boolean(signal.slTrailedToBreakeven || existingData.slTrailedToBreakeven),
+    ...outcomeFields,
+    updatedAt: updatedAtValue,
+  };
+}
+
+export function buildFirestoreSignalCreatePayload(
+  signal: CentralSignalRecord,
+  docId: string,
+  ownerId: string,
+  normalizedSignalStatus: string,
+  normalizedTelegramStatus: string,
+  timestampValue: unknown
+): Record<string, unknown> {
+  const tp1Price = signal.tpTargets?.[0]?.price ?? signal.tp1 ?? signal.entryPrice;
+  const tp2Price = signal.tpTargets?.[1]?.price ?? signal.tp2 ?? tp1Price;
+  const tp3Price = signal.tpTargets?.[2]?.price ?? signal.tp3 ?? tp2Price;
+  const rawSlDistPct =
+    (Math.abs(signal.entryPrice - signal.stopLoss) / Math.max(signal.entryPrice, 1e-9)) * 100;
+  const slDistPct = Math.min(100, Math.max(0, Number(rawSlDistPct.toFixed(2))));
+  const rawTp1RoiPct =
+    (Math.abs(tp1Price - signal.entryPrice) / Math.max(signal.entryPrice, 1e-9)) *
+    100 *
+    (signal.recommendedLeverage || 10);
+  const tp1RoiPct = Math.min(500, Math.max(0, Number(rawTp1RoiPct.toFixed(1))));
+  const normalizedSymbol = signal.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const allowedSource =
+    signal.source === 'LIVE_SCANNER' ||
+    signal.source === 'AUTO_SCANNER' ||
+    signal.source === 'CLOUD_SCANNER'
+      ? signal.source
+      : 'LIVE_SCANNER';
+  const outcomeFields = computeSanitizedOutcomeFields(signal);
+
+  return {
+    id: docId,
+    symbol: normalizedSymbol,
+    direction: signal.direction,
+    timeframe: (signal.timeframe || '15m').slice(0, 12),
+    exchange: (signal.exchange || 'Binance Futures').slice(0, 64),
+    confidence: Math.min(100, Math.max(0, Math.round(signal.confidence))),
+    entryPrice: signal.entryPrice,
+    recommendedLeverage: Math.min(50, Math.max(1, Math.round(signal.recommendedLeverage || 10))),
+    marginMode: signal.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+    stopLoss: signal.stopLoss,
+    tp1: tp1Price,
+    tp2: tp2Price,
+    tp3: tp3Price,
+    slDistancePct: slDistPct,
+    tp1RoiPct,
+    riskRewardRatio: (signal.riskRewardRatio || '1:1.67').slice(0, 32),
+    signalTier: signal.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+    signalStatus: normalizedSignalStatus,
+    telegramStatus: normalizedTelegramStatus,
+    source: allowedSource,
+    smcReason: (signal.smcReason || 'Multi-Indicator Confluence Setup').slice(0, 250),
+    formattedDhakaTime: (signal.formattedDhakaTime || '').slice(0, 90),
+    ownerId,
+    sharedFeed: true,
+    slTrailedToBreakeven: Boolean(signal.slTrailedToBreakeven),
+    ...outcomeFields,
+    createdAtMs: signal.createdAt || Date.now(),
+    createdAt: timestampValue,
+    updatedAt: timestampValue,
+  };
+}
+
 export async function syncSignalToFirestore(
   signal: CentralSignalRecord
 ): Promise<{ synced: boolean; queued: boolean }> {
@@ -568,28 +813,10 @@ export async function syncSignalToFirestore(
   const sigRef = doc(db, SIGNALS_COLLECTION, docId);
   const isAdmin = user.email === ADMIN_EMAIL;
 
-  const tp1Price = signal.tpTargets?.[0]?.price ?? signal.tp1 ?? signal.entryPrice;
-  const tp2Price = signal.tpTargets?.[1]?.price ?? signal.tp2 ?? tp1Price;
-  const tp3Price = signal.tpTargets?.[2]?.price ?? signal.tp3 ?? tp2Price;
-  const rawSlDistPct =
-    (Math.abs(signal.entryPrice - signal.stopLoss) / Math.max(signal.entryPrice, 1e-9)) * 100;
-  const slDistPct = Math.min(100, Math.max(0, Number(rawSlDistPct.toFixed(2))));
-  const rawTp1RoiPct =
-    (Math.abs(tp1Price - signal.entryPrice) / Math.max(signal.entryPrice, 1e-9)) *
-    100 *
-    (signal.recommendedLeverage || 10);
-  const tp1RoiPct = Math.min(500, Math.max(0, Number(rawTp1RoiPct.toFixed(1))));
   const normalizedSymbol = signal.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!/^[A-Z0-9]{2,20}USDT$/.test(normalizedSymbol)) {
     return { synced: false, queued: false };
   }
-
-  const allowedSource =
-    signal.source === 'LIVE_SCANNER' ||
-    signal.source === 'AUTO_SCANNER' ||
-    signal.source === 'CLOUD_SCANNER'
-      ? signal.source
-      : 'LIVE_SCANNER';
 
   const normalizedTelegramStatus =
     signal.telegramStatus === 'SENDING' ||
@@ -630,50 +857,32 @@ export async function syncSignalToFirestore(
         return { synced: false, queued: false };
       }
 
-      await updateDoc(sigRef, {
-        signalStatus: normalizedSignalStatus,
-        telegramStatus: normalizedTelegramStatus,
-        stopLoss: signal.stopLoss,
-        slTrailedToBreakeven: Boolean(signal.slTrailedToBreakeven),
-        updatedAt: serverTimestamp(),
-      });
+      const patch = buildFirestoreSignalUpdatePatch(
+        signal,
+        normalizedSignalStatus,
+        normalizedTelegramStatus,
+        existingData,
+        serverTimestamp()
+      );
+      await updateDoc(sigRef, patch);
       removePendingUpsert(docId);
       return { synced: true, queued: false };
     }
 
-    await setDoc(sigRef, {
-      id: docId,
-      symbol: normalizedSymbol,
-      direction: signal.direction,
-      timeframe: (signal.timeframe || '15m').slice(0, 12),
-      exchange: (signal.exchange || 'Binance Futures').slice(0, 64),
-      confidence: Math.min(100, Math.max(0, Math.round(signal.confidence))),
-      entryPrice: signal.entryPrice,
-      recommendedLeverage: Math.min(50, Math.max(1, Math.round(signal.recommendedLeverage || 10))),
-      marginMode: signal.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
-      stopLoss: signal.stopLoss,
-      tp1: tp1Price,
-      tp2: tp2Price,
-      tp3: tp3Price,
-      slDistancePct: slDistPct,
-      tp1RoiPct,
-      riskRewardRatio: (signal.riskRewardRatio || '1:1.67').slice(0, 32),
-      signalTier: signal.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-      signalStatus: normalizedSignalStatus,
-      telegramStatus: normalizedTelegramStatus,
-      source: allowedSource,
-      smcReason: (signal.smcReason || 'Multi-Indicator Confluence Setup').slice(0, 250),
-      formattedDhakaTime: (signal.formattedDhakaTime || '').slice(0, 90),
-      ownerId: user.uid,
-      sharedFeed: true,
-      slTrailedToBreakeven: Boolean(signal.slTrailedToBreakeven),
-      createdAtMs: signal.createdAt || Date.now(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const createPayload = buildFirestoreSignalCreatePayload(
+      signal,
+      docId,
+      user.uid,
+      normalizedSignalStatus,
+      normalizedTelegramStatus,
+      serverTimestamp()
+    );
+    await setDoc(sigRef, createPayload);
     removePendingUpsert(docId);
     return { synced: true, queued: false };
   } catch (error) {
+    // Keep signal safely queued for automatic retry if transient/network write failed
+    queuePendingUpsert(signal);
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

@@ -55,10 +55,15 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'symbol', 'direction', 'timeframe', 'exchange', 'confidence',
-          'entryPrice', 'recommendedLeverage', 'marginMode', 'stopLoss',
-          'tp1', 'tp2', 'tp3', 'slDistancePct', 'tp1RoiPct', 'riskRewardRatio',
+          'entryPrice', 'recommendedLeverage', 'marginMode', 'stopLoss', 'originalStopLoss',
+          'slBasisLabel', 'livePriceAtSignal',
+          'tp1', 'tp2', 'tp3', 'tpLevelsHit', 'tp1HitAt',
+          'slHitAt', 'slHitPrice', 'slHitReasonSummary',
+          'roiPct', 'peakRoiPct', 'maxFavorableExcursionPct',
+          'slDistancePct', 'tp1RoiPct', 'riskRewardRatio',
           'signalTier', 'signalStatus', 'telegramStatus', 'source', 'smcReason',
           'formattedDhakaTime', 'ownerId', 'sharedFeed', 'slTrailedToBreakeven',
+          'timeStopTriggered', 'timeStopAlertAt', 'earlyExitReason',
           'createdAtMs', 'createdAt', 'updatedAt'
         ])
         && data.id is string && isValidId(data.id)
@@ -71,9 +76,20 @@ service cloud.firestore {
         && data.recommendedLeverage is number && data.recommendedLeverage >= 1 && data.recommendedLeverage <= 50
         && (!('marginMode' in data) || (data.marginMode is string && data.marginMode in ['ISOLATED', 'CROSS']))
         && data.stopLoss is number && data.stopLoss > 0
+        && (!('originalStopLoss' in data) || (data.originalStopLoss is number && data.originalStopLoss > 0))
+        && (!('slBasisLabel' in data) || (data.slBasisLabel is string && data.slBasisLabel.size() <= 96))
+        && (!('livePriceAtSignal' in data) || (data.livePriceAtSignal is number && data.livePriceAtSignal > 0))
         && data.tp1 is number && data.tp1 > 0
         && (!('tp2' in data) || (data.tp2 is number && data.tp2 > 0))
         && (!('tp3' in data) || (data.tp3 is number && data.tp3 > 0))
+        && (!('tpLevelsHit' in data) || (data.tpLevelsHit is list && data.tpLevelsHit.size() <= 10 && (data.tpLevelsHit.size() == 0 || data.tpLevelsHit[0] is number)))
+        && (!('tp1HitAt' in data) || (data.tp1HitAt is number && data.tp1HitAt >= 0))
+        && (!('slHitAt' in data) || (data.slHitAt is number && data.slHitAt >= 0))
+        && (!('slHitPrice' in data) || (data.slHitPrice is number && data.slHitPrice > 0))
+        && (!('slHitReasonSummary' in data) || (data.slHitReasonSummary is string && data.slHitReasonSummary.size() <= 256))
+        && (!('roiPct' in data) || (data.roiPct is number && data.roiPct >= -1000 && data.roiPct <= 5000))
+        && (!('peakRoiPct' in data) || (data.peakRoiPct is number && data.peakRoiPct >= -1000 && data.peakRoiPct <= 5000))
+        && (!('maxFavorableExcursionPct' in data) || (data.maxFavorableExcursionPct is number && data.maxFavorableExcursionPct >= 0 && data.maxFavorableExcursionPct <= 500))
         && (!('slDistancePct' in data) || (data.slDistancePct is number && data.slDistancePct >= 0 && data.slDistancePct <= 100))
         && (!('tp1RoiPct' in data) || (data.tp1RoiPct is number && data.tp1RoiPct >= 0 && data.tp1RoiPct <= 500))
         && (!('riskRewardRatio' in data) || (data.riskRewardRatio is string && data.riskRewardRatio.size() <= 32))
@@ -86,6 +102,9 @@ service cloud.firestore {
         && data.ownerId is string && isValidId(data.ownerId)
         && data.sharedFeed is bool
         && (!('slTrailedToBreakeven' in data) || data.slTrailedToBreakeven is bool)
+        && (!('timeStopTriggered' in data) || data.timeStopTriggered is bool)
+        && (!('timeStopAlertAt' in data) || (data.timeStopAlertAt is number && data.timeStopAlertAt >= 0))
+        && (!('earlyExitReason' in data) || (data.earlyExitReason is string && data.earlyExitReason.size() <= 160))
         && data.createdAtMs is number && data.createdAtMs > 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -100,20 +119,37 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'dateKey', 'totalCoins', 'gainers10Count', 'lossCount',
+          'pendingCount', 'resolvedCount',
           'totalSignalsAllTime', 'activeSignalsCount', 'tpHitCount',
-          'slHitCount', 'winRatePct', 'sharedFeed', 'ownerId',
-          'createdAt', 'updatedAt'
+          'slHitCount', 'winRatePct',
+          'netRoiPct', 'avgRoiPct', 'breakevenEarlyExitCount',
+          'longWins', 'longTotal', 'shortWins', 'shortTotal',
+          'bestCoinSymbol', 'bestCoinRoiPct', 'worstCoinSymbol', 'worstCoinRoiPct',
+          'sharedFeed', 'ownerId', 'createdAt', 'updatedAt'
         ])
         && data.id is string && isValidId(data.id)
         && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && data.totalCoins is number && data.totalCoins >= 0 && data.totalCoins <= 10000
         && data.gainers10Count is number && data.gainers10Count >= 0 && data.gainers10Count <= 10000
         && data.lossCount is number && data.lossCount >= 0 && data.lossCount <= 10000
+        && (!('pendingCount' in data) || (data.pendingCount is number && data.pendingCount >= 0 && data.pendingCount <= 10000))
+        && (!('resolvedCount' in data) || (data.resolvedCount is number && data.resolvedCount >= 0 && data.resolvedCount <= 10000))
         && data.totalSignalsAllTime is number && data.totalSignalsAllTime >= 0 && data.totalSignalsAllTime <= 100000
         && data.activeSignalsCount is number && data.activeSignalsCount >= 0 && data.activeSignalsCount <= 10000
         && data.tpHitCount is number && data.tpHitCount >= 0 && data.tpHitCount <= 100000
         && data.slHitCount is number && data.slHitCount >= 0 && data.slHitCount <= 100000
         && data.winRatePct is number && data.winRatePct >= 0 && data.winRatePct <= 100
+        && (!('netRoiPct' in data) || (data.netRoiPct is number && data.netRoiPct >= -100000 && data.netRoiPct <= 100000))
+        && (!('avgRoiPct' in data) || (data.avgRoiPct is number && data.avgRoiPct >= -10000 && data.avgRoiPct <= 10000))
+        && (!('breakevenEarlyExitCount' in data) || (data.breakevenEarlyExitCount is number && data.breakevenEarlyExitCount >= 0 && data.breakevenEarlyExitCount <= 10000))
+        && (!('longWins' in data) || (data.longWins is number && data.longWins >= 0 && data.longWins <= 10000))
+        && (!('longTotal' in data) || (data.longTotal is number && data.longTotal >= 0 && data.longTotal <= 10000))
+        && (!('shortWins' in data) || (data.shortWins is number && data.shortWins >= 0 && data.shortWins <= 10000))
+        && (!('shortTotal' in data) || (data.shortTotal is number && data.shortTotal >= 0 && data.shortTotal <= 10000))
+        && (!('bestCoinSymbol' in data) || (data.bestCoinSymbol is string && data.bestCoinSymbol.size() <= 24))
+        && (!('bestCoinRoiPct' in data) || (data.bestCoinRoiPct is number && data.bestCoinRoiPct >= -10000 && data.bestCoinRoiPct <= 10000))
+        && (!('worstCoinSymbol' in data) || (data.worstCoinSymbol is string && data.worstCoinSymbol.size() <= 24))
+        && (!('worstCoinRoiPct' in data) || (data.worstCoinRoiPct is number && data.worstCoinRoiPct >= -10000 && data.worstCoinRoiPct <= 10000))
         && data.sharedFeed is bool && data.sharedFeed == true
         && data.ownerId is string && isValidId(data.ownerId)
         && data.createdAt is timestamp
@@ -192,11 +228,21 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().createdAtMs == existing().createdAtMs
         && incoming().updatedAt == request.time
-        && (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['signalStatus', 'telegramStatus', 'stopLoss', 'slTrailedToBreakeven', 'updatedAt']));
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'signalStatus', 'telegramStatus', 'stopLoss', 'originalStopLoss',
+            'slTrailedToBreakeven', 'slBasisLabel', 'livePriceAtSignal',
+            'tpLevelsHit', 'tp1HitAt', 'slHitAt', 'slHitPrice', 'slHitReasonSummary',
+            'roiPct', 'peakRoiPct', 'maxFavorableExcursionPct',
+            'timeStopTriggered', 'timeStopAlertAt', 'earlyExitReason',
+            'updatedAt'
+          ])
+        );
       allow delete: if isValidId(signalId) && isVerifiedUser() && (existing().ownerId == request.auth.uid || isAdmin());
     }
 
-    // Shared Global Portfolio Summary Collection (Real-Time Sync Across Web & Android APK)
+    // Shared Global Portfolio Summary & Permanent Daily Summary Collection
     match /global_portfolio/{summaryId} {
       allow get: if isValidId(summaryId) && (resource == null || existing().sharedFeed == true || isAdmin());
       allow list: if existing().sharedFeed == true || isAdmin();
@@ -219,8 +265,13 @@ service cloud.firestore {
           isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'dateKey', 'totalCoins', 'gainers10Count', 'lossCount',
+            'pendingCount', 'resolvedCount',
             'totalSignalsAllTime', 'activeSignalsCount', 'tpHitCount',
-            'slHitCount', 'winRatePct', 'updatedAt'
+            'slHitCount', 'winRatePct',
+            'netRoiPct', 'avgRoiPct', 'breakevenEarlyExitCount',
+            'longWins', 'longTotal', 'shortWins', 'shortTotal',
+            'bestCoinSymbol', 'bestCoinRoiPct', 'worstCoinSymbol', 'worstCoinRoiPct',
+            'updatedAt'
           ])
         );
       allow delete: if isValidId(summaryId) && isAdmin();

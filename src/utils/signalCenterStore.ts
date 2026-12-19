@@ -73,9 +73,12 @@ export interface CentralSignalRecord {
   signalTierLabel?: string;
   slTrailedToBreakeven?: boolean;
   originalStopLoss?: number;
+  tp1HitAt?: number;
   slHitAt?: number;
   slHitPrice?: number;
   slHitReasonSummary?: string;
+  roiPct?: number;
+  peakRoiPct?: number;
   maxFavorableExcursionPct?: number;
   timeStopTriggered?: boolean;
   timeStopAlertAt?: number;
@@ -308,7 +311,7 @@ export function normalizeSignalRecord(sig: CentralSignalRecord): CentralSignalRe
 export const CANONICAL_SIGNALS_STORAGE_KEY = 'asraful_crypto_signals_v1';
 const LEGACY_VIP_STORAGE_KEY = 'asraful_vip_signals_v1';
 const LEGACY_ALL_STORAGE_KEY = 'asraful_all_signals_v1';
-export const MAX_PERSISTED_SIGNALS = 500;
+export const MAX_PERSISTED_SIGNALS = 2000;
 
 const STALE_HARDCODED_FALLBACK_PRICES = [46700, 46701, 46640, 46687, 46458];
 
@@ -360,8 +363,7 @@ export function loadPersistedSignals(): CentralSignalRecord[] {
       const cleaned = purgeUnverifiedSignals(parsedCollections);
       const normalized = cleaned
         .map((item: CentralSignalRecord) => normalizeSignalRecord(item))
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .slice(0, MAX_PERSISTED_SIGNALS);
+        .sort((a, b) => b.createdAt - a.createdAt);
       savePersistedSignals(normalized);
       return normalized;
     }
@@ -377,10 +379,15 @@ export function savePersistedSignals(records: CentralSignalRecord[]): void {
   try {
     const sorted = purgeUnverifiedSignals([...records])
       .map(normalizeSignalRecord)
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, MAX_PERSISTED_SIGNALS);
-    const serialized = JSON.stringify(sorted);
-    localStorage.setItem(CANONICAL_SIGNALS_STORAGE_KEY, serialized);
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const boundedForCache = sorted.slice(0, MAX_PERSISTED_SIGNALS);
+    try {
+      localStorage.setItem(CANONICAL_SIGNALS_STORAGE_KEY, JSON.stringify(boundedForCache));
+    } catch {
+      // Fallback if browser localStorage quota is nearly full: shrink local cache only (Firestore retains all records)
+      const fallbackSlice = boundedForCache.slice(0, 300);
+      localStorage.setItem(CANONICAL_SIGNALS_STORAGE_KEY, JSON.stringify(fallbackSlice));
+    }
   } catch (e) {
     console.error('Failed to persist signals:', e);
   }
@@ -399,8 +406,7 @@ export function clearPersistedSignals(): void {
 export function exportSignalsHistoryJson(records: CentralSignalRecord[]): string {
   const cleaned = purgeUnverifiedSignals(records)
     .map(normalizeSignalRecord)
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .slice(0, MAX_PERSISTED_SIGNALS);
+    .sort((a, b) => b.createdAt - a.createdAt);
   return JSON.stringify(
     {
       app: 'Asraful Crypto Signal',
@@ -438,9 +444,7 @@ export function parseAndRestoreSignalsJson(
       mergedMap.set(r.id, r);
     }
 
-    const merged = Array.from(mergedMap.values())
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, MAX_PERSISTED_SIGNALS);
+    const merged = Array.from(mergedMap.values()).sort((a, b) => b.createdAt - a.createdAt);
     savePersistedSignals(merged);
     return { importedCount: incoming.length, merged };
   } catch (err: any) {

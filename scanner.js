@@ -108,11 +108,8 @@ function initFirebaseAdmin() {
   }
 
   const appletConfig = loadAppletFirebaseConfig();
-  const projectId = serviceAccount.project_id || appletConfig.projectId;
+  const projectId = serviceAccount.project_id || appletConfig.projectId || 'asraful-crypto-signal';
   const explicitDbId = (process.env.FIREBASE_DATABASE_ID || '').trim();
-  const databaseId =
-    explicitDbId ||
-    (appletConfig.projectId && projectId === appletConfig.projectId ? String(appletConfig.firestoreDatabaseId || '').trim() : '');
 
   const app = getApps().length
     ? getApp()
@@ -121,10 +118,10 @@ function initFirebaseAdmin() {
         projectId,
       });
 
-  // Bind to Enterprise Firestore databaseId only when explicitly provided or targeting the applet project
+  // Connect to (default) Firestore database for asraful-crypto-signal unless FIREBASE_DATABASE_ID is explicitly set
   const db =
-    databaseId && databaseId !== '(default)'
-      ? getFirestore(app, databaseId)
+    explicitDbId && explicitDbId !== '(default)'
+      ? getFirestore(app, explicitDbId)
       : getFirestore(app);
   const messaging = getMessaging(app);
 
@@ -843,15 +840,22 @@ async function saveSignalToFirestore(db, sig, telegramStatus) {
     symbol: sig.symbol,
     direction: sig.direction,
     timeframe: sig.timeframe,
-    exchange: sig.source || 'Binance Futures',
+    exchange: sig.source || 'OKX / Multi-Exchange',
     confidence: Math.round(sig.confidence),
     entryPrice: sig.entryPrice,
+    livePriceAtSignal: sig.entryPrice,
     recommendedLeverage: sig.leverage,
     marginMode: 'CROSS',
     stopLoss: sig.stopLoss,
+    originalStopLoss: sig.stopLoss,
+    slBasisLabel: 'Structural ATR Stop-Loss',
     tp1: sig.tp1,
     tp2: sig.tp2,
     tp3: sig.tp3,
+    tpLevelsHit: [],
+    roiPct: 0,
+    peakRoiPct: 0,
+    maxFavorableExcursionPct: 0,
     slDistancePct: Number(sig.slDistancePct.toFixed(2)),
     tp1RoiPct: Number(sig.tp1RoiPct.toFixed(1)),
     riskRewardRatio: rrRatio,
@@ -1118,11 +1122,19 @@ async function updateOpenFirestoreSignals(db, pairs) {
           : now - 30 * 60_000;
       const leverage = Number(data.recommendedLeverage) || 10;
       const slTrailed = Boolean(data.slTrailedToBreakeven);
+      const tp2 = Number(data.tp2) || 0;
+      const tp3 = Number(data.tp3) || 0;
 
       let hitTp1 = false;
       let hitSl = false;
       let hitTimestamp = now;
       let slHitPrice = livePrice;
+      let maxSpotFavPct = Math.max(0, Number(data.maxFavorableExcursionPct) || 0);
+      const hitLevels = new Set(
+        Array.isArray(data.tpLevelsHit)
+          ? data.tpLevelsHit.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 1)
+          : []
+      );
 
       // 1. Chronological candle high/low sweep since signal creation (catches wicks between 15m cron runs)
       try {
@@ -1131,9 +1143,15 @@ async function updateOpenFirestoreSignals(db, pairs) {
         const recentCandles = await fetchCandles(symbol, tf, 160);
         for (const bar of recentCandles) {
           if (!bar || bar.time + (tf === '5m' ? 300_000 : 900_000) < createdAtMs) continue;
+          const barFavPct = Math.max(
+            0,
+            ((isLong ? bar.high - entryPrice : entryPrice - bar.low) / entryPrice) * 100
+          );
+          if (barFavPct > maxSpotFavPct) maxSpotFavPct = barFavPct;
+
           const barTp1 =
             (Number.isFinite(tp1) && tp1 > 0 && (isLong ? bar.high >= tp1 : bar.low <= tp1)) ||
-            (((isLong ? bar.high - entryPrice : entryPrice - bar.low) / entryPrice) * leverage * 100 >= 10);
+            (barFavPct * leverage >= 10);
           const barSl =
             !slTrailed &&
             Number.isFinite(stopLoss) &&
@@ -1147,6 +1165,9 @@ async function updateOpenFirestoreSignals(db, pairs) {
             if (distTp <= distSl) {
               hitTp1 = true;
               hitTimestamp = bar.time;
+              hitLevels.add(1);
+              if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
+              if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
             } else {
               hitSl = true;
               hitTimestamp = bar.time;
@@ -1156,6 +1177,9 @@ async function updateOpenFirestoreSignals(db, pairs) {
           } else if (barTp1) {
             hitTp1 = true;
             hitTimestamp = bar.time;
+            hitLevels.add(1);
+            if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
+            if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
             break;
           } else if (barSl) {
             hitSl = true;
@@ -1168,13 +1192,22 @@ async function updateOpenFirestoreSignals(db, pairs) {
         // Continue to instant live price evaluation below
       }
 
+      const liveSpotFavPct = Math.max(
+        0,
+        ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * 100
+      );
+      if (liveSpotFavPct > maxSpotFavPct) maxSpotFavPct = liveSpotFavPct;
+      const liveRoiPct =
+        ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * leverage * 100;
+
       // 2. Instant live ticker evaluation
       if (!hitTp1 && !hitSl) {
-        const liveRoiPct =
-          ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * leverage * 100;
         if ((Number.isFinite(tp1) && tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) || liveRoiPct >= 10) {
           hitTp1 = true;
           hitTimestamp = now;
+          hitLevels.add(1);
+          if (tp2 > 0 && (isLong ? livePrice >= tp2 : livePrice <= tp2)) hitLevels.add(2);
+          if (tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3)) hitLevels.add(3);
         } else if (
           !slTrailed &&
           Number.isFinite(stopLoss) &&
@@ -1187,32 +1220,46 @@ async function updateOpenFirestoreSignals(db, pairs) {
         }
       }
 
+      const clampedMfe = Number(Math.min(500, Math.max(0, maxSpotFavPct)).toFixed(2));
+      const peakRoiPct = Number(
+        Math.min(5000, Math.max(-1000, Number(data.peakRoiPct) || 0, clampedMfe * leverage, liveRoiPct)).toFixed(1)
+      );
+
       if (hitTp1) {
         tpHits += 1;
-        const tpTargets = Array.isArray(data.tpTargets)
-          ? data.tpTargets.map((t, idx) =>
-              idx === 0 ? { ...t, hit: true, hitAt: t.hitAt || hitTimestamp, hitTimestamp: t.hitTimestamp || hitTimestamp } : t
-            )
-          : undefined;
+        const tpLevelsArray = Array.from(hitLevels).sort((a, b) => a - b);
+        const realizedTpRoi = Number(Math.max(10, liveRoiPct, peakRoiPct).toFixed(1));
         const patch = {
           signalStatus: 'TP HIT',
+          tp1HitAt: Number(data.tp1HitAt) || hitTimestamp,
+          tpLevelsHit: tpLevelsArray,
           originalStopLoss: Number(data.originalStopLoss) || stopLoss,
           stopLoss: entryPrice,
           slTrailedToBreakeven: true,
+          slBasisLabel: 'Breakeven ✓ (10% ROI TP1 Hit)',
+          roiPct: realizedTpRoi,
+          peakRoiPct: Math.max(peakRoiPct, realizedTpRoi),
+          maxFavorableExcursionPct: clampedMfe,
           updatedAt: FieldValue.serverTimestamp(),
-          ...(tpTargets ? { tpTargets } : {}),
         };
         await docSnap.ref.set(patch, { merge: true }).catch((e) => {
           console.warn(`Failed updating TP HIT for ${docSnap.id}: ${e.message}`);
         });
       } else if (hitSl) {
         slHits += 1;
+        const slRoiPct = Number(
+          (((isLong ? slHitPrice - entryPrice : entryPrice - slHitPrice) / entryPrice) * leverage * 100).toFixed(1)
+        );
         await docSnap.ref
           .set(
             {
               signalStatus: 'SL HIT',
+              originalStopLoss: Number(data.originalStopLoss) || stopLoss,
               slHitAt: hitTimestamp,
               slHitPrice,
+              roiPct: slRoiPct,
+              peakRoiPct: Number(Math.max(Number(data.peakRoiPct) || 0, clampedMfe * leverage).toFixed(1)),
+              maxFavorableExcursionPct: clampedMfe,
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
@@ -1244,20 +1291,36 @@ async function syncGlobalPortfolioSummary(db, pairs) {
 
     const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
     const nowMs = Date.now();
-    const bstDate = new Date(nowMs + BST_OFFSET_MS);
-    const y = bstDate.getUTCFullYear();
-    const m = bstDate.getUTCMonth();
-    const d = bstDate.getUTCDate();
-    const dateKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    const dayStartMs = Date.UTC(y, m, d) - BST_OFFSET_MS;
-    const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+    const bstNow = new Date(nowMs + BST_OFFSET_MS);
+    const todayKey = `${bstNow.getUTCFullYear()}-${String(bstNow.getUTCMonth() + 1).padStart(2, '0')}-${String(
+      bstNow.getUTCDate()
+    ).padStart(2, '0')}`;
 
-    let totalCoins = 0;
-    let gainers10Count = 0;
-    let lossCount = 0;
-    let activeSignalsCount = 0;
-    let tpHitCount = 0;
-    let slHitCount = 0;
+    const dayBuckets = new Map();
+    let totalTpAllTime = 0;
+    let totalSlAllTime = 0;
+    let totalActiveAllTime = 0;
+
+    const getOrCreateBucket = (dk) => {
+      if (!dayBuckets.has(dk)) {
+        dayBuckets.set(dk, {
+          dateKey: dk,
+          totalCoins: 0,
+          gainers10Count: 0,
+          lossCount: 0,
+          pendingCount: 0,
+          netRoiSum: 0,
+          breakevenEarlyExitCount: 0,
+          longWins: 0,
+          longTotal: 0,
+          shortWins: 0,
+          shortTotal: 0,
+          bestCoin: null,
+          worstCoin: null,
+        });
+      }
+      return dayBuckets.get(dk);
+    };
 
     snap.docs.forEach((docSnap) => {
       const s = docSnap.data() || {};
@@ -1280,9 +1343,17 @@ async function syncGlobalPortfolioSummary(db, pairs) {
         typeof s.maxFavorableExcursionPct === 'number' && Number.isFinite(s.maxFavorableExcursionPct)
           ? s.maxFavorableExcursionPct * leverage
           : 0;
+      const storedPeakRoiPct =
+        typeof s.peakRoiPct === 'number' && Number.isFinite(s.peakRoiPct) ? s.peakRoiPct : 0;
 
       const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
-      const anyTpHit = status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON' || tp0Hit;
+      const anyTpHit =
+        status === 'TP HIT' ||
+        status === 'TP1' ||
+        status === 'WIN' ||
+        status === 'WON' ||
+        tp0Hit ||
+        Boolean(s.tp1HitAt);
       const isExplicitSlStatus =
         status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
       const isExplicitClosedStatus =
@@ -1304,8 +1375,8 @@ async function syncGlobalPortfolioSummary(db, pairs) {
         livePrice > 0 &&
         (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
 
-      const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct);
-      const isWin10 = anyTpHit || peakRoiPct >= 10;
+      const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct, storedPeakRoiPct);
+      const isWin10 = anyTpHit || (!validExplicitSlHit && peakRoiPct >= 10);
       const slHit = !isWin10 && (validExplicitSlHit || liveSlBreached);
       const closedWithRealLoss =
         !isWin10 &&
@@ -1318,6 +1389,10 @@ async function syncGlobalPortfolioSummary(db, pairs) {
         ((isLong ? (s.slHitPrice - entry) / entry : (entry - s.slHitPrice) / entry) * leverage * 100) < -0.25;
       const isLoss = slHit || closedWithRealLoss;
 
+      if (isWin10) totalTpAllTime += 1;
+      else if (isLoss) totalSlAllTime += 1;
+      else totalActiveAllTime += 1;
+
       const createdAtMs =
         typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
           ? s.createdAtMs < 1e12
@@ -1326,53 +1401,112 @@ async function syncGlobalPortfolioSummary(db, pairs) {
           : typeof s.createdAt?.toMillis === 'function'
           ? s.createdAt.toMillis()
           : 0;
+      if (createdAtMs <= 0) return;
 
-      // Strictly filter Today by sig.createdAtMs in Asia/Dhaka (BST, UTC+6)
-      if (createdAtMs < dayStartMs || createdAtMs >= dayEndMs) return;
+      const bDate = new Date(createdAtMs + BST_OFFSET_MS);
+      const dk = `${bDate.getUTCFullYear()}-${String(bDate.getUTCMonth() + 1).padStart(2, '0')}-${String(
+        bDate.getUTCDate()
+      ).padStart(2, '0')}`;
+      const bucket = getOrCreateBucket(dk);
 
-      totalCoins += 1;
+      const slExitPrice =
+        typeof s.slHitPrice === 'number' && s.slHitPrice > 0 ? s.slHitPrice : realStopLoss || livePrice;
+      const slExitRoi =
+        entry > 0 ? ((isLong ? slExitPrice - entry : entry - slExitPrice) / entry) * leverage * 100 : 0;
+      const displayRoiPct = Number(
+        (isWin10
+          ? Math.max(liveRoiPct, peakRoiPct, 10)
+          : isLoss
+          ? slExitRoi
+          : liveRoiPct
+        ).toFixed(1)
+      );
+
+      bucket.totalCoins += 1;
+      bucket.netRoiSum += displayRoiPct;
+      if (isLong) bucket.longTotal += 1;
+      else bucket.shortTotal += 1;
+
       if (isWin10) {
-        gainers10Count += 1;
-        tpHitCount += 1;
+        bucket.gainers10Count += 1;
+        if (isLong) bucket.longWins += 1;
+        else bucket.shortWins += 1;
       } else if (isLoss) {
-        lossCount += 1;
-        slHitCount += 1;
+        bucket.lossCount += 1;
       } else {
-        activeSignalsCount += 1;
+        bucket.pendingCount += 1;
+      }
+
+      if (slTrailed || Boolean(s.timeStopTriggered) || /STALE_TRADE|EARLY_EXIT/i.test(String(s.earlyExitReason || ''))) {
+        bucket.breakevenEarlyExitCount += 1;
+      }
+
+      if (!bucket.bestCoin || displayRoiPct > bucket.bestCoin.roiPct) {
+        bucket.bestCoin = { symbol: sym, roiPct: displayRoiPct };
+      }
+      if (!bucket.worstCoin || displayRoiPct < bucket.worstCoin.roiPct) {
+        bucket.worstCoin = { symbol: sym, roiPct: displayRoiPct };
       }
     });
 
-    const resolved = tpHitCount + slHitCount;
-    const winRatePct = resolved > 0 ? Number(((tpHitCount / resolved) * 100).toFixed(1)) : 0;
+    const todayBucket = getOrCreateBucket(todayKey);
 
-    const summaryRef = db.collection('global_portfolio').doc('summary');
-    const existing = await summaryRef.get();
-    const metricsPayload = {
-      id: 'summary',
-      dateKey,
-      totalCoins,
-      gainers10Count,
-      lossCount,
-      totalSignalsAllTime: snap.size,
-      activeSignalsCount,
-      tpHitCount,
-      slHitCount,
-      winRatePct,
-      sharedFeed: true,
-      updatedAt: FieldValue.serverTimestamp(),
+    const upsertSummaryDoc = async (docId, bucket) => {
+      const resolved = bucket.gainers10Count + bucket.lossCount;
+      const winRatePct = resolved > 0 ? Number(((bucket.gainers10Count / resolved) * 100).toFixed(1)) : 0;
+      const avgRoiPct =
+        bucket.totalCoins > 0 ? Number((bucket.netRoiSum / bucket.totalCoins).toFixed(1)) : 0;
+
+      const docRef = db.collection('global_portfolio').doc(docId);
+      const existing = await docRef.get();
+      const metricsPayload = {
+        id: docId,
+        dateKey: bucket.dateKey,
+        totalCoins: bucket.totalCoins,
+        gainers10Count: bucket.gainers10Count,
+        lossCount: bucket.lossCount,
+        pendingCount: bucket.pendingCount,
+        resolvedCount: resolved,
+        totalSignalsAllTime: snap.size,
+        activeSignalsCount: totalActiveAllTime,
+        tpHitCount: totalTpAllTime,
+        slHitCount: totalSlAllTime,
+        winRatePct,
+        netRoiPct: Number(bucket.netRoiSum.toFixed(1)),
+        avgRoiPct,
+        breakevenEarlyExitCount: bucket.breakevenEarlyExitCount,
+        longWins: bucket.longWins,
+        longTotal: bucket.longTotal,
+        shortWins: bucket.shortWins,
+        shortTotal: bucket.shortTotal,
+        ...(bucket.bestCoin
+          ? { bestCoinSymbol: bucket.bestCoin.symbol.slice(0, 24), bestCoinRoiPct: bucket.bestCoin.roiPct }
+          : {}),
+        ...(bucket.worstCoin && bucket.totalCoins >= 2
+          ? { worstCoinSymbol: bucket.worstCoin.symbol.slice(0, 24), worstCoinRoiPct: bucket.worstCoin.roiPct }
+          : {}),
+        sharedFeed: true,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+
+      if (existing.exists) {
+        await docRef.set(metricsPayload, { merge: true });
+      } else {
+        await docRef.set({
+          ...metricsPayload,
+          ownerId: 'cloud-scanner',
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      }
     };
 
-    if (existing.exists) {
-      await summaryRef.set(metricsPayload, { merge: true });
-    } else {
-      await summaryRef.set({
-        ...metricsPayload,
-        ownerId: 'cloud-scanner',
-        createdAt: FieldValue.serverTimestamp(),
-      });
+    await upsertSummaryDoc('summary', todayBucket);
+    for (const [dk, bucket] of dayBuckets.entries()) {
+      await upsertSummaryDoc(dk, bucket);
     }
+
     console.log(
-      `Synced /global_portfolio/summary (${dateKey}): Total=${totalCoins}, 10%+ROI=${gainers10Count}, Loss=${lossCount}, All=${snap.size}.`
+      `Synced /global_portfolio/summary (${todayKey}) + ${dayBuckets.size} permanent daily summary doc(s): Today Total=${todayBucket.totalCoins}, 10%+ROI=${todayBucket.gainers10Count}, Loss=${todayBucket.lossCount}, All=${snap.size}.`
     );
   } catch (err) {
     console.warn(`Failed syncing /global_portfolio/summary: ${err.message}`);

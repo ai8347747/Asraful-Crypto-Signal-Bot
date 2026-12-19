@@ -264,7 +264,7 @@ import {
   GlobalPortfolioSummaryDoc,
   computeCanonicalPortfolioSummary,
   subscribeGlobalPortfolioSummary,
-  syncGlobalPortfolioSummaryToFirestore,
+  syncAllDailySummariesToFirestore,
 } from './services/globalPortfolioSync';
 import { fetchSharedIndicatorWeightsFromFirestore } from './services/firestoreWeightsSync';
 import {
@@ -1282,7 +1282,16 @@ export default function App() {
         setPendingCloudSyncCount(getPendingSignalSyncCount());
       })
       .catch((err) => {
-        console.warn('Cloud signal sync error:', err instanceof Error ? err.message : err);
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[Cloud Signal Sync Error]', msg);
+        setPendingCloudSyncCount(getPendingSignalSyncCount());
+        setFirestoreSyncError((prev) =>
+          prev ?? {
+            code: /permission/i.test(msg) ? 'permission-denied' : 'write-error',
+            message: msg,
+            path: `signals/${record.id}`,
+          }
+        );
       });
   }, []);
 
@@ -1396,6 +1405,18 @@ export default function App() {
                     Boolean(cloudSig.slTrailedToBreakeven) || Boolean(existing.slTrailedToBreakeven),
                   slHitAt: cloudSig.slHitAt ?? existing.slHitAt,
                   slHitPrice: cloudSig.slHitPrice ?? existing.slHitPrice,
+                  slHitReasonSummary: cloudSig.slHitReasonSummary ?? existing.slHitReasonSummary,
+                  tp1HitAt: cloudSig.tp1HitAt ?? existing.tp1HitAt,
+                  roiPct: cloudSig.roiPct ?? existing.roiPct,
+                  peakRoiPct: Math.max(
+                    cloudSig.peakRoiPct ?? 0,
+                    existing.peakRoiPct ?? 0
+                  ) || undefined,
+                  maxFavorableExcursionPct:
+                    Math.max(
+                      cloudSig.maxFavorableExcursionPct ?? 0,
+                      existing.maxFavorableExcursionPct ?? 0
+                    ) || undefined,
                   sizing: existing.sizing ?? cloudSig.sizing,
                   telemetry: existing.telemetry ?? cloudSig.telemetry,
                 }
@@ -1417,9 +1438,7 @@ export default function App() {
           }
         }
 
-        const sorted = nextRecords
-          .sort((a, b) => b.createdAt - a.createdAt)
-          .slice(0, 500);
+        const sorted = nextRecords.sort((a, b) => b.createdAt - a.createdAt);
         savePersistedSignals(sorted);
         return sorted;
       });
@@ -1496,8 +1515,8 @@ export default function App() {
     return unsubscribe;
   }, [firebaseAuthReady]);
 
-  // 3. Debounced publisher: keeps `/global_portfolio/summary` synchronized in Firestore whenever an email-verified user
-  // receives updated live signals or live TP1/SL price outcomes (skips no-op writes for quota efficiency).
+  // 3. Debounced publisher: permanently saves `/global_portfolio/summary` (Today) AND
+  //    `/global_portfolio/{YYYY-MM-DD}` (per-day historical daily summaries) in Firestore.
   const lastPortfolioSyncSigRef = useRef<string>('');
   useEffect(() => {
     if (!firebaseAuthReady || !firebaseEmailVerified || !firestoreSyncedOnceRef.current) return;
@@ -1521,8 +1540,14 @@ export default function App() {
 
     const timer = window.setTimeout(() => {
       lastPortfolioSyncSigRef.current = sigKey;
-      void syncGlobalPortfolioSummaryToFirestore(metrics).catch((err) => {
-        console.warn('Global portfolio summary sync skipped:', err instanceof Error ? err.message : err);
+      void syncAllDailySummariesToFirestore(signalCenterRecords, {
+        livePrices: rtStats.livePrices,
+        discoveredPriceMap,
+      }).catch((err) => {
+        console.error(
+          '[Global Portfolio Daily Summary Sync Error]',
+          err instanceof Error ? err.message : err
+        );
       });
     }, 1500);
 
@@ -1782,6 +1807,8 @@ export default function App() {
         telegramError: undefined,
       });
       upsertSignalCenterRecord(sendingSignal);
+      // Persist immediately to Firestore on generation (never wait for Telegram response)
+      pushSignalToCloud(sendingSignal);
       // Register live signal with the 24/7 server scanner so TP/SL continues tracking even if browser closes
       void fetch('/api/scanner/track-signal', {
         method: 'POST',
@@ -2352,9 +2379,12 @@ export default function App() {
             smcReason: String(raw.smcReason || '24/7 Server Bot Multi-Pillar Signal'),
             formattedDhakaTime: String(raw.formattedDhakaTime || ''),
             createdAt: Number(raw.createdAt) || Date.now(),
+            tp1HitAt: typeof raw.tp1HitAt === 'number' ? raw.tp1HitAt : undefined,
             slHitAt: typeof raw.slHitAt === 'number' ? raw.slHitAt : undefined,
             slHitPrice: typeof raw.slHitPrice === 'number' ? raw.slHitPrice : undefined,
             slBasisLabel: typeof raw.slBasisLabel === 'string' ? raw.slBasisLabel : undefined,
+            roiPct: typeof raw.roiPct === 'number' ? raw.roiPct : undefined,
+            peakRoiPct: typeof raw.peakRoiPct === 'number' ? raw.peakRoiPct : undefined,
             maxFavorableExcursionPct:
               typeof raw.maxFavorableExcursionPct === 'number' ? raw.maxFavorableExcursionPct : undefined,
             timeStopTriggered: Boolean(raw.timeStopTriggered),
@@ -2382,7 +2412,8 @@ export default function App() {
           normalizedIncoming.push(normalizedWithHits);
 
           if (firebaseEmailVerified) {
-            const statusKey = `${id}:${normalizedWithHits.signalStatus}`;
+            const hitCount = (normalizedWithHits.tpTargets || []).filter((t) => t.hit).length;
+            const statusKey = `${id}:${normalizedWithHits.signalStatus}:${normalizedWithHits.slTrailedToBreakeven ? 1 : 0}:${hitCount}:${normalizedWithHits.timeStopTriggered ? 1 : 0}`;
             if (!syncedServerSignalIdsRef.current.has(statusKey)) {
               syncedServerSignalIdsRef.current.add(statusKey);
               pushSignalToCloud(normalizedWithHits);
@@ -2474,9 +2505,7 @@ export default function App() {
             }
 
             if (!changed) return prev;
-            const nextList = Array.from(map.values())
-              .sort((a, b) => b.createdAt - a.createdAt)
-              .slice(0, 500);
+            const nextList = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
             savePersistedSignals(nextList);
             return nextList;
           });
@@ -2592,16 +2621,30 @@ export default function App() {
 
             if (evalRes.signalStatus === 'TP HIT') {
               anyChanged = true;
+              const tp1At = sig.tp1HitAt || evalRes.hitAt || now;
               const updatedTargets = (sig.tpTargets || []).map((tp) => {
                 if (tp.hit) return tp;
                 if (hitLevels.includes(tp.level) || tp.level === 1) {
-                  return { ...tp, hit: true, hitTimestamp: evalRes.hitAt || now };
+                  return { ...tp, hit: true, hitTimestamp: tp1At };
                 }
                 return tp;
               });
+              const lev = sig.recommendedLeverage || 10;
+              const nextMfe = Math.max(
+                sig.maxFavorableExcursionPct ?? 0,
+                Number(evalRes.maxFavorableExcursionPct) || 0
+              );
+              const liveRoi =
+                typeof evalRes.livePrice === 'number' && evalRes.livePrice > 0 && entry > 0
+                  ? ((sig.direction === 'LONG' ? evalRes.livePrice - entry : entry - evalRes.livePrice) / entry) *
+                    lev *
+                    100
+                  : 10;
+              const peakRoi = Math.max(sig.peakRoiPct ?? 0, nextMfe * lev, liveRoi, 10);
               const updatedSig: CentralSignalRecord = {
                 ...sig,
                 signalStatus: 'TP HIT',
+                tp1HitAt: tp1At,
                 tpTargets: updatedTargets,
                 slTrailedToBreakeven: true,
                 originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
@@ -2610,10 +2653,9 @@ export default function App() {
                 slPercent: '0.00',
                 slPercentAbs: '0.00',
                 slRoiPercent: '0.0',
-                maxFavorableExcursionPct: Math.max(
-                  sig.maxFavorableExcursionPct ?? 0,
-                  Number(evalRes.maxFavorableExcursionPct) || 0
-                ),
+                roiPct: Number(Math.max(liveRoi, 10).toFixed(1)),
+                peakRoiPct: Number(peakRoi.toFixed(1)),
+                maxFavorableExcursionPct: nextMfe,
               };
               changedSignals.push(updatedSig);
               return updatedSig;
@@ -2622,6 +2664,11 @@ export default function App() {
             if (evalRes.signalStatus === 'COMPLETED') {
               // Enabling or touching BE protection must keep the trade ACTIVE/PENDING until TP1 or real SL hits
               anyChanged = true;
+              const lev = sig.recommendedLeverage || 10;
+              const nextMfe = Math.max(
+                sig.maxFavorableExcursionPct ?? 0,
+                Number(evalRes.maxFavorableExcursionPct) || 0
+              );
               const updatedSig: CentralSignalRecord = {
                 ...sig,
                 signalStatus: 'ACTIVE',
@@ -2632,10 +2679,8 @@ export default function App() {
                 slPercent: '0.00',
                 slPercentAbs: '0.00',
                 slRoiPercent: '0.0',
-                maxFavorableExcursionPct: Math.max(
-                  sig.maxFavorableExcursionPct ?? 0,
-                  Number(evalRes.maxFavorableExcursionPct) || 0
-                ),
+                peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev).toFixed(1)),
+                maxFavorableExcursionPct: nextMfe,
                 timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
                 earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason,
               };
@@ -2645,15 +2690,24 @@ export default function App() {
 
             if (evalRes.signalStatus === 'SL HIT') {
               anyChanged = true;
+              const lev = sig.recommendedLeverage || 10;
+              const slPx = evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
+              const nextMfe = Math.max(
+                sig.maxFavorableExcursionPct ?? 0,
+                Number(evalRes.maxFavorableExcursionPct) || 0
+              );
+              const slRoi =
+                entry > 0
+                  ? ((sig.direction === 'LONG' ? slPx - entry : entry - slPx) / entry) * lev * 100
+                  : 0;
               const updatedSig: CentralSignalRecord = {
                 ...sig,
                 signalStatus: 'SL HIT',
                 slHitAt: evalRes.hitAt || now,
-                slHitPrice: evalRes.hitPrice || evalRes.livePrice || sig.stopLoss,
-                maxFavorableExcursionPct: Math.max(
-                  sig.maxFavorableExcursionPct ?? 0,
-                  Number(evalRes.maxFavorableExcursionPct) || 0
-                ),
+                slHitPrice: slPx,
+                roiPct: Number(slRoi.toFixed(1)),
+                peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev).toFixed(1)),
+                maxFavorableExcursionPct: nextMfe,
               };
               changedSignals.push(updatedSig);
               return updatedSig;
@@ -2686,6 +2740,9 @@ export default function App() {
               slPercent: beTrailed ? '0.00' : sig.slPercent,
               slPercentAbs: beTrailed ? '0.00' : sig.slPercentAbs,
               slRoiPercent: beTrailed ? '0.0' : sig.slRoiPercent,
+              peakRoiPct: Number(
+                Math.max(sig.peakRoiPct ?? 0, nextMfe * (sig.recommendedLeverage || 10)).toFixed(1)
+              ),
               maxFavorableExcursionPct: nextMfe,
               timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
               timeStopAlertAt: timeStopped ? now : sig.timeStopAlertAt,
@@ -2962,10 +3019,22 @@ export default function App() {
           return sig;
         }
         anyChanged = true;
+        const signedLiveRoi =
+          entry > 0
+            ? ((isLong ? livePx - entry : entry - livePx) / entry) * sigLev * 100
+            : 0;
+        const nextTp1HitAt =
+          sig.tp1HitAt ??
+          updatedTargets.find((t) => t.level === 1 && t.hit)?.hitTimestamp ??
+          (nextStatus === 'TP HIT' ? now : undefined);
+        const nextPeakRoiPct = Number(
+          Math.max(sig.peakRoiPct ?? 0, nextMfe * sigLev, signedLiveRoi).toFixed(1)
+        );
         const updatedSig: CentralSignalRecord = {
           ...sig,
           tpTargets: updatedTargets,
           signalStatus: nextStatus,
+          tp1HitAt: nextTp1HitAt,
           slTrailedToBreakeven,
           originalStopLoss: nextOriginalSl,
           stopLoss: nextStopLoss,
@@ -2975,12 +3044,14 @@ export default function App() {
           slRoiPercent: nextSlRoiPercent,
           slHitAt: nextSlHitAt,
           slHitPrice: nextSlHitPrice,
+          roiPct: Number(signedLiveRoi.toFixed(1)),
+          peakRoiPct: nextPeakRoiPct,
           maxFavorableExcursionPct: nextMfe,
           timeStopTriggered: nextTimeStopTriggered,
           timeStopAlertAt: nextTimeStopAlertAt,
           earlyExitReason: nextEarlyExitReason,
         };
-        if (slChanged || timeStopChanged || nextStatus !== sig.signalStatus) {
+        if (targetsChanged || slChanged || timeStopChanged || nextStatus !== sig.signalStatus) {
           changedForCloudSync.push(updatedSig);
         }
         if (timeStopChanged && nextTimeStopTriggered) {
@@ -3840,11 +3911,38 @@ export default function App() {
         if (s.id !== id) return s;
         const sym = s.symbol.toUpperCase();
         const livePx = rtStats.livePrices?.[sym];
+        const now = Date.now();
+        const entryVal = s.entryPrice || s.entry || 0;
+        const lev = s.recommendedLeverage || 10;
+        const isLong = s.direction === 'LONG';
+        const exitPx =
+          status === 'SL HIT'
+            ? s.slHitPrice || livePx || s.stopLoss
+            : livePx && livePx > 0
+            ? livePx
+            : s.tp1 || entryVal;
+        const computedRoi =
+          entryVal > 0 && exitPx > 0
+            ? ((isLong ? exitPx - entryVal : entryVal - exitPx) / entryVal) * lev * 100
+            : s.roiPct ?? 0;
+        const resolvedTp1HitAt = status === 'TP HIT' ? s.tp1HitAt || now : s.tp1HitAt;
         updatedTarget = {
           ...s,
           signalStatus: status,
-          slHitAt: status === 'SL HIT' ? s.slHitAt || Date.now() : s.slHitAt,
-          slHitPrice: status === 'SL HIT' ? s.slHitPrice || livePx || s.stopLoss : s.slHitPrice,
+          originalStopLoss: s.originalStopLoss ?? s.stopLoss,
+          tp1HitAt: resolvedTp1HitAt,
+          slHitAt: status === 'SL HIT' ? s.slHitAt || now : s.slHitAt,
+          slHitPrice: status === 'SL HIT' ? exitPx : s.slHitPrice,
+          roiPct: Number((status === 'TP HIT' ? Math.max(computedRoi, 10) : computedRoi).toFixed(1)),
+          peakRoiPct: Number(
+            Math.max(s.peakRoiPct ?? 0, status === 'TP HIT' ? Math.max(computedRoi, 10) : computedRoi).toFixed(1)
+          ),
+          tpTargets:
+            status === 'TP HIT'
+              ? (s.tpTargets || []).map((t, idx) =>
+                  idx === 0 ? { ...t, hit: true, hitTimestamp: t.hitTimestamp || now } : t
+                )
+              : s.tpTargets,
         };
         return updatedTarget;
       });
@@ -3969,11 +4067,23 @@ export default function App() {
       const livePx = rtStats.livePrices?.[sym];
       const hasHitTp = (sig.tpTargets || []).some((t) => Boolean(t.hit));
       if (sig.signalStatus !== 'TP HIT' && !hasHitTp) {
+        const tp1At = sig.tp1HitAt || Date.now();
+        const entryVal = sig.entryPrice || sig.entry || 0;
+        const lev = sig.recommendedLeverage || 10;
+        const liveRoi =
+          typeof livePx === 'number' && livePx > 0 && entryVal > 0
+            ? ((sig.direction === 'LONG' ? livePx - entryVal : entryVal - livePx) / entryVal) *
+              lev *
+              100
+            : Math.max(sig.roiPct ?? 0, 10);
         const updated: CentralSignalRecord = {
           ...sig,
           signalStatus: 'TP HIT',
+          tp1HitAt: tp1At,
+          roiPct: Number(Math.max(liveRoi, 10).toFixed(1)),
+          peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, liveRoi, 10).toFixed(1)),
           tpTargets: (sig.tpTargets || []).map((t, idx) =>
-            idx === 0 ? { ...t, hit: true, hitTimestamp: t.hitTimestamp || Date.now() } : t
+            idx === 0 ? { ...t, hit: true, hitTimestamp: t.hitTimestamp || tp1At } : t
           ),
           livePriceAtSignal: livePx || sig.livePriceAtSignal,
         };
@@ -4039,9 +4149,10 @@ export default function App() {
           return;
         }
         setSignalCenterRecords(res.merged);
+        res.merged.forEach((sig) => pushSignalToCloud(sig));
         setHistoryImportMessage({
           type: 'success',
-          text: `Restored ${res.importedCount} signals from backup (${res.merged.length} total saved).`,
+          text: `Restored ${res.importedCount} signals from backup and synced to Firestore (${res.merged.length} total saved).`,
         });
       } catch (err: any) {
         setHistoryImportMessage({
@@ -4050,7 +4161,7 @@ export default function App() {
         });
       }
     },
-    [signalCenterRecords]
+    [pushSignalToCloud, signalCenterRecords]
   );
 
   const handleConfirmClearHistory = useCallback(() => {

@@ -9,6 +9,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { initializeApp, cert, getApps, getApp, type App } from 'firebase-admin/app';
+import { getFirestore, FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { callPythonAnalyze, callPythonPostMortem } from './serverPythonBridge.ts';
 import {
   checkFunnelEarlyExitTrigger,
@@ -177,7 +180,7 @@ interface PairTicker {
 
 const SCAN_INTERVAL_MS = 60_000;
 const TOP_PAIRS_LIMIT = 80;
-const MAX_STORED_SIGNALS = 150;
+const MAX_STORED_SIGNALS = 1000;
 const MAX_NEW_SIGNALS_PER_CYCLE = 6;
 const MIN_CONFIDENCE_HIGH_PROB = 74;
 const MIN_CONFIDENCE_SNIPER = 80;
@@ -1359,7 +1362,103 @@ async function broadcastStaleTradeTelegramIfConfigured(
   await sendServerTelegramHtml(html);
 }
 
+const ADMIN_APP_NAME = 'asraful-server-worker-admin';
+
+function sanitizeServerDocId(rawId: string): string {
+  const cleaned = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  if (cleaned.length >= 2) return cleaned;
+  return `sig_${cleaned || Date.now()}`;
+}
+
+function loadAppletProjectId(): string {
+  const candidates = [
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'firebase-applet-config.json'),
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (typeof parsed?.projectId === 'string' && parsed.projectId.trim()) {
+          return parsed.projectId.trim();
+        }
+      }
+    } catch {
+      // Ignore config read issues
+    }
+  }
+  return '';
+}
+
+function isFirestoreNotFoundOrDenied(err: unknown): { notFound: boolean; denied: boolean; msg: string } {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? (err as { code?: unknown }).code
+      : undefined;
+  const msg = err instanceof Error ? err.message : String(err);
+  const notFound = code === 5 || String(code) === '5' || /NOT_FOUND/i.test(msg);
+  const denied = code === 7 || String(code) === '7' || /PERMISSION_DENIED/i.test(msg);
+  return { notFound, denied, msg };
+}
+
+function getOptionalAdminFirestore(): {
+  db: Firestore | null;
+  projectId: string;
+  databaseId: string;
+} {
+  const rawCreds = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+  if (!rawCreds) return { db: null, projectId: '', databaseId: '(default)' };
+
+  try {
+    let parsedJson = rawCreds;
+    if (!parsedJson.startsWith('{')) {
+      parsedJson = Buffer.from(rawCreds, 'base64').toString('utf8').trim();
+    }
+    const serviceAccount = JSON.parse(parsedJson);
+    if (!serviceAccount?.project_id || !serviceAccount?.client_email || !serviceAccount?.private_key) {
+      return { db: null, projectId: '', databaseId: '(default)' };
+    }
+
+    const serviceProjectId = String(serviceAccount.project_id).trim();
+    const appletProjectId = loadAppletProjectId();
+    if (appletProjectId && serviceProjectId !== appletProjectId) {
+      console.log(
+        `[ServerWorker] Direct Admin Firestore sync disabled: FIREBASE_SERVICE_ACCOUNT project_id "${serviceProjectId}" does not match app project "${appletProjectId}". Using client Firestore sync.`
+      );
+      return { db: null, projectId: serviceProjectId, databaseId: '(default)' };
+    }
+
+    const explicitDbId = (process.env.FIREBASE_DATABASE_ID || '').trim();
+    const databaseId = explicitDbId && explicitDbId !== '(default)' ? explicitDbId : '(default)';
+
+    const existingApp: App | undefined = getApps().find((a) => a.name === ADMIN_APP_NAME);
+    const app = existingApp
+      ? getApp(ADMIN_APP_NAME)
+      : initializeApp(
+          {
+            credential: cert(serviceAccount),
+            projectId: serviceProjectId,
+          },
+          ADMIN_APP_NAME
+        );
+
+    const db = databaseId !== '(default)' ? getFirestore(app, databaseId) : getFirestore(app);
+    return { db, projectId: serviceProjectId, databaseId };
+  } catch (err) {
+    console.log(
+      '[ServerWorker] Firebase Admin init skipped (invalid FIREBASE_SERVICE_ACCOUNT):',
+      err instanceof Error ? err.message : err
+    );
+    return { db: null, projectId: '', databaseId: '(default)' };
+  }
+}
+
 export class Server247ScannerWorker {
+  private adminDb: Firestore | null = null;
+  private adminProjectId = '';
+  private adminDatabaseId = '(default)';
+  private adminDbProbePromise: Promise<Firestore | null> | null = null;
+  private adminDbVerified = false;
   private signals = new Map<string, ServerDiscoveredSignal>();
   private postMortems = new Map<string, ServerPostMortemRecord>();
   private wsLivePrices = new Map<string, number>();
@@ -1390,6 +1489,10 @@ export class Server247ScannerWorker {
   private exchangeConnectivity = 'BINANCE FUTURES WS & BYBIT V5 ONLINE';
 
   constructor() {
+    const adminInit = getOptionalAdminFirestore();
+    this.adminDb = adminInit.db;
+    this.adminProjectId = adminInit.projectId;
+    this.adminDatabaseId = adminInit.databaseId;
     this.loadPersistedState();
   }
 
@@ -1455,6 +1558,504 @@ export class Server247ScannerWorker {
       fs.renameSync(tmpPath, PERSISTED_SCANNER_STATE_PATH);
     } catch {
       // Non-fatal on ephemeral/read-only filesystems
+    }
+  }
+
+  private async ensureAdminDbReady(): Promise<Firestore | null> {
+    if (!this.adminDb) return null;
+    if (this.adminDbVerified) return this.adminDb;
+    if (!this.adminDbProbePromise) {
+      this.adminDbProbePromise = (async () => {
+        if (!this.adminDb) return null;
+        try {
+          await this.adminDb.collection('signals').limit(1).get();
+          this.adminDbVerified = true;
+          return this.adminDb;
+        } catch (err) {
+          const { notFound, denied, msg } = isFirestoreNotFoundOrDenied(err);
+          if (notFound || denied) {
+            console.log(
+              `[ServerWorker] Direct Admin Firestore sync paused for project "${this.adminProjectId}" db "${this.adminDatabaseId}" (${notFound ? '5 NOT_FOUND' : '7 PERMISSION_DENIED'}). Client Firestore sync remains active.`
+            );
+            this.adminDb = null;
+            return null;
+          }
+          console.log('[ServerWorker] Direct Admin Firestore probe deferred:', msg);
+          return null;
+        } finally {
+          if (!this.adminDbVerified) {
+            this.adminDbProbePromise = null;
+          }
+        }
+      })();
+    }
+    return this.adminDbProbePromise;
+  }
+
+  private disableAdminDbOnFatalError(err: unknown, context: string): boolean {
+    const { notFound, denied, msg } = isFirestoreNotFoundOrDenied(err);
+    if (notFound || denied) {
+      if (this.adminDb) {
+        console.log(
+          `[ServerWorker] Disabling direct Admin Firestore writes after ${notFound ? '5 NOT_FOUND' : '7 PERMISSION_DENIED'} during ${context} (project="${this.adminProjectId}", db="${this.adminDatabaseId}").`
+        );
+      }
+      this.adminDb = null;
+      this.adminDbVerified = false;
+      this.adminDbProbePromise = null;
+      return true;
+    }
+    console.warn(`[ServerWorker] ${context} deferred:`, msg);
+    return false;
+  }
+
+  private async hydrateFromFirestoreOnStartup(): Promise<void> {
+    const db = await this.ensureAdminDbReady();
+    if (!db) return;
+    try {
+      const snap = await db
+        .collection('signals')
+        .where('sharedFeed', '==', true)
+        .get();
+      let hydratedCount = 0;
+      snap.forEach((docSnap) => {
+        const d = docSnap.data() || {};
+        const id = typeof d.id === 'string' && d.id ? d.id : docSnap.id;
+        const symbol = String(d.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const entryPrice = Number(d.entryPrice);
+        const stopLoss = Number(d.stopLoss);
+        if (!id || !isValidUsdtPair(symbol) || !Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(stopLoss) || stopLoss <= 0) {
+          return;
+        }
+        const createdAtMs =
+          typeof d.createdAtMs === 'number' && Number.isFinite(d.createdAtMs)
+            ? d.createdAtMs < 1e12
+              ? d.createdAtMs * 1000
+              : d.createdAtMs
+            : typeof d.createdAt?.toMillis === 'function'
+            ? d.createdAt.toMillis()
+            : 0;
+        if (createdAtMs <= 0) return;
+
+        const existingLocal = this.signals.get(id);
+        const rawStatus = String(d.signalStatus || d.status || 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
+        const signalStatus: ServerDiscoveredSignal['signalStatus'] =
+          rawStatus === 'TP HIT' || rawStatus === 'TP1' || rawStatus === 'WIN'
+            ? 'TP HIT'
+            : rawStatus === 'SL HIT' || rawStatus === 'LOSS'
+            ? 'SL HIT'
+            : rawStatus === 'COMPLETED' && !d.slTrailedToBreakeven
+            ? 'COMPLETED'
+            : 'ACTIVE';
+
+        if (existingLocal && existingLocal.updatedAt > (typeof d.updatedAt?.toMillis === 'function' ? d.updatedAt.toMillis() : 0)) {
+          return;
+        }
+
+        const tp1 = Number(d.tp1) || entryPrice;
+        const tp2 = Number(d.tp2) || tp1;
+        const tp3 = Number(d.tp3) || tp2;
+        const leverage = Math.min(50, Math.max(1, Math.round(Number(d.recommendedLeverage) || 10)));
+        const slTrailedToBreakeven = Boolean(d.slTrailedToBreakeven);
+        const updatedAt = typeof d.updatedAt?.toMillis === 'function' ? d.updatedAt.toMillis() : createdAtMs;
+
+        this.signals.set(id, {
+          id,
+          symbol,
+          exchange: String(d.exchange || 'OKX / Multi-Exchange'),
+          direction: String(d.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+          confidence: Math.min(100, Math.max(0, Math.round(Number(d.confidence) || 75))),
+          entryPrice,
+          recommendedLeverage: leverage,
+          marginMode: String(d.marginMode || 'CROSS').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+          stopLoss,
+          originalStopLoss: Number(d.originalStopLoss) || stopLoss,
+          slTrailedToBreakeven,
+          tp1,
+          tp2,
+          tp3,
+          slDistancePct: Number(d.slDistancePct) || Number(((Math.abs(entryPrice - stopLoss) / entryPrice) * 100).toFixed(2)),
+          tp1RoiPct: Number(d.tp1RoiPct) || Number((((Math.abs(tp1 - entryPrice) / entryPrice) * 100) * leverage).toFixed(1)),
+          riskRewardRatio: String(d.riskRewardRatio || '1:1.67'),
+          signalTier: String(d.signalTier || '').toUpperCase() === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+          signalStatus,
+          telegramStatus: d.telegramStatus === 'SENT' || d.telegramStatus === 'FAILED' ? d.telegramStatus : 'PENDING',
+          source: d.source === 'LIVE_SCANNER' || d.source === 'CLOUD_SCANNER' ? d.source : 'AUTO_SCANNER',
+          timeframe: String(d.timeframe || '15M'),
+          smcReason: String(d.smcReason || '24/7 Cloud Scanner Setup'),
+          formattedDhakaTime: String(d.formattedDhakaTime || formatDhakaTime(createdAtMs)),
+          createdAt: createdAtMs,
+          updatedAt,
+          tp1HitAt: typeof d.tp1HitAt === 'number' ? d.tp1HitAt : undefined,
+          slHitAt: typeof d.slHitAt === 'number' ? d.slHitAt : undefined,
+          slHitPrice: typeof d.slHitPrice === 'number' ? d.slHitPrice : undefined,
+          slBasisLabel: typeof d.slBasisLabel === 'string' ? d.slBasisLabel : undefined,
+          maxFavorableExcursionPct: typeof d.maxFavorableExcursionPct === 'number' ? d.maxFavorableExcursionPct : undefined,
+          timeStopTriggered: Boolean(d.timeStopTriggered),
+          timeStopAlertAt: typeof d.timeStopAlertAt === 'number' ? d.timeStopAlertAt : undefined,
+          earlyExitReason: typeof d.earlyExitReason === 'string' ? d.earlyExitReason : undefined,
+          lastLivePrice: typeof d.livePriceAtSignal === 'number' ? d.livePriceAtSignal : undefined,
+          tpLevelsHit: Array.isArray(d.tpLevelsHit)
+            ? d.tpLevelsHit.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n) && n >= 1)
+            : undefined,
+        });
+        hydratedCount += 1;
+      });
+
+      if (this.signals.size > MAX_STORED_SIGNALS) {
+        const sorted = this.getSignals().slice(0, MAX_STORED_SIGNALS);
+        this.signals = new Map(sorted.map((s) => [s.id, s]));
+      }
+      if (hydratedCount > 0) {
+        this.persistState();
+        console.log(`[ServerWorker] Hydrated ${hydratedCount} signals permanently from Firestore.`);
+      }
+    } catch (err) {
+      this.disableAdminDbOnFatalError(err, 'startup hydration');
+    }
+  }
+
+  private async persistSignalToFirestore(sig: ServerDiscoveredSignal): Promise<void> {
+    const db = await this.ensureAdminDbReady();
+    if (!db) return;
+    const docId = sanitizeServerDocId(sig.id);
+    const docRef = db.collection('signals').doc(docId);
+
+    const isLong = sig.direction !== 'SHORT';
+    const leverage = Math.min(50, Math.max(1, Math.round(sig.recommendedLeverage || 10)));
+    const mfeSpotPct = Number(Math.min(500, Math.max(0, Number(sig.maxFavorableExcursionPct) || 0)).toFixed(2));
+    const tpLevelsHit = Array.isArray(sig.tpLevelsHit)
+      ? Array.from(new Set(sig.tpLevelsHit.filter((n) => Number.isFinite(n) && n >= 1))).sort((a, b) => a - b).slice(0, 10)
+      : [];
+    if (sig.signalStatus === 'TP HIT' && !tpLevelsHit.includes(1)) {
+      tpLevelsHit.unshift(1);
+    }
+
+    const evalPx =
+      sig.signalStatus === 'SL HIT' && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
+        ? sig.slHitPrice
+        : typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0
+        ? sig.lastLivePrice
+        : sig.entryPrice;
+    let roiPct =
+      sig.entryPrice > 0
+        ? ((isLong ? evalPx - sig.entryPrice : sig.entryPrice - evalPx) / sig.entryPrice) * leverage * 100
+        : 0;
+    if (sig.signalStatus === 'TP HIT' && roiPct < 10) {
+      roiPct = Math.max(10, mfeSpotPct * leverage);
+    }
+    const clampedRoiPct = Number(Math.min(5000, Math.max(-1000, roiPct)).toFixed(1));
+    const clampedPeakRoiPct = Number(
+      Math.min(5000, Math.max(-1000, mfeSpotPct * leverage, clampedRoiPct > 0 ? clampedRoiPct : 0)).toFixed(1)
+    );
+
+    try {
+      const existingSnap = await docRef.get();
+      if (existingSnap.exists) {
+        const existingData = existingSnap.data() || {};
+        if (existingData.signalStatus === 'COMPLETED' || existingData.signalStatus === 'EXPIRED') {
+          return;
+        }
+        const patch: Record<string, unknown> = {
+          signalStatus: sig.signalStatus,
+          telegramStatus: sig.telegramStatus,
+          stopLoss: sig.stopLoss,
+          originalStopLoss: Number(existingData.originalStopLoss) || sig.originalStopLoss || sig.stopLoss,
+          slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven || existingData.slTrailedToBreakeven),
+          maxFavorableExcursionPct: Math.max(Number(existingData.maxFavorableExcursionPct) || 0, mfeSpotPct),
+          roiPct: clampedRoiPct,
+          peakRoiPct: Math.max(Number(existingData.peakRoiPct) || 0, clampedPeakRoiPct),
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+        if (sig.slBasisLabel) patch.slBasisLabel = sig.slBasisLabel.slice(0, 96);
+        if (typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0) {
+          patch.livePriceAtSignal = sig.lastLivePrice;
+        }
+        if (tpLevelsHit.length > 0) patch.tpLevelsHit = tpLevelsHit;
+        if (sig.tp1HitAt) patch.tp1HitAt = Number(existingData.tp1HitAt) || sig.tp1HitAt;
+        if (sig.slHitAt) patch.slHitAt = Number(existingData.slHitAt) || sig.slHitAt;
+        if (typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0) patch.slHitPrice = sig.slHitPrice;
+        if (sig.timeStopTriggered) {
+          patch.timeStopTriggered = true;
+          if (sig.timeStopAlertAt) patch.timeStopAlertAt = sig.timeStopAlertAt;
+          if (sig.earlyExitReason) patch.earlyExitReason = sig.earlyExitReason.slice(0, 160);
+        }
+        await docRef.set(patch, { merge: true });
+        return;
+      }
+
+      const createDoc: Record<string, unknown> = {
+        id: docId,
+        symbol: sig.symbol,
+        direction: sig.direction,
+        timeframe: (sig.timeframe || '15M').slice(0, 12),
+        exchange: (sig.exchange || 'Binance Futures').slice(0, 64),
+        confidence: Math.min(100, Math.max(0, Math.round(sig.confidence))),
+        entryPrice: sig.entryPrice,
+        livePriceAtSignal: typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0 ? sig.lastLivePrice : sig.entryPrice,
+        recommendedLeverage: leverage,
+        marginMode: sig.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+        stopLoss: sig.stopLoss,
+        originalStopLoss: sig.originalStopLoss || sig.stopLoss,
+        tp1: sig.tp1,
+        tp2: sig.tp2,
+        tp3: sig.tp3,
+        slDistancePct: Math.min(100, Math.max(0, Number(sig.slDistancePct.toFixed(2)))),
+        tp1RoiPct: Math.min(500, Math.max(0, Number(sig.tp1RoiPct.toFixed(1)))),
+        riskRewardRatio: (sig.riskRewardRatio || '1:1.67').slice(0, 32),
+        signalTier: sig.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+        signalStatus: sig.signalStatus,
+        telegramStatus: sig.telegramStatus,
+        source: sig.source,
+        smcReason: (sig.smcReason || '24/7 Server Scanner Setup').slice(0, 250),
+        formattedDhakaTime: (sig.formattedDhakaTime || '').slice(0, 90),
+        ownerId: 'server_scanner_bot',
+        sharedFeed: true,
+        slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+        maxFavorableExcursionPct: mfeSpotPct,
+        roiPct: clampedRoiPct,
+        peakRoiPct: clampedPeakRoiPct,
+        createdAtMs: sig.createdAt || Date.now(),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (sig.slBasisLabel) createDoc.slBasisLabel = sig.slBasisLabel.slice(0, 96);
+      if (tpLevelsHit.length > 0) createDoc.tpLevelsHit = tpLevelsHit;
+      if (sig.tp1HitAt) createDoc.tp1HitAt = sig.tp1HitAt;
+      if (sig.slHitAt) createDoc.slHitAt = sig.slHitAt;
+      if (typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0) createDoc.slHitPrice = sig.slHitPrice;
+
+      await docRef.set(createDoc);
+    } catch (err) {
+      this.disableAdminDbOnFatalError(err, `persistSignal(${docId})`);
+    }
+  }
+
+  private async syncDailySummariesToFirestore(): Promise<void> {
+    const db = await this.ensureAdminDbReady();
+    if (!db) return;
+    try {
+      const snap = await db
+        .collection('signals')
+        .where('sharedFeed', '==', true)
+        .get();
+
+      const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
+      const nowMs = Date.now();
+      const bstNow = new Date(nowMs + BST_OFFSET_MS);
+      const todayKey = `${bstNow.getUTCFullYear()}-${String(bstNow.getUTCMonth() + 1).padStart(2, '0')}-${String(
+        bstNow.getUTCDate()
+      ).padStart(2, '0')}`;
+
+      interface DayBucket {
+        dateKey: string;
+        totalCoins: number;
+        gainers10Count: number;
+        lossCount: number;
+        pendingCount: number;
+        netRoiSum: number;
+        breakevenEarlyExitCount: number;
+        longWins: number;
+        longTotal: number;
+        shortWins: number;
+        shortTotal: number;
+        bestCoin: { symbol: string; roiPct: number } | null;
+        worstCoin: { symbol: string; roiPct: number } | null;
+      }
+
+      const dayBuckets = new Map<string, DayBucket>();
+      let totalTpAllTime = 0;
+      let totalSlAllTime = 0;
+      let totalActiveAllTime = 0;
+
+      const getOrCreateBucket = (dk: string): DayBucket => {
+        const existing = dayBuckets.get(dk);
+        if (existing) return existing;
+        const fresh: DayBucket = {
+          dateKey: dk,
+          totalCoins: 0,
+          gainers10Count: 0,
+          lossCount: 0,
+          pendingCount: 0,
+          netRoiSum: 0,
+          breakevenEarlyExitCount: 0,
+          longWins: 0,
+          longTotal: 0,
+          shortWins: 0,
+          shortTotal: 0,
+          bestCoin: null,
+          worstCoin: null,
+        };
+        dayBuckets.set(dk, fresh);
+        return fresh;
+      };
+
+      snap.docs.forEach((docSnap) => {
+        const s = docSnap.data() || {};
+        const status = String(s.signalStatus || s.status || 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
+        const slTrailed = Boolean(s.slTrailedToBreakeven) || /breakeven|BE\s*✓/i.test(String(s.slBasisLabel || ''));
+        const sym = String(s.symbol || '').toUpperCase();
+        const entry = Number(s.entryPrice) || 1;
+        const livePrice = this.wsLivePrices.get(sym) || Number(s.livePriceAtSignal) || entry;
+        const isLong = String(s.direction || 'LONG').toUpperCase() !== 'SHORT';
+        const leverage = Math.max(1, Number(s.recommendedLeverage) || 10);
+        const liveRoiPct = entry > 0 ? ((isLong ? livePrice - entry : entry - livePrice) / entry) * leverage * 100 : 0;
+        const mfeRoiPct =
+          typeof s.maxFavorableExcursionPct === 'number' && Number.isFinite(s.maxFavorableExcursionPct)
+            ? s.maxFavorableExcursionPct * leverage
+            : 0;
+        const storedPeakRoiPct =
+          typeof s.peakRoiPct === 'number' && Number.isFinite(s.peakRoiPct) ? s.peakRoiPct : 0;
+
+        const anyTpHit =
+          status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON' || Boolean(s.tp1HitAt);
+        const isExplicitSlStatus =
+          status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
+        const isExplicitClosedStatus =
+          status === 'CLOSED' || status === 'COMPLETED' || status === 'EXPIRED' || status === 'REJECTED';
+
+        const stopLoss = Number(s.stopLoss) || 0;
+        const originalStopLoss = Number(s.originalStopLoss) || 0;
+        const realStopLoss = !slTrailed
+          ? stopLoss
+          : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
+          ? originalStopLoss
+          : 0;
+
+        const validExplicitSlHit = isExplicitSlStatus && !slTrailed;
+        const liveSlBreached =
+          !slTrailed &&
+          !isExplicitClosedStatus &&
+          realStopLoss > 0 &&
+          livePrice > 0 &&
+          (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
+
+        const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct, storedPeakRoiPct);
+        const isWin10 = anyTpHit || (!validExplicitSlHit && peakRoiPct >= 10);
+        const slHit = !isWin10 && (validExplicitSlHit || liveSlBreached);
+        const closedWithRealLoss =
+          !isWin10 &&
+          !slHit &&
+          !slTrailed &&
+          status === 'CLOSED' &&
+          typeof s.slHitPrice === 'number' &&
+          s.slHitPrice > 0 &&
+          liveRoiPct <= 0 &&
+          ((isLong ? (s.slHitPrice - entry) / entry : (entry - s.slHitPrice) / entry) * leverage * 100) < -0.25;
+        const isLoss = slHit || closedWithRealLoss;
+
+        if (isWin10) totalTpAllTime += 1;
+        else if (isLoss) totalSlAllTime += 1;
+        else totalActiveAllTime += 1;
+
+        const createdAtMs =
+          typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
+            ? s.createdAtMs < 1e12
+              ? s.createdAtMs * 1000
+              : s.createdAtMs
+            : typeof s.createdAt?.toMillis === 'function'
+            ? s.createdAt.toMillis()
+            : 0;
+        if (createdAtMs <= 0) return;
+
+        const bDate = new Date(createdAtMs + BST_OFFSET_MS);
+        const dk = `${bDate.getUTCFullYear()}-${String(bDate.getUTCMonth() + 1).padStart(2, '0')}-${String(
+          bDate.getUTCDate()
+        ).padStart(2, '0')}`;
+        const bucket = getOrCreateBucket(dk);
+
+        const slExitPrice =
+          typeof s.slHitPrice === 'number' && s.slHitPrice > 0 ? s.slHitPrice : realStopLoss || livePrice;
+        const slExitRoi =
+          entry > 0 ? ((isLong ? slExitPrice - entry : entry - slExitPrice) / entry) * leverage * 100 : 0;
+        const displayRoiPct = Number(
+          (isWin10 ? Math.max(liveRoiPct, peakRoiPct, 10) : isLoss ? slExitRoi : liveRoiPct).toFixed(1)
+        );
+
+        bucket.totalCoins += 1;
+        bucket.netRoiSum += displayRoiPct;
+        if (isLong) bucket.longTotal += 1;
+        else bucket.shortTotal += 1;
+
+        if (isWin10) {
+          bucket.gainers10Count += 1;
+          if (isLong) bucket.longWins += 1;
+          else bucket.shortWins += 1;
+        } else if (isLoss) {
+          bucket.lossCount += 1;
+        } else {
+          bucket.pendingCount += 1;
+        }
+
+        if (slTrailed || Boolean(s.timeStopTriggered) || /STALE_TRADE|EARLY_EXIT/i.test(String(s.earlyExitReason || ''))) {
+          bucket.breakevenEarlyExitCount += 1;
+        }
+
+        if (!bucket.bestCoin || displayRoiPct > bucket.bestCoin.roiPct) {
+          bucket.bestCoin = { symbol: sym, roiPct: displayRoiPct };
+        }
+        if (!bucket.worstCoin || displayRoiPct < bucket.worstCoin.roiPct) {
+          bucket.worstCoin = { symbol: sym, roiPct: displayRoiPct };
+        }
+      });
+
+      const todayBucket = getOrCreateBucket(todayKey);
+
+      const upsertSummaryDoc = async (docId: string, bucket: DayBucket) => {
+        const resolved = bucket.gainers10Count + bucket.lossCount;
+        const winRatePct = resolved > 0 ? Number(((bucket.gainers10Count / resolved) * 100).toFixed(1)) : 0;
+        const avgRoiPct = bucket.totalCoins > 0 ? Number((bucket.netRoiSum / bucket.totalCoins).toFixed(1)) : 0;
+        const docRef = db.collection('global_portfolio').doc(docId);
+        const existing = await docRef.get();
+        const metricsPayload: Record<string, unknown> = {
+          id: docId,
+          dateKey: bucket.dateKey,
+          totalCoins: bucket.totalCoins,
+          gainers10Count: bucket.gainers10Count,
+          lossCount: bucket.lossCount,
+          pendingCount: bucket.pendingCount,
+          resolvedCount: resolved,
+          totalSignalsAllTime: snap.size,
+          activeSignalsCount: totalActiveAllTime,
+          tpHitCount: totalTpAllTime,
+          slHitCount: totalSlAllTime,
+          winRatePct,
+          netRoiPct: Number(bucket.netRoiSum.toFixed(1)),
+          avgRoiPct,
+          breakevenEarlyExitCount: bucket.breakevenEarlyExitCount,
+          longWins: bucket.longWins,
+          longTotal: bucket.longTotal,
+          shortWins: bucket.shortWins,
+          shortTotal: bucket.shortTotal,
+          sharedFeed: true,
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+        if (bucket.bestCoin) {
+          metricsPayload.bestCoinSymbol = bucket.bestCoin.symbol.slice(0, 24);
+          metricsPayload.bestCoinRoiPct = bucket.bestCoin.roiPct;
+        }
+        if (bucket.worstCoin && bucket.totalCoins >= 2) {
+          metricsPayload.worstCoinSymbol = bucket.worstCoin.symbol.slice(0, 24);
+          metricsPayload.worstCoinRoiPct = bucket.worstCoin.roiPct;
+        }
+        if (existing.exists) {
+          await docRef.set(metricsPayload, { merge: true });
+        } else {
+          await docRef.set({
+            ...metricsPayload,
+            ownerId: 'server_scanner_bot',
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+      };
+
+      await upsertSummaryDoc('summary', todayBucket);
+      for (const [dk, dayBucket] of dayBuckets.entries()) {
+        if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(dk)) continue;
+        await upsertSummaryDoc(dk, dayBucket);
+      }
+    } catch (err) {
+      this.disableAdminDbOnFatalError(err, 'syncDailySummaries');
     }
   }
 
@@ -1536,6 +2137,7 @@ export class Server247ScannerWorker {
   public start(): void {
     if (this.intervalHandle || this.startupTimeoutHandle) return;
     this.isStopped = false;
+    void this.hydrateFromFirestoreOnStartup();
     // Connect persistent Binance Futures WebSocket live ticker stream
     this.connectBinanceWebSocket();
     this.wsWatchdogHandle = setInterval(() => {
@@ -1633,7 +2235,9 @@ export class Server247ScannerWorker {
       postMortemsCount: this.postMortems.size,
       telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID),
       exchangeConnectivity: this.exchangeConnectivity,
-      storageMode: 'SERVER_PERSISTED_CLIENT_FIRESTORE_SYNC',
+      storageMode: this.adminDb
+        ? 'FIRESTORE_ADMIN_PRIMARY'
+        : 'SERVER_PERSISTED_CLIENT_FIRESTORE_SYNC',
     };
   }
 
@@ -1728,6 +2332,7 @@ export class Server247ScannerWorker {
       this.signals = new Map(sorted.map((s) => [s.id, s]));
     }
     this.persistState();
+    void this.persistSignalToFirestore(merged);
     return merged;
   }
 
@@ -1860,12 +2465,17 @@ export class Server247ScannerWorker {
               }
               void this.triggerBackgroundPythonPostMortem(sig, 'SL', sig.slHitAt, sig.slHitPrice);
             }
+
+            if (sig.updatedAt >= Date.now() - 15_000) {
+              void this.persistSignalToFirestore(sig);
+            }
           })
         );
       }
 
       if (updatedCount > 0) {
         this.persistState();
+        void this.syncDailySummariesToFirestore();
       }
       return updatedCount;
     } catch {
@@ -2388,11 +2998,12 @@ export class Server247ScannerWorker {
           this.failedBroadcasts += 1;
         }
         this.signals.set(sig.id, sig);
+        await this.persistSignalToFirestore(sig);
         this.qualifiedCount += 1;
         newSignalsCount += 1;
       }
 
-      // Trim stored signals map to MAX_STORED_SIGNALS newest entries
+      // Trim stored local memory cache to MAX_STORED_SIGNALS newest entries (Firestore retains all records permanently)
       if (this.signals.size > MAX_STORED_SIGNALS) {
         const sorted = this.getSignals().slice(0, MAX_STORED_SIGNALS);
         this.signals = new Map(sorted.map((s) => [s.id, s]));
@@ -2403,6 +3014,7 @@ export class Server247ScannerWorker {
       this.scansCompleted += 1;
       this.lastSuccessfulScan = Date.now();
       this.persistState();
+      await this.syncDailySummariesToFirestore();
       return { scanned: evaluatedCount, newSignals: newSignalsCount };
     } catch (err) {
       console.error('24/7 Server scanner cycle error:', err instanceof Error ? err.message : err);

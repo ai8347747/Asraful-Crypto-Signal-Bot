@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildFirestoreSignalCreatePayload,
+  buildFirestoreSignalUpdatePatch,
   mapFirestoreDocToSignal,
   normalizeFirestoreSignalStatus,
   parseFirestoreEpochMs,
 } from '../src/services/firestoreSignalsSync.ts';
 import {
+  buildDailySummaryFirestorePayload,
+  classifyTodayPortfolioSignal,
   computeBstDatePartitionAndStats,
   computeCanonicalPortfolioSummary,
   filterTodayBstSignals,
@@ -307,4 +311,135 @@ test('groupSignalsByBstDate computes all 8 detailed BST daily metrics accurately
   assert.equal(day.bestCoin?.roiPct, 14);
   assert.equal(day.worstCoin?.symbol, 'XRPUSDT');
   assert.equal(day.worstCoin?.roiPct, -10);
+});
+
+test('buildFirestoreSignalCreatePayload & buildFirestoreSignalUpdatePatch preserve immutable fields and persist TP1/SL outcomes permanently', () => {
+  const createdMs = Date.parse('2026-12-18T08:00:00.000Z');
+  const tp1HitMs = createdMs + 15 * 60_000;
+  const slHitMs = createdMs + 45 * 60_000;
+
+  const baseSig = mapFirestoreDocToSignal('perm_sig_1', {
+    symbol: 'SOLUSDT',
+    direction: 'LONG',
+    entryPrice: 150,
+    stopLoss: 147,
+    tp1: 151.5,
+    tp2: 153,
+    tp3: 155,
+    recommendedLeverage: 10,
+    confidence: 88,
+    source: 'LIVE_SCANNER',
+    createdAtMs: createdMs,
+  });
+
+  const createPayload = buildFirestoreSignalCreatePayload(
+    baseSig,
+    'perm_sig_1',
+    'user_uid_1',
+    'ACTIVE',
+    'SENT',
+    'SERVER_TS'
+  );
+
+  assert.equal(createPayload.id, 'perm_sig_1');
+  assert.equal(createPayload.entryPrice, 150);
+  assert.equal(createPayload.originalStopLoss, 147);
+  assert.equal(createPayload.tp1, 151.5);
+  assert.equal(createPayload.sharedFeed, true);
+  assert.equal(createPayload.createdAtMs, createdMs);
+
+  // Simulate TP1 HIT update -> must NOT include immutable fields, MUST persist tp1HitAt, tpLevelsHit, BE stop, ROI & peakRoiPct
+  const tpHitSig = {
+    ...baseSig,
+    signalStatus: 'TP HIT' as const,
+    stopLoss: 150,
+    slTrailedToBreakeven: true,
+    tp1HitAt: tp1HitMs,
+    livePriceAtSignal: 151.8,
+    maxFavorableExcursionPct: 1.4,
+    tpTargets: (baseSig.tpTargets || []).map((t, idx) =>
+      idx === 0 ? { ...t, hit: true, hitTimestamp: tp1HitMs } : t
+    ),
+  };
+
+  const tpPatch = buildFirestoreSignalUpdatePatch(
+    tpHitSig,
+    'TP HIT',
+    'SENT',
+    createPayload,
+    'SERVER_TS_2'
+  );
+
+  assert.equal('createdAt' in tpPatch, false);
+  assert.equal('createdAtMs' in tpPatch, false);
+  assert.equal('entryPrice' in tpPatch, false);
+  assert.equal('tp1' in tpPatch, false);
+  assert.equal(tpPatch.signalStatus, 'TP HIT');
+  assert.equal(tpPatch.originalStopLoss, 147);
+  assert.equal(tpPatch.stopLoss, 150);
+  assert.equal(tpPatch.slTrailedToBreakeven, true);
+  assert.equal(tpPatch.tp1HitAt, tp1HitMs);
+  assert.deepEqual(tpPatch.tpLevelsHit, [1]);
+  assert.equal(tpPatch.roiPct, 12);
+  assert.equal(tpPatch.peakRoiPct, 14);
+
+  // Simulate SL HIT update on another record -> must save slHitAt, slHitPrice, negative roiPct
+  const slSig = {
+    ...baseSig,
+    id: 'perm_sig_sl',
+    signalStatus: 'SL HIT' as const,
+    slHitAt: slHitMs,
+    slHitPrice: 147,
+    maxFavorableExcursionPct: 0.3,
+  };
+  const slPatch = buildFirestoreSignalUpdatePatch(
+    slSig,
+    'SL HIT',
+    'SENT',
+    createPayload,
+    'SERVER_TS_3'
+  );
+  assert.equal(slPatch.signalStatus, 'SL HIT');
+  assert.equal(slPatch.slHitAt, slHitMs);
+  assert.equal(slPatch.slHitPrice, 147);
+  assert.equal(slPatch.roiPct, -20);
+});
+
+test('classifyTodayPortfolioSignal honors persisted tp1HitAt & peakRoiPct and buildDailySummaryFirestorePayload outputs valid daily fields', () => {
+  const nowMs = Date.parse('2026-12-18T14:00:00.000Z');
+  const { dateKey, dayStartMs } = getCanonicalBstDayBounds(nowMs);
+
+  const persistedTpWin = mapFirestoreDocToSignal('persisted_tp1_win', {
+    symbol: 'AVAXUSDT',
+    direction: 'LONG',
+    signalStatus: 'ACTIVE', // even if status stayed ACTIVE while peakRoiPct/tp1HitAt was stored
+    entryPrice: 40,
+    stopLoss: 38.8,
+    tp1: 40.4,
+    recommendedLeverage: 10,
+    tp1HitAt: dayStartMs + 300_000,
+    peakRoiPct: 14.5,
+    createdAtMs: dayStartMs + 60_000,
+  });
+
+  // Live price pulled back to entry (40.0), but persisted tp1HitAt/peakRoiPct preserves WIN_10
+  const classification = classifyTodayPortfolioSignal(persistedTpWin, { livePrices: { AVAXUSDT: 40 } });
+  assert.equal(classification.bucket, 'WIN_10');
+  assert.equal(classification.tp10Hit, true);
+
+  const grouped = groupSignalsByBstDate([persistedTpWin], { livePrices: { AVAXUSDT: 40 } });
+  const dayStats = grouped.byDate[dateKey];
+  const allMetrics = computeCanonicalPortfolioSummary([persistedTpWin], { AVAXUSDT: 40 }, {}, nowMs);
+  const firestoreSummary = buildDailySummaryFirestorePayload(dayStats, allMetrics);
+
+  assert.equal(firestoreSummary.dateKey, dateKey);
+  assert.equal(firestoreSummary.totalCoins, 1);
+  assert.equal(firestoreSummary.gainers10Count, 1);
+  assert.equal(firestoreSummary.lossCount, 0);
+  assert.equal(firestoreSummary.pendingCount, 0);
+  assert.equal(firestoreSummary.resolvedCount, 1);
+  assert.equal(firestoreSummary.winRatePct, 100);
+  assert.equal(firestoreSummary.longWins, 1);
+  assert.equal(firestoreSummary.longTotal, 1);
+  assert.equal(firestoreSummary.bestCoinSymbol, 'AVAXUSDT');
 });
