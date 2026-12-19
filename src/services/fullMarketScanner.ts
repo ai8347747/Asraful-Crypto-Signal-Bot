@@ -267,11 +267,21 @@ async function discoverDirectPublicExchanges(): Promise<MarketDiscoverySnapshot 
       const entry = pairMap.get(`${base}USDT`) || pairMap.get(`1000${base}USDT`) || ensure(`${base}USDT`);
       if (!entry) continue;
       const lp = parseFloat(row?.last);
+      const open24 = parseFloat(row?.open24h || row?.sodUtc0);
       const qv = parseFloat(row?.volCcy24h) * (Number.isFinite(lp) ? lp : 0);
       if (Number.isFinite(lp) && lp > 0) {
         entry.prices.okx = lp;
         entry.exchanges.okx = true;
         if (Number.isFinite(qv) && qv > entry.quoteVolume24h) entry.quoteVolume24h = qv;
+        if (
+          !entry.exchanges.binance &&
+          !entry.exchanges.bybit &&
+          !entry.exchanges.bitget &&
+          Number.isFinite(open24) &&
+          open24 > 0
+        ) {
+          entry.change24hPct = Number((((lp - open24) / open24) * 100).toFixed(2));
+        }
       }
     }
   }

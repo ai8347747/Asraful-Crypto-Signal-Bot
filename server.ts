@@ -485,7 +485,38 @@ Rules:
       }
 
       if (fundingRate === null && openInterest === null) {
-        return res.status(502).json({ error: `Unable to fetch live Binance Futures data for ${symbol}` });
+        const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+        const [bybitTickRes, okxFundRes, okxOiRes] = await Promise.allSettled([
+          fetchWithTimeout(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`),
+          fetchWithTimeout(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(base)}-USDT-SWAP`),
+          fetchWithTimeout(`https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(base)}-USDT-SWAP`),
+        ]);
+        if (bybitTickRes.status === 'fulfilled' && bybitTickRes.value.ok) {
+          const bt: any = await bybitTickRes.value.json();
+          const item = bt?.result?.list?.[0];
+          if (item) {
+            const mp = parseFloat(item.markPrice || item.lastPrice);
+            const fr = parseFloat(item.fundingRate);
+            const oi = parseFloat(item.openInterest);
+            if (Number.isFinite(mp) && mp > 0) markPrice = mp;
+            if (Number.isFinite(fr)) fundingRate = fr;
+            if (Number.isFinite(oi) && oi > 0) openInterest = oi;
+          }
+        }
+        if (fundingRate === null && okxFundRes.status === 'fulfilled' && okxFundRes.value.ok) {
+          const of: any = await okxFundRes.value.json();
+          const fr = parseFloat(of?.data?.[0]?.fundingRate);
+          if (Number.isFinite(fr)) fundingRate = fr;
+        }
+        if (openInterest === null && okxOiRes.status === 'fulfilled' && okxOiRes.value.ok) {
+          const oo: any = await okxOiRes.value.json();
+          const oi = parseFloat(oo?.data?.[0]?.oi);
+          if (Number.isFinite(oi) && oi > 0) openInterest = oi;
+        }
+      }
+
+      if (fundingRate === null && openInterest === null) {
+        return res.status(502).json({ error: `Unable to fetch live Futures data for ${symbol}` });
       }
 
       return res.json({
@@ -531,11 +562,69 @@ Rules:
           return res.json(data);
         }
       } catch {
-        // Try next Binance endpoint
+        // Try next endpoint
       }
     }
 
-    res.status(502).json({ error: 'Unable to fetch live Binance klines' });
+    // Fallback to Bybit V5 Linear Klines (formatted as Binance kline arrays for drop-in compatibility)
+    const bybitMap: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D' };
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const upstream = await fetch(
+        `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitMap[interval] || '15'}&limit=${limit}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (upstream.ok) {
+        const data: any = await upstream.json();
+        const list = data?.result?.list;
+        if (Array.isArray(list) && list.length > 0) {
+          return res.json(
+            list.slice().reverse().map((k: any) => [Number(k[0]), k[1], k[2], k[3], k[4], k[5]])
+          );
+        }
+      }
+    } catch {
+      // Fall through to OKX
+    }
+
+    // Fallback to OKX V5 USDT-SWAP Candles
+    const okxMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D' };
+    try {
+      const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+      const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const upstream = await fetch(
+        `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(base)}-USDT-SWAP&bar=${okxMap[interval] || '15m'}&limit=${Math.min(300, limit)}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (upstream.ok) {
+        const data: any = await upstream.json();
+        const list = data?.data;
+        if (Array.isArray(list) && list.length > 0) {
+          return res.json(
+            list
+              .slice()
+              .reverse()
+              .map((k: any) => [
+                Number(k[0]),
+                String(parseFloat(k[1]) * scale),
+                String(parseFloat(k[2]) * scale),
+                String(parseFloat(k[3]) * scale),
+                String(parseFloat(k[4]) * scale),
+                k[5],
+              ])
+          );
+        }
+      }
+    } catch {
+      // All exchanges unreachable
+    }
+
+    res.status(502).json({ error: 'Unable to fetch live klines' });
   });
 
   // Strict Non-Crypto / Commodity / Stock / Forex / Index / Stablecoin Blocklist
@@ -804,12 +893,22 @@ Rules:
           ensureEntry(directSym);
         if (!entry) continue;
         const rawP = parseFloat(item.last);
+        const rawOpen24 = parseFloat(item.open24h || item.sodUtc0);
         const p = matched1000 ? rawP * 1000 : rawP;
         const qv = parseFloat(item.volCcy24h) * (Number.isFinite(rawP) ? rawP : 0);
         if (Number.isFinite(p) && p > 0) {
           entry.prices.okx = p;
           entry.exchanges.okx = true;
           if (Number.isFinite(qv) && qv > entry.quoteVolume24h) entry.quoteVolume24h = qv;
+          if (
+            !entry.exchanges.binance &&
+            !entry.exchanges.bybit &&
+            !entry.exchanges.bitget &&
+            Number.isFinite(rawOpen24) &&
+            rawOpen24 > 0
+          ) {
+            entry.change24hPct = ((rawP - rawOpen24) / rawOpen24) * 100;
+          }
         }
       }
     }
@@ -924,7 +1023,7 @@ Rules:
       lastPrice: number;
       change24hPct: number;
       quoteVolume24h: number;
-      source: 'BINANCE_SPOT' | 'BYBIT_SPOT';
+      source: 'BINANCE_SPOT' | 'BYBIT_SPOT' | 'OKX_SWAP';
     }> = [];
 
     const binanceSpot = await fetchJson('https://api.binance.com/api/v3/ticker/24hr', 5500);
@@ -973,8 +1072,40 @@ Rules:
       }
     }
 
+    // Automatic OKX V5 SWAP fallback if Binance Spot and Bybit Spot are both blocked
     if (tickers.length === 0) {
-      return res.status(503).json({ error: 'Unable to reach Binance Spot or Bybit Spot 24hr tickers' });
+      const okxSwap = await fetchJson('https://www.okx.com/api/v5/market/tickers?instType=SWAP', 5500);
+      const okxList = okxSwap?.data;
+      if (Array.isArray(okxList)) {
+        for (const row of okxList) {
+          const instId = String(row?.instId || '').toUpperCase();
+          if (!instId.endsWith('-USDT-SWAP')) continue;
+          const baseCoin = instId.replace(/-USDT-SWAP$/, '').replace(/[^A-Z0-9]/g, '');
+          const symbol = `${baseCoin}USDT`;
+          if (!isAllowedCryptoSymbol(symbol)) continue;
+          const lastPrice = parseFloat(row?.last);
+          const open24 = parseFloat(row?.open24h || row?.sodUtc0);
+          const change24hPct =
+            Number.isFinite(open24) && open24 > 0 && Number.isFinite(lastPrice)
+              ? ((lastPrice - open24) / open24) * 100
+              : 0;
+          const quoteVolume24h = parseFloat(row?.volCcy24h) * (Number.isFinite(lastPrice) ? lastPrice : 0);
+          if (Number.isFinite(lastPrice) && lastPrice > 0) {
+            tickers.push({
+              symbol,
+              baseCoin,
+              lastPrice,
+              change24hPct: Number.isFinite(change24hPct) ? Number(change24hPct.toFixed(2)) : 0,
+              quoteVolume24h: Number.isFinite(quoteVolume24h) ? Math.round(quoteVolume24h) : 0,
+              source: 'OKX_SWAP',
+            });
+          }
+        }
+      }
+    }
+
+    if (tickers.length === 0) {
+      return res.status(503).json({ error: 'Unable to reach Binance Spot, Bybit Spot, or OKX 24hr tickers' });
     }
 
     tickers.sort((a, b) => b.quoteVolume24h - a.quoteVolume24h);
@@ -1402,7 +1533,7 @@ Rules:
           const ctrl = new AbortController();
           const t = setTimeout(() => ctrl.abort(), 3200);
           const r = await fetch(
-            `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${okxMap[tf]}&limit=${Math.min(100, limit)}`,
+            `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${okxMap[tf]}&limit=${Math.min(300, limit)}`,
             { signal: ctrl.signal }
           );
           clearTimeout(t);
@@ -1579,25 +1710,62 @@ Rules:
         }
       }
 
+      // 4. Fallback: OKX V5 USDT-SWAP Recent Trades
+      const baseCoin = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+      const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+      const okxTrades = await fetchJsonTimeout(
+        `https://www.okx.com/api/v5/market/trades?instId=${encodeURIComponent(baseCoin)}-USDT-SWAP&limit=${Math.min(100, limit)}`
+      );
+      const oList = okxTrades?.data;
+      if (Array.isArray(oList) && oList.length > 0) {
+        const trades = oList
+          .map((t: any, idx: number) => {
+            const price = parseFloat(t.px) * scale;
+            const qty = parseFloat(t.sz);
+            const time = Number(t.ts);
+            const side = String(t.side || '').toLowerCase();
+            return {
+              id: String(t.tradeId ?? `${time}_${idx}`),
+              price,
+              qty,
+              quoteQty: price * qty,
+              time: Number.isFinite(time) ? time : now,
+              isBuyerMaker: side === 'sell',
+            };
+          })
+          .filter((t) => Number.isFinite(t.price) && t.price > 0 && Number.isFinite(t.qty) && t.qty > 0)
+          .sort((a, b) => a.time - b.time);
+        if (trades.length > 0) {
+          return { source: 'OKX_RECENT_TRADES', trades };
+        }
+      }
+
       return { source: 'UNAVAILABLE', trades: [] };
     };
 
-    const [tradesRes, spotBinance, perpBinance, bybitLinearTicker, bybitSpotTicker, depthBinance] = await Promise.all([
+    const baseCoinOrderflow = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+    const scaleOrderflow = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+
+    const [tradesRes, spotBinance, perpBinance, bybitLinearTicker, bybitSpotTicker, depthBinance, okxTicker] = await Promise.all([
       fetchTrades(),
       fetchJsonTimeout(`https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`),
       fetchJsonTimeout(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(symbol)}`),
       fetchJsonTimeout(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`),
       fetchJsonTimeout(`https://api.bybit.com/v5/market/tickers?category=spot&symbol=${encodeURIComponent(symbol)}`),
       fetchJsonTimeout(`https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(symbol)}&limit=20`),
+      fetchJsonTimeout(`https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(baseCoinOrderflow)}-USDT-SWAP`),
     ]);
 
     const binanceSpotPx = parseFloat(spotBinance?.price);
     const bybitSpotPx = parseFloat(bybitSpotTicker?.result?.list?.[0]?.lastPrice);
+    const okxLastPx = parseFloat(okxTicker?.data?.[0]?.last) * scaleOrderflow;
     const spotPrice =
       Number.isFinite(binanceSpotPx) && binanceSpotPx > 0
         ? binanceSpotPx
         : Number.isFinite(bybitSpotPx) && bybitSpotPx > 0
         ? bybitSpotPx
+        : Number.isFinite(okxLastPx) && okxLastPx > 0
+        ? okxLastPx
         : null;
 
     const binancePerpPx = parseFloat(perpBinance?.markPrice);
@@ -1609,6 +1777,8 @@ Rules:
         ? binancePerpPx
         : Number.isFinite(bybitPerpPx) && bybitPerpPx > 0
         ? bybitPerpPx
+        : Number.isFinite(okxLastPx) && okxLastPx > 0
+        ? okxLastPx
         : null;
 
     const basisPct =
@@ -1640,6 +1810,21 @@ Rules:
           .slice(0, 20)
           .map((r: any) => [parseFloat(r[0]), parseFloat(r[1])] as [number, number])
           .filter(([p, q]: [number, number]) => Number.isFinite(p) && p > 0 && Number.isFinite(q) && q >= 0);
+      } else {
+        const okxOb = await fetchJsonTimeout(
+          `https://www.okx.com/api/v5/market/books?instId=${encodeURIComponent(baseCoinOrderflow)}-USDT-SWAP&sz=20`
+        );
+        const obData = okxOb?.data?.[0];
+        if (Array.isArray(obData?.bids) && Array.isArray(obData?.asks)) {
+          bids = obData.bids
+            .slice(0, 20)
+            .map((r: any) => [parseFloat(r[0]) * scaleOrderflow, parseFloat(r[1])] as [number, number])
+            .filter(([p, q]: [number, number]) => Number.isFinite(p) && p > 0 && Number.isFinite(q) && q >= 0);
+          asks = obData.asks
+            .slice(0, 20)
+            .map((r: any) => [parseFloat(r[0]) * scaleOrderflow, parseFloat(r[1])] as [number, number])
+            .filter(([p, q]: [number, number]) => Number.isFinite(p) && p > 0 && Number.isFinite(q) && q >= 0);
+        }
       }
     }
 
@@ -2519,6 +2704,28 @@ Rules:
         .sort((a, b) => a.time - b.time);
     }
 
+    // Fallback 3: OKX V5 USDT-SWAP candles / history-candles (US/Cloud geo-block resilient)
+    const okxMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D' };
+    const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+    const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+    const okxCandles = await fetchT(
+      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(base)}-USDT-SWAP&bar=${okxMap[tf]}&limit=300`
+    );
+    const oList = okxCandles?.data;
+    if (Array.isArray(oList) && oList.length >= 40) {
+      return oList
+        .map((k: any) => ({
+          time: Number(k[0]),
+          open: parseFloat(k[1]) * scale,
+          high: parseFloat(k[2]) * scale,
+          low: parseFloat(k[3]) * scale,
+          close: parseFloat(k[4]) * scale,
+          volume: parseFloat(k[5]),
+        }))
+        .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0 && c.time >= startTime - 120 * intervalMs && c.time <= endTime + intervalMs)
+        .sort((a, b) => a.time - b.time);
+    }
+
     return [];
   };
 
@@ -2845,9 +3052,15 @@ Rules:
 
   app.get('/api/daily-report', (_req, res) => {
     const allSignals = serverScanner.getSignals();
-    const todayIso = new Date().toISOString().split('T')[0];
-    const startOfDay = new Date(`${todayIso}T00:00:00.000Z`).getTime();
-    const todaysSignals = allSignals.filter((s) => s.createdAt >= startOfDay);
+    const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
+    const bstNow = new Date(Date.now() + BST_OFFSET_MS);
+    const y = bstNow.getUTCFullYear();
+    const m = bstNow.getUTCMonth();
+    const d = bstNow.getUTCDate();
+    const todayIso = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const startOfDay = Date.UTC(y, m, d) - BST_OFFSET_MS;
+    const endOfDay = startOfDay + 24 * 60 * 60 * 1000;
+    const todaysSignals = allSignals.filter((s) => s.createdAt >= startOfDay && s.createdAt < endOfDay);
     const winningSignals = todaysSignals.filter((s) => s.signalStatus === 'TP HIT').length;
     const losingSignals = todaysSignals.filter((s) => s.signalStatus === 'SL HIT').length;
     const unresolvedSignals = todaysSignals.filter((s) => s.signalStatus === 'ACTIVE').length;

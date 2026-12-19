@@ -21,9 +21,23 @@ const scannerPkgPath = path.resolve(__dirname, 'scanner', 'package.json');
 const scannerRequire = createRequire(
   fs.existsSync(scannerPkgPath) ? scannerPkgPath : import.meta.url
 );
-const { initializeApp, cert, getApps, getApp } = scannerRequire('firebase-admin/app');
-const { getFirestore, FieldValue } = scannerRequire('firebase-admin/firestore');
-const { getMessaging } = scannerRequire('firebase-admin/messaging');
+let initializeApp = null;
+let cert = null;
+let getApps = null;
+let getApp = null;
+let getFirestore = null;
+let FieldValue = null;
+let getMessaging = null;
+let firebaseAdminAvailable = false;
+
+try {
+  ({ initializeApp, cert, getApps, getApp } = scannerRequire('firebase-admin/app'));
+  ({ getFirestore, FieldValue } = scannerRequire('firebase-admin/firestore'));
+  ({ getMessaging } = scannerRequire('firebase-admin/messaging'));
+  firebaseAdminAvailable = true;
+} catch {
+  firebaseAdminAvailable = false;
+}
 
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
@@ -41,8 +55,13 @@ const MIN_TP1_RR_RATIO = 1.25;
 const MAX_ALERTS_PER_RUN = 2;
 
 const BLOCKED_BASE_ASSETS = new Set([
-  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'AEUR', 'EUR', 'GBP',
-  'PAXG', 'XAUT', 'CL', 'WTI', 'BRENT', 'XAU', 'XAG', 'SPX', 'NDX', 'DXY', 'BTCDOM', 'KORU', 'SKHYNIX', 'TSLA', 'NVDA',
+  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'USTC', 'AEUR',
+  'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD', 'CNH', 'HKD', 'KRW', 'TRY', 'BRL', 'MXN', 'ZAR', 'SGD',
+  'PAXG', 'XAUT', 'CL', 'WTI', 'BRENT', 'USOIL', 'UKOIL', 'OIL', 'CRUDE', 'NATGAS', 'NG',
+  'XAU', 'XAG', 'XPT', 'XPD', 'GOLD', 'SILVER', 'COPPER', 'PLATINUM',
+  'SPX', 'SP500', 'NDX', 'NAS100', 'US30', 'DJI', 'RUT', 'VIX', 'DXY', 'BTCDOM', 'DEFI', 'ALL', 'FOOTBALL', 'BLUEBIRD',
+  'KORU', 'SKHYNIX', 'TSLA', 'NVDA', 'AAPL', 'AMZN', 'GOOG', 'GOOGL', 'META', 'MSFT', 'NFLX', 'AMD',
+  'COIN', 'MSTR', 'HOOD', 'SPY', 'QQQ', 'PLTR', 'GME', 'AMC',
 ]);
 
 function loadAppletFirebaseConfig() {
@@ -72,6 +91,11 @@ function parseServiceAccount(raw) {
 }
 
 function initFirebaseAdmin() {
+  if (!firebaseAdminAvailable || !initializeApp || !getFirestore || !getMessaging) {
+    console.warn('firebase-admin is not installed in ./scanner — Firestore sync & FCM Mobile Push skipped.');
+    return { db: null, messaging: null };
+  }
+
   if (!FIREBASE_SERVICE_ACCOUNT_RAW) {
     console.warn('FIREBASE_SERVICE_ACCOUNT is not set — Firestore sync & FCM Mobile Push will be skipped.');
     return { db: null, messaging: null };
@@ -85,7 +109,10 @@ function initFirebaseAdmin() {
 
   const appletConfig = loadAppletFirebaseConfig();
   const projectId = serviceAccount.project_id || appletConfig.projectId;
-  const databaseId = (process.env.FIREBASE_DATABASE_ID || appletConfig.firestoreDatabaseId || '').trim();
+  const explicitDbId = (process.env.FIREBASE_DATABASE_ID || '').trim();
+  const databaseId =
+    explicitDbId ||
+    (appletConfig.projectId && projectId === appletConfig.projectId ? String(appletConfig.firestoreDatabaseId || '').trim() : '');
 
   const app = getApps().length
     ? getApp()
@@ -94,7 +121,7 @@ function initFirebaseAdmin() {
         projectId,
       });
 
-  // CRITICAL: Bind to the provisioned Enterprise Firestore databaseId when present
+  // Bind to Enterprise Firestore databaseId only when explicitly provided or targeting the applet project
   const db =
     databaseId && databaseId !== '(default)'
       ? getFirestore(app, databaseId)
@@ -188,6 +215,106 @@ async function fetchBinanceCryptoPerpWhitelist() {
 }
 
 async function fetchTopLiquidUsdtPairs() {
+  // 1. Primary (US/Cloud-safe): OKX V5 USDT-SWAP Perpetual Tickers
+  try {
+    const okx = await fetchJsonWithTimeout('https://www.okx.com/api/v5/market/tickers?instType=SWAP');
+    const list = okx?.data;
+    if (Array.isArray(list) && list.length > 0) {
+      const pairs = list
+        .map((t) => {
+          const instId = String(t?.instId || '').toUpperCase();
+          if (!instId.endsWith('-USDT-SWAP')) return null;
+          const base = instId.replace(/-USDT-SWAP$/, '').replace(/[^A-Z0-9]/g, '');
+          const symbol = `${base}USDT`;
+          if (!isValidFuturesUsdtPair(symbol)) return null;
+          const lastPrice = Number(t.last);
+          const open24h = Number(t.open24h || t.sodUtc0);
+          const quoteVolume = Number(t.volCcy24h) * (Number.isFinite(lastPrice) ? lastPrice : 0);
+          const priceChangePct =
+            Number.isFinite(open24h) && open24h > 0 && Number.isFinite(lastPrice)
+              ? ((lastPrice - open24h) / open24h) * 100
+              : 0;
+          if (!Number.isFinite(lastPrice) || lastPrice <= 0 || !Number.isFinite(quoteVolume)) return null;
+          return {
+            symbol,
+            lastPrice,
+            quoteVolume,
+            priceChangePct: Number(priceChangePct.toFixed(2)),
+            source: 'OKX SWAP',
+          };
+        })
+        .filter((p) => p && p.quoteVolume >= MIN_PAIR_VOLUME_24H_USD)
+        .sort((a, b) => b.quoteVolume - a.quoteVolume)
+        .slice(0, TOP_PAIRS_LIMIT);
+      if (pairs.length >= 15) return pairs;
+    }
+  } catch (err) {
+    console.warn(`OKX SWAP ticker fetch failed (${err.message}), trying Gate.io Futures fallback...`);
+  }
+
+  // 2. Secondary (US/Cloud-safe): Gate.io USDT Perpetual Futures Tickers
+  try {
+    const gate = await fetchJsonWithTimeout('https://api.gateio.ws/api/v4/futures/usdt/tickers');
+    if (Array.isArray(gate) && gate.length > 0) {
+      const pairs = gate
+        .map((t) => {
+          const contract = String(t?.contract || '').toUpperCase();
+          if (!contract.endsWith('_USDT')) return null;
+          const symbol = contract.replace('_USDT', 'USDT').replace(/[^A-Z0-9]/g, '');
+          if (!isValidFuturesUsdtPair(symbol)) return null;
+          const lastPrice = Number(t.last || t.mark_price);
+          const quoteVolume = Number(t.volume_24h_settle || t.volume_24h_quote);
+          const priceChangePct = Number(t.change_percentage) || 0;
+          if (!Number.isFinite(lastPrice) || lastPrice <= 0 || !Number.isFinite(quoteVolume)) return null;
+          return {
+            symbol,
+            lastPrice,
+            quoteVolume,
+            priceChangePct,
+            source: 'Gate.io Futures',
+          };
+        })
+        .filter((p) => p && p.quoteVolume >= MIN_PAIR_VOLUME_24H_USD)
+        .sort((a, b) => b.quoteVolume - a.quoteVolume)
+        .slice(0, TOP_PAIRS_LIMIT);
+      if (pairs.length >= 10) return pairs;
+    }
+  } catch (err) {
+    console.warn(`Gate.io Futures ticker fetch failed (${err.message}), trying CoinGecko fallback...`);
+  }
+
+  // 3. Tertiary (US/Cloud-safe): CoinGecko Market Cap / 24h Volume Leaders
+  try {
+    const cg = await fetchJsonWithTimeout(
+      'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=volume_desc&per_page=80&page=1&sparkline=false&price_change_percentage=24h'
+    );
+    if (Array.isArray(cg) && cg.length > 0) {
+      const pairs = cg
+        .map((c) => {
+          const base = String(c?.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+          const symbol = `${base}USDT`;
+          if (!isValidFuturesUsdtPair(symbol)) return null;
+          const lastPrice = Number(c.current_price);
+          const quoteVolume = Number(c.total_volume);
+          const priceChangePct = Number(c.price_change_percentage_24h) || 0;
+          if (!Number.isFinite(lastPrice) || lastPrice <= 0 || !Number.isFinite(quoteVolume)) return null;
+          return {
+            symbol,
+            lastPrice,
+            quoteVolume,
+            priceChangePct: Number(priceChangePct.toFixed(2)),
+            source: 'CoinGecko',
+          };
+        })
+        .filter((p) => p && p.quoteVolume >= MIN_PAIR_VOLUME_24H_USD)
+        .slice(0, TOP_PAIRS_LIMIT);
+      if (pairs.length >= 10) return pairs;
+    }
+  } catch {
+    // Optional legacy fallbacks below
+  }
+
+  // 4. Optional Fallback: Binance Futures
   try {
     const [data, cryptoWhitelist] = await Promise.all([
       fetchJsonWithTimeout('https://fapi.binance.com/fapi/v1/ticker/24hr'),
@@ -209,12 +336,13 @@ async function fetchTopLiquidUsdtPairs() {
           priceChangePct: Number(t.priceChangePercent),
           source: 'Binance Futures',
         }));
-      if (pairs.length >= 15) return pairs;
+      if (pairs.length >= 10) return pairs;
     }
-  } catch (err) {
-    console.warn(`Binance Futures ticker fetch failed (${err.message}), trying Bybit V5 fallback...`);
+  } catch {
+    // Geo-blocked on US servers; silently try Bybit fallback
   }
 
+  // 5. Optional Fallback: Bybit V5
   try {
     const bybit = await fetchJsonWithTimeout('https://api.bybit.com/v5/market/tickers?category=linear');
     const list = bybit?.result?.list;
@@ -231,26 +359,66 @@ async function fetchTopLiquidUsdtPairs() {
           source: 'Bybit V5',
         }));
     }
-  } catch (err) {
-    console.warn(`Bybit V5 fallback failed (${err.message}), trying Binance Spot...`);
+  } catch {
+    // Unreachable
   }
 
-  const spot = await fetchJsonWithTimeout('https://api.binance.com/api/v3/ticker/24hr');
-  if (!Array.isArray(spot)) return [];
-  return spot
-    .filter((t) => isValidFuturesUsdtPair(t.symbol) && Number(t.quoteVolume) > 5_000_000)
-    .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
-    .slice(0, TOP_PAIRS_LIMIT)
-    .map((t) => ({
-      symbol: t.symbol,
-      lastPrice: Number(t.lastPrice),
-      quoteVolume: Number(t.quoteVolume),
-      priceChangePct: Number(t.priceChangePercent),
-      source: 'Binance Spot',
-    }));
+  return [];
 }
 
 async function fetchCandles(symbol, interval, limit = 220) {
+  const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+  const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+
+  // 1. Primary (US/Cloud-safe): OKX V5 SWAP Candles
+  try {
+    const okxInst = `${base}-USDT-SWAP`;
+    const okxBar = interval === '1h' ? '1H' : interval === '5m' ? '5m' : '15m';
+    const res = await fetchJsonWithTimeout(
+      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInst)}&bar=${okxBar}&limit=${Math.min(limit, 300)}`
+    );
+    const rows = res?.data;
+    if (Array.isArray(rows) && rows.length >= 60) {
+      return rows
+        .slice()
+        .reverse()
+        .map((k) => ({
+          time: Number(k[0]),
+          open: Number(k[1]) * scale,
+          high: Number(k[2]) * scale,
+          low: Number(k[3]) * scale,
+          close: Number(k[4]) * scale,
+          volume: Number(k[5]),
+        }));
+    }
+  } catch {
+    // Fallback to Gate.io below
+  }
+
+  // 2. Secondary (US/Cloud-safe): Gate.io USDT Perpetual Candlesticks
+  try {
+    const gateContract = `${base}_USDT`;
+    const gateTf = interval === '1h' ? '1h' : interval === '5m' ? '5m' : '15m';
+    const rows = await fetchJsonWithTimeout(
+      `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${encodeURIComponent(gateContract)}&interval=${gateTf}&limit=${Math.min(limit, 300)}`
+    );
+    if (Array.isArray(rows) && rows.length >= 60) {
+      return rows
+        .map((k) => ({
+          time: Number(k.t) * 1000,
+          open: Number(k.o) * scale,
+          high: Number(k.h) * scale,
+          low: Number(k.l) * scale,
+          close: Number(k.c) * scale,
+          volume: Number(k.v),
+        }))
+        .sort((a, b) => a.time - b.time);
+    }
+  } catch {
+    // Optional legacy fallbacks below
+  }
+
+  // 3. Optional Fallback: Binance Futures
   try {
     const rows = await fetchJsonWithTimeout(
       `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`
@@ -266,10 +434,11 @@ async function fetchCandles(symbol, interval, limit = 220) {
       }));
     }
   } catch {
-    // fallback below
+    // Optional fallback below
   }
 
-  const bybitTf = interval === '1h' ? '60' : '15';
+  // 4. Optional Fallback: Bybit V5
+  const bybitTf = interval === '1h' ? '60' : interval === '5m' ? '5' : '15';
   try {
     const res = await fetchJsonWithTimeout(
       `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitTf}&limit=${limit}`
@@ -277,31 +446,6 @@ async function fetchCandles(symbol, interval, limit = 220) {
     const list = res?.result?.list;
     if (Array.isArray(list) && list.length >= 60) {
       return list
-        .slice()
-        .reverse()
-        .map((k) => ({
-          time: Number(k[0]),
-          open: Number(k[1]),
-          high: Number(k[2]),
-          low: Number(k[3]),
-          close: Number(k[4]),
-          volume: Number(k[5]),
-        }));
-    }
-  } catch {
-    // fallback below
-  }
-
-  try {
-    const base = symbol.replace(/USDT$/, '');
-    const okxInst = `${base}-USDT-SWAP`;
-    const okxBar = interval === '1h' ? '1H' : '15m';
-    const res = await fetchJsonWithTimeout(
-      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInst)}&bar=${okxBar}&limit=${Math.min(limit, 200)}`
-    );
-    const rows = res?.data;
-    if (Array.isArray(rows) && rows.length >= 60) {
-      return rows
         .slice()
         .reverse()
         .map((k) => ({
@@ -851,9 +995,47 @@ async function sendMobilePushNotifications(db, messaging, sig, tokenEntries) {
 }
 
 async function fetchLiveSymbolPrice(symbol) {
+  const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+  const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+
+  // 1. Primary (US/Cloud-safe): OKX V5 USDT-SWAP ticker
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
+    const res = await fetch(
+      `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(base)}-USDT-SWAP`,
+      { signal: ctrl.signal }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const data = await res.json();
+      const price = Number(data?.data?.[0]?.last) * scale;
+      if (Number.isFinite(price) && price > 0) return price;
+    }
+  } catch {
+    // Fallback below
+  }
+
+  // 2. Secondary (US/Cloud-safe): Gate.io USDT Perpetual ticker
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const res = await fetch(
+      `https://api.gateio.ws/api/v4/futures/usdt/tickers?contract=${encodeURIComponent(base)}_USDT`,
+      { signal: ctrl.signal }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const data = await res.json();
+      const price = Number(data?.[0]?.last || data?.[0]?.mark_price) * scale;
+      if (Number.isFinite(price) && price > 0) return price;
+    }
+  } catch {
+    // Optional legacy fallbacks below
+  }
+
+  // 3. Optional Fallback: Binance Futures
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
     const res = await fetch(
       `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(symbol)}`,
       { signal: ctrl.signal }
@@ -867,9 +1049,10 @@ async function fetchLiveSymbolPrice(symbol) {
     // Fallback to Bybit V5 below
   }
 
+  // 4. Optional Fallback: Bybit V5
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const timer = setTimeout(() => ctrl.abort(), 4500);
     const res = await fetch(
       `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`,
       { signal: ctrl.signal }
@@ -1044,23 +1227,155 @@ async function updateOpenFirestoreSignals(db, pairs) {
   return { checked: snap.size, tpHits, slHits };
 }
 
-async function pingWebAppKeepAlive() {
-  const rawUrl = (
-    process.env.APP_URL ||
-    'https://ais-pre-mrstditbqaa54p4fnxsum4-348626124040.asia-east1.run.app'
-  ).trim();
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
-
-  const healthUrl = `${rawUrl.replace(/\/+$/, '')}/api/health`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 6000);
+async function syncGlobalPortfolioSummary(db, pairs) {
+  if (!db) return;
   try {
-    const res = await fetch(healthUrl, { method: 'GET', signal: ctrl.signal });
-    console.log(`Web bot keep-alive ping (${healthUrl}): HTTP ${res.status}`);
+    const priceBySymbol = new Map();
+    for (const p of pairs) {
+      if (p?.symbol && Number.isFinite(p.lastPrice) && p.lastPrice > 0) {
+        priceBySymbol.set(String(p.symbol).toUpperCase(), Number(p.lastPrice));
+      }
+    }
+
+    const snap = await db
+      .collection('signals')
+      .where('sharedFeed', '==', true)
+      .get();
+
+    const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+    const bstDate = new Date(nowMs + BST_OFFSET_MS);
+    const y = bstDate.getUTCFullYear();
+    const m = bstDate.getUTCMonth();
+    const d = bstDate.getUTCDate();
+    const dateKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const dayStartMs = Date.UTC(y, m, d) - BST_OFFSET_MS;
+    const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
+
+    let totalCoins = 0;
+    let gainers10Count = 0;
+    let lossCount = 0;
+    let activeSignalsCount = 0;
+    let tpHitCount = 0;
+    let slHitCount = 0;
+
+    snap.docs.forEach((docSnap) => {
+      const s = docSnap.data() || {};
+      const status = String(s.signalStatus || s.status || 'ACTIVE')
+        .toUpperCase()
+        .replace(/[_-]+/g, ' ')
+        .trim();
+      const slTrailed =
+        Boolean(s.slTrailedToBreakeven) ||
+        /breakeven|BE\s*✓/i.test(String(s.slBasisLabel || ''));
+
+      const sym = String(s.symbol || '').toUpperCase();
+      const entry = Number(s.entryPrice) || 1;
+      const livePrice = priceBySymbol.get(sym) || Number(s.livePriceAtSignal) || entry;
+      const isLong = String(s.direction || 'LONG').toUpperCase() !== 'SHORT';
+      const leverage = Math.max(1, Number(s.recommendedLeverage) || 10);
+      const delta = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
+      const liveRoiPct = delta * leverage * 100;
+      const mfeRoiPct =
+        typeof s.maxFavorableExcursionPct === 'number' && Number.isFinite(s.maxFavorableExcursionPct)
+          ? s.maxFavorableExcursionPct * leverage
+          : 0;
+
+      const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
+      const anyTpHit = status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON' || tp0Hit;
+      const isExplicitSlStatus =
+        status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
+      const isExplicitClosedStatus =
+        status === 'CLOSED' || status === 'COMPLETED' || status === 'EXPIRED' || status === 'REJECTED';
+
+      const stopLoss = Number(s.stopLoss) || 0;
+      const originalStopLoss = Number(s.originalStopLoss) || 0;
+      const realStopLoss = !slTrailed
+        ? stopLoss
+        : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
+        ? originalStopLoss
+        : 0;
+
+      const validExplicitSlHit = isExplicitSlStatus && !slTrailed;
+      const liveSlBreached =
+        !slTrailed &&
+        !isExplicitClosedStatus &&
+        realStopLoss > 0 &&
+        livePrice > 0 &&
+        (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
+
+      const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct);
+      const isWin10 = anyTpHit || peakRoiPct >= 10;
+      const slHit = !isWin10 && (validExplicitSlHit || liveSlBreached);
+      const closedWithRealLoss =
+        !isWin10 &&
+        !slHit &&
+        !slTrailed &&
+        status === 'CLOSED' &&
+        typeof s.slHitPrice === 'number' &&
+        s.slHitPrice > 0 &&
+        liveRoiPct <= 0 &&
+        ((isLong ? (s.slHitPrice - entry) / entry : (entry - s.slHitPrice) / entry) * leverage * 100) < -0.25;
+      const isLoss = slHit || closedWithRealLoss;
+
+      const createdAtMs =
+        typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
+          ? s.createdAtMs < 1e12
+            ? s.createdAtMs * 1000
+            : s.createdAtMs
+          : typeof s.createdAt?.toMillis === 'function'
+          ? s.createdAt.toMillis()
+          : 0;
+
+      // Strictly filter Today by sig.createdAtMs in Asia/Dhaka (BST, UTC+6)
+      if (createdAtMs < dayStartMs || createdAtMs >= dayEndMs) return;
+
+      totalCoins += 1;
+      if (isWin10) {
+        gainers10Count += 1;
+        tpHitCount += 1;
+      } else if (isLoss) {
+        lossCount += 1;
+        slHitCount += 1;
+      } else {
+        activeSignalsCount += 1;
+      }
+    });
+
+    const resolved = tpHitCount + slHitCount;
+    const winRatePct = resolved > 0 ? Number(((tpHitCount / resolved) * 100).toFixed(1)) : 0;
+
+    const summaryRef = db.collection('global_portfolio').doc('summary');
+    const existing = await summaryRef.get();
+    const metricsPayload = {
+      id: 'summary',
+      dateKey,
+      totalCoins,
+      gainers10Count,
+      lossCount,
+      totalSignalsAllTime: snap.size,
+      activeSignalsCount,
+      tpHitCount,
+      slHitCount,
+      winRatePct,
+      sharedFeed: true,
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+
+    if (existing.exists) {
+      await summaryRef.set(metricsPayload, { merge: true });
+    } else {
+      await summaryRef.set({
+        ...metricsPayload,
+        ownerId: 'cloud-scanner',
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+    console.log(
+      `Synced /global_portfolio/summary (${dateKey}): Total=${totalCoins}, 10%+ROI=${gainers10Count}, Loss=${lossCount}, All=${snap.size}.`
+    );
   } catch (err) {
-    console.warn(`Web bot keep-alive ping skipped/timed out: ${err.message}`);
-  } finally {
-    clearTimeout(timer);
+    console.warn(`Failed syncing /global_portfolio/summary: ${err.message}`);
   }
 }
 
@@ -1074,7 +1389,6 @@ async function runCloudScan() {
       console.warn(`Failed to load device_tokens from Firestore: ${err.message}`);
       return [];
     }),
-    pingWebAppKeepAlive(),
   ]);
 
   console.log(
@@ -1218,159 +1532,6 @@ async function runCloudScan() {
       }
     }
   }
-
-async function syncGlobalPortfolioSummary(db, pairs) {
-  if (!db) return;
-  try {
-    const priceBySymbol = new Map();
-    for (const p of pairs) {
-      if (p?.symbol && Number.isFinite(p.lastPrice) && p.lastPrice > 0) {
-        priceBySymbol.set(String(p.symbol).toUpperCase(), Number(p.lastPrice));
-      }
-    }
-
-    const snap = await db
-      .collection('signals')
-      .where('sharedFeed', '==', true)
-      .limit(250)
-      .get();
-
-    const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
-    const nowMs = Date.now();
-    const bstDate = new Date(nowMs + BST_OFFSET_MS);
-    const y = bstDate.getUTCFullYear();
-    const m = bstDate.getUTCMonth();
-    const d = bstDate.getUTCDate();
-    const dateKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    const dayStartMs = Date.UTC(y, m, d) - BST_OFFSET_MS;
-    const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
-
-    let totalCoins = 0;
-    let gainers10Count = 0;
-    let lossCount = 0;
-    let activeSignalsCount = 0;
-    let tpHitCount = 0;
-    let slHitCount = 0;
-
-    snap.docs.forEach((docSnap) => {
-      const s = docSnap.data() || {};
-      const status = String(s.signalStatus || s.status || 'ACTIVE')
-        .toUpperCase()
-        .replace(/[_-]+/g, ' ')
-        .trim();
-      const slTrailed =
-        Boolean(s.slTrailedToBreakeven) ||
-        /breakeven|BE\s*✓/i.test(String(s.slBasisLabel || ''));
-
-      const sym = String(s.symbol || '').toUpperCase();
-      const entry = Number(s.entryPrice) || 1;
-      const livePrice = priceBySymbol.get(sym) || Number(s.livePriceAtSignal) || entry;
-      const isLong = String(s.direction || 'LONG').toUpperCase() !== 'SHORT';
-      const leverage = Math.max(1, Number(s.recommendedLeverage) || 10);
-      const delta = entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-      const liveRoiPct = delta * leverage * 100;
-      const mfeRoiPct =
-        typeof s.maxFavorableExcursionPct === 'number' && Number.isFinite(s.maxFavorableExcursionPct)
-          ? s.maxFavorableExcursionPct * leverage
-          : 0;
-
-      const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
-      const anyTpHit = status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON' || tp0Hit;
-      const isExplicitSlStatus =
-        status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
-      const isExplicitClosedStatus =
-        status === 'CLOSED' || status === 'COMPLETED' || status === 'EXPIRED' || status === 'REJECTED';
-
-      const stopLoss = Number(s.stopLoss) || 0;
-      const originalStopLoss = Number(s.originalStopLoss) || 0;
-      const realStopLoss = !slTrailed
-        ? stopLoss
-        : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
-        ? originalStopLoss
-        : 0;
-
-      const validExplicitSlHit = isExplicitSlStatus && !slTrailed;
-      const liveSlBreached =
-        !slTrailed &&
-        !isExplicitClosedStatus &&
-        realStopLoss > 0 &&
-        livePrice > 0 &&
-        (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
-
-      const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct);
-      const isWin10 = anyTpHit || peakRoiPct >= 10;
-      const slHit = !isWin10 && (validExplicitSlHit || liveSlBreached);
-      const closedWithRealLoss =
-        !isWin10 &&
-        !slHit &&
-        !slTrailed &&
-        status === 'CLOSED' &&
-        typeof s.slHitPrice === 'number' &&
-        s.slHitPrice > 0 &&
-        liveRoiPct <= 0 &&
-        ((isLong ? (s.slHitPrice - entry) / entry : (entry - s.slHitPrice) / entry) * leverage * 100) < -0.25;
-      const isLoss = slHit || closedWithRealLoss;
-
-      if (isWin10) tpHitCount += 1;
-      else if (isLoss) slHitCount += 1;
-      else activeSignalsCount += 1;
-
-      const createdAtMs =
-        typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
-          ? s.createdAtMs < 1e12
-            ? s.createdAtMs * 1000
-            : s.createdAtMs
-          : typeof s.createdAt?.toMillis === 'function'
-          ? s.createdAt.toMillis()
-          : 0;
-
-      // Strictly filter Today by sig.createdAtMs in Asia/Dhaka (BST, UTC+6)
-      if (createdAtMs < dayStartMs || createdAtMs >= dayEndMs) return;
-
-      totalCoins += 1;
-      if (isWin10) {
-        gainers10Count += 1;
-      } else if (isLoss) {
-        lossCount += 1;
-      }
-    });
-
-    const resolved = tpHitCount + slHitCount;
-    const winRatePct = resolved > 0 ? Number(((tpHitCount / resolved) * 100).toFixed(1)) : 0;
-
-    const summaryRef = db.collection('global_portfolio').doc('summary');
-    const existing = await summaryRef.get();
-    const metricsPayload = {
-      id: 'summary',
-      dateKey,
-      totalCoins,
-      gainers10Count,
-      lossCount,
-      totalSignalsAllTime: snap.size,
-      activeSignalsCount,
-      tpHitCount,
-      slHitCount,
-      winRatePct,
-      sharedFeed: true,
-      updatedAt: FieldValue.serverTimestamp(),
-    };
-
-    if (existing.exists) {
-      await summaryRef.set(metricsPayload, { merge: true });
-    } else {
-      await summaryRef.set({
-        ...metricsPayload,
-        ownerId: 'cloud-scanner',
-        createdAt: FieldValue.serverTimestamp(),
-      });
-    }
-    console.log(
-      `Synced /global_portfolio/summary (${dateKey}): Total=${totalCoins}, 10%+ROI=${gainers10Count}, Loss=${lossCount}, All=${snap.size}.`
-    );
-  } catch (err) {
-    console.warn(`Failed syncing /global_portfolio/summary: ${err.message}`);
-  }
-}
 
   await syncGlobalPortfolioSummary(db, pairs);
   console.log(`[${formatBangladeshTime()}] 24/7 Dual-Channel Cloud Scan complete.`);

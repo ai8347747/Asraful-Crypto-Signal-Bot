@@ -12,6 +12,8 @@ import {
 import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import {
+  DayCoinExtremum,
+  DirectionWinBreakdown,
   formatBstDateKey,
   getBstDateInfo,
   getBstMonthInfo,
@@ -168,6 +170,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
   // Map canonical BST daily stats directly to calendar day cells
   const dayStatsMap = useMemo(() => {
+    const emptyDir: DirectionWinBreakdown = { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 };
     const map: Record<
       number,
       {
@@ -181,8 +184,17 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
         wins: number;
         losses: number;
         pending: number;
+        resolvedCount: number;
         winRatePct: number;
+        netRoiPct: number;
         avgRoiPct: number;
+        breakevenEarlyExitCount: number;
+        beTrailedCount: number;
+        staleTradeCount: number;
+        longBreakdown: DirectionWinBreakdown;
+        shortBreakdown: DirectionWinBreakdown;
+        bestCoin: DayCoinExtremum | null;
+        worstCoin: DayCoinExtremum | null;
       }
     > = {};
 
@@ -203,8 +215,17 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
         wins: dayStats?.wins ?? 0,
         losses: dayStats?.losses ?? 0,
         pending: dayStats?.pending ?? 0,
+        resolvedCount: dayStats?.resolvedCount ?? 0,
         winRatePct: dayStats?.winRatePct ?? 0,
+        netRoiPct: dayStats?.netRoiPct ?? 0,
         avgRoiPct: dayStats?.avgRoiPct ?? 0,
+        breakevenEarlyExitCount: dayStats?.breakevenEarlyExitCount ?? 0,
+        beTrailedCount: dayStats?.beTrailedCount ?? 0,
+        staleTradeCount: dayStats?.staleTradeCount ?? 0,
+        longBreakdown: dayStats?.longBreakdown ?? emptyDir,
+        shortBreakdown: dayStats?.shortBreakdown ?? emptyDir,
+        bestCoin: dayStats?.bestCoin ?? null,
+        worstCoin: dayStats?.worstCoin ?? null,
       };
     }
     return map;
@@ -219,8 +240,17 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
     wins: 0,
     losses: 0,
     pending: 0,
+    resolvedCount: 0,
     winRatePct: 0,
+    netRoiPct: 0,
     avgRoiPct: 0,
+    breakevenEarlyExitCount: 0,
+    beTrailedCount: 0,
+    staleTradeCount: 0,
+    longBreakdown: { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 },
+    shortBreakdown: { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 },
+    bestCoin: null,
+    worstCoin: null,
   };
   const weekdayIdx = new Date(Date.UTC(year, month, clampedSelectedDay)).getUTCDay();
   const weekdayName = WEEKDAYS_FULL[weekdayIdx];
@@ -229,8 +259,18 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
   const selectedWins = selectedDayData.wins;
   const selectedLosses = selectedDayData.losses;
   const selectedPending = selectedDayData.pending;
+  const selectedResolved = selectedDayData.resolvedCount;
   const selectedWinRate = selectedDayData.winRatePct;
+  const selectedNetRoi = `${selectedDayData.netRoiPct >= 0 ? '+' : ''}${selectedDayData.netRoiPct.toFixed(1)}%`;
   const selectedAvgRoi = `${selectedDayData.avgRoiPct >= 0 ? '+' : ''}${selectedDayData.avgRoiPct.toFixed(1)}%`;
+  const formatDirRatio = (b: DirectionWinBreakdown) =>
+    `${b.wins}/${b.resolved}${b.pending > 0 ? ` (${b.pending} open)` : ''}`;
+  const selectedBestSignal = selectedDayData.bestCoin
+    ? selectedDayData.items.find((i) => i.sig.id === selectedDayData.bestCoin?.id)?.sig ?? null
+    : null;
+  const selectedWorstSignal = selectedDayData.worstCoin
+    ? selectedDayData.items.find((i) => i.sig.id === selectedDayData.worstCoin?.id)?.sig ?? null
+    : null;
 
   // Live Insights computations using unified classification & displayRoiPct
   const insightsData = useMemo(() => {
@@ -484,18 +524,9 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
               {Array.from({ length: daysInMonth }).map((_, i) => {
                 const dayNum = i + 1;
-                const stats = dayStatsMap[dayNum] || {
-                  dateKey: '',
-                  items: [],
-                  total: 0,
-                  wins: 0,
-                  losses: 0,
-                  pending: 0,
-                  winRatePct: 0,
-                  avgRoiPct: 0,
-                };
-                const hasSignals = stats.total > 0;
-                const dayResolved = stats.wins + stats.losses;
+                const stats = dayStatsMap[dayNum];
+                const hasSignals = Boolean(stats && stats.total > 0);
+                const dayResolved = stats ? stats.wins + stats.losses : 0;
                 const dayWr = dayResolved > 0 ? Math.round((stats.wins / dayResolved) * 100) : null;
                 const isSelected = clampedSelectedDay === dayNum;
 
@@ -507,7 +538,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                       userPickedDateRef.current = true;
                       setSelectedDay(dayNum);
                     }}
-                    className={`h-14 sm:h-24 rounded-xl sm:rounded-2xl p-1 sm:p-2 overflow-hidden flex flex-col justify-between transition-all cursor-pointer text-left ${
+                    className={`h-14 sm:h-20 rounded-xl sm:rounded-2xl p-1.5 sm:p-3 overflow-hidden flex flex-col justify-between transition-all cursor-pointer text-left ${
                       isSelected
                         ? 'bg-[#10202E] border-2 border-emerald-400 shadow-lg shadow-emerald-500/20'
                         : hasSignals
@@ -515,68 +546,35 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                         : 'bg-[#0B0E17] border border-slate-900 opacity-60'
                     }`}
                   >
-                    {/* Mobile Compact Cell Layout */}
-                    <div className="flex sm:hidden flex-col items-center justify-between w-full h-full py-0.5">
-                      <span
-                        className={`text-[11px] font-black leading-none tabular-nums ${
-                          isSelected ? 'text-emerald-400' : hasSignals ? 'text-slate-100' : 'text-slate-600'
-                        }`}
-                      >
-                        {dayNum}
-                      </span>
-                      {hasSignals ? (
+                    {/* Date Number */}
+                    <span
+                      className={`text-xs sm:text-sm font-black leading-none tabular-nums ${
+                        isSelected ? 'text-emerald-400' : hasSignals ? 'text-slate-100' : 'text-slate-600'
+                      }`}
+                    >
+                      {dayNum}
+                    </span>
+
+                    {/* Clean Win Rate % Indicator Only */}
+                    {hasSignals ? (
+                      <div className="w-full flex items-baseline justify-between gap-1 font-mono tabular-nums">
                         <span
-                          className={`px-1 py-0.5 rounded text-[9px] font-extrabold leading-none tabular-nums max-w-full truncate ${
+                          className={`text-[11px] sm:text-sm font-extrabold leading-none truncate ${
                             dayWr === null
-                              ? 'bg-amber-500/20 text-amber-300'
+                              ? 'text-amber-300'
                               : dayWr >= 50
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-rose-500/20 text-rose-300'
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
                           }`}
                         >
-                          {dayWr !== null ? `${dayWr}%` : `${stats.total}s`}
+                          {dayWr !== null ? `${dayWr}%` : 'Open'}
                         </span>
-                      ) : (
-                        <span className="h-3" aria-hidden="true" />
-                      )}
-                    </div>
-
-                    {/* Desktop / Tablet Cell Layout */}
-                    <div className="hidden sm:flex items-center justify-between w-full gap-1">
-                      <span
-                        className={`text-xs font-black tabular-nums ${
-                          isSelected ? 'text-emerald-400' : hasSignals ? 'text-slate-200' : 'text-slate-600'
-                        }`}
-                      >
-                        {dayNum}
-                      </span>
-                      {hasSignals && (
-                        <span
-                          className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md border tabular-nums ${
-                            dayWr === null
-                              ? 'text-amber-300 bg-amber-950/50 border-amber-500/30'
-                              : dayWr >= 50
-                              ? 'text-emerald-400 bg-emerald-950/60 border-emerald-500/30'
-                              : 'text-rose-400 bg-rose-950/60 border-rose-500/30'
-                          }`}
-                        >
-                          {dayWr !== null ? `${dayWr}% W/R` : `${stats.pending} Open`}
+                        <span className="hidden sm:inline text-[10px] text-slate-500 font-semibold">
+                          {dayWr !== null ? 'WR' : ''}
                         </span>
-                      )}
-                    </div>
-
-                    {hasSignals && (
-                      <div className="hidden sm:block space-y-1">
-                        <div className="text-[10px] font-bold text-white flex items-center gap-1 tabular-nums">
-                          <Zap className="w-3 h-3 text-sky-400 shrink-0" />
-                          <span>{stats.total} Sig</span>
-                        </div>
-                        <div className="flex items-center gap-2 text-[9px] font-mono tabular-nums">
-                          <span className="text-emerald-400">● {stats.wins}</span>
-                          <span className="text-rose-400">● {stats.losses}</span>
-                          <span className="text-amber-400">● {stats.pending}</span>
-                        </div>
                       </div>
+                    ) : (
+                      <span className="h-3" aria-hidden="true" />
                     )}
                   </button>
                 );
@@ -584,42 +582,145 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
             </div>
           </div>
 
-          {/* 5. Selected Day Detailed Breakdown Panel */}
+          {/* 5. Selected Day Detailed Summary Card */}
           <div className="bg-[#0D121D] border border-slate-800/90 rounded-3xl p-4 sm:p-6 shadow-2xl space-y-5">
-            <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 pb-4 border-b border-slate-800/80">
+            {/* Header */}
+            <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pb-4 border-b border-slate-800/80">
               <div>
                 <h3 className="text-base sm:text-lg font-black text-white">
                   {weekdayName}, {clampedSelectedDay} {monthName} {year}
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                  {clampedSelectedDay} {monthName.slice(0, 3)} {year} (BST UTC+6) • Total Signals: {selectedDayData.total}
+                  {selectedDayData.dateKey} (BST / UTC+6) · Strict 24h Creation Window
                 </p>
               </div>
-              <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto font-mono text-xs tabular-nums">
-                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200 font-bold text-center">
-                  Total: {selectedDayData.total}
-                </span>
-                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-bold text-center">
-                  Wins (10%+): {selectedWins} ({selectedWinRate.toFixed(1)}%)
-                </span>
-                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-300 font-bold text-center">
-                  Loss: {selectedLosses}
-                </span>
-                <span className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-300 font-bold text-center">
-                  Pending: {selectedPending}
-                </span>
-                <span className="col-span-2 sm:col-span-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-sky-950/60 border border-sky-500/40 text-sky-300 font-bold text-center">
-                  Avg ROI: {selectedAvgRoi}
-                </span>
+              <div className="text-xs font-mono tabular-nums text-slate-300">
+                <span className="text-slate-400">Win Rate (excl. pending):</span>{' '}
+                <strong className={selectedResolved === 0 ? 'text-slate-300' : selectedWinRate >= 50 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {selectedResolved > 0 ? `${selectedWinRate.toFixed(1)}%` : '--'}
+                </strong>
+                <span className="text-slate-600 mx-1.5" aria-hidden="true">·</span>
+                <span className="text-slate-400">{selectedWins}/{selectedResolved} Resolved</span>
               </div>
             </div>
 
+            {/* Primary 6-Metric Grid (Clean Flat Hairline Surface, Tabular Numerals) */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-px bg-slate-800/70 border border-slate-800/80 rounded-2xl overflow-hidden font-mono tabular-nums">
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">Total Dispatched</div>
+                <div className="text-xl font-black text-white">{selectedDayData.total}</div>
+                <div className="text-[11px] text-slate-500">Parsed Signals</div>
+              </div>
+
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">TP1 Hit (10%+ ROI)</div>
+                <div className="text-xl font-black text-emerald-400">{selectedWins}</div>
+                <div className="text-[11px] text-slate-500">Target Reached</div>
+              </div>
+
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">Direct SL Hit</div>
+                <div className="text-xl font-black text-rose-400">{selectedLosses}</div>
+                <div className="text-[11px] text-slate-500">Hit SL Before TP1</div>
+              </div>
+
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">Running / Pending</div>
+                <div className="text-xl font-black text-amber-400">{selectedPending}</div>
+                <div className="text-[11px] text-slate-500">Open Positions</div>
+              </div>
+
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">BE / Early Exit</div>
+                <div className="text-xl font-black text-sky-300">{selectedDayData.breakevenEarlyExitCount}</div>
+                <div className="text-[11px] text-slate-500 truncate">
+                  {selectedDayData.beTrailedCount} BE · {selectedDayData.staleTradeCount} Stale
+                </div>
+              </div>
+
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">Net / Avg ROI</div>
+                <div className={`text-xl font-black ${selectedDayData.netRoiPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {selectedDayData.total > 0 ? selectedNetRoi : '--'}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Avg {selectedDayData.total > 0 ? selectedAvgRoi : '--'}
+                </div>
+              </div>
+            </div>
+
+            {/* Secondary 3-Column Strip: LONG vs SHORT Breakdown, Best Coin, Worst Coin */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-slate-800/70 border border-slate-800/80 rounded-2xl overflow-hidden font-mono tabular-nums">
+              <div className="bg-[#111724] p-3.5 space-y-1">
+                <div className="text-[11px] font-sans text-slate-400">Direction Win Breakdown</div>
+                <div className="text-sm font-bold text-slate-100 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-emerald-400">LONG: {formatDirRatio(selectedDayData.longBreakdown)}</span>
+                  <span className="text-slate-600" aria-hidden="true">|</span>
+                  <span className="text-rose-400">SHORT: {formatDirRatio(selectedDayData.shortBreakdown)}</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={!selectedBestSignal}
+                onClick={() => {
+                  if (selectedBestSignal) onSelectSignal(selectedBestSignal);
+                }}
+                className={`bg-[#111724] p-3.5 space-y-1 text-left transition-colors ${
+                  selectedBestSignal ? 'hover:bg-[#161F31] cursor-pointer' : 'cursor-default'
+                }`}
+              >
+                <div className="text-[11px] font-sans text-slate-400">Best Coin of Day</div>
+                {selectedDayData.bestCoin ? (
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-sm font-bold text-white truncate">
+                      {selectedDayData.bestCoin.symbol.replace(/USDT$/, '/USDT')}{' '}
+                      <span className="text-xs font-normal text-slate-400">{selectedDayData.bestCoin.direction}</span>
+                    </span>
+                    <span className="text-sm font-black text-emerald-400 shrink-0">
+                      {selectedDayData.bestCoin.roiPct >= 0 ? '+' : ''}
+                      {selectedDayData.bestCoin.roiPct.toFixed(1)}%
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-sm font-bold text-slate-500">--</div>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={!selectedWorstSignal}
+                onClick={() => {
+                  if (selectedWorstSignal) onSelectSignal(selectedWorstSignal);
+                }}
+                className={`bg-[#111724] p-3.5 space-y-1 text-left transition-colors ${
+                  selectedWorstSignal ? 'hover:bg-[#161F31] cursor-pointer' : 'cursor-default'
+                }`}
+              >
+                <div className="text-[11px] font-sans text-slate-400">Worst Coin of Day</div>
+                {selectedDayData.worstCoin ? (
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-sm font-bold text-white truncate">
+                      {selectedDayData.worstCoin.symbol.replace(/USDT$/, '/USDT')}{' '}
+                      <span className="text-xs font-normal text-slate-400">{selectedDayData.worstCoin.direction}</span>
+                    </span>
+                    <span className={`text-sm font-black shrink-0 ${selectedDayData.worstCoin.roiPct >= 0 ? 'text-sky-300' : 'text-rose-400'}`}>
+                      {selectedDayData.worstCoin.roiPct >= 0 ? '+' : ''}
+                      {selectedDayData.worstCoin.roiPct.toFixed(1)}%
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-sm font-bold text-slate-500">--</div>
+                )}
+              </button>
+            </div>
+
             {selectedDayData.items.length === 0 ? (
-              <div className="py-12 text-center text-xs font-mono text-slate-500">
-                No signals recorded on this BST day. Select a highlighted calendar day above to inspect live signal performance.
+              <div className="py-10 text-center text-xs font-mono text-slate-500 border-t border-slate-800/70">
+                No signals created on {selectedDayData.dateKey} (BST). Select a highlighted calendar day above to inspect daily metrics.
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="divide-y divide-slate-800/70 border-t border-slate-800/80 pt-1">
                 {selectedDayData.items.map(({ sig, info, bst }) => {
                   const isLong = sig.direction === 'LONG';
                   const entry = Number(sig.entryPrice || sig.entry || 0);
@@ -627,63 +728,70 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                   const timeStr = `${bst.formattedTime} BST`;
                   const isWin = info.bucket === 'WIN_10';
                   const isLoss = info.bucket === 'LOSS';
-                  const roiBadge = `${info.displayRoiPct >= 0 ? '+' : ''}${info.displayRoiPct.toFixed(1)}% ${isLoss ? 'SL' : 'ROI'}`;
+                  const isStale =
+                    Boolean(sig.timeStopTriggered) ||
+                    /STALE_TRADE|EARLY_EXIT/i.test(String(sig.earlyExitReason || ''));
+                  const roiDisplay = `${info.displayRoiPct >= 0 ? '+' : ''}${info.displayRoiPct.toFixed(1)}% ${isLoss ? 'SL' : 'ROI'}`;
+                  const outcomeDisplay = isStale && !isWin && !isLoss
+                    ? 'STALE_TRADE (Early Exit)'
+                    : info.outcomeLabel;
 
                   return (
-                    <div
+                    <button
                       key={sig.id}
+                      type="button"
                       onClick={() => onSelectSignal(sig)}
-                      className="bg-[#121722] hover:bg-[#172031] border border-slate-800/90 rounded-2xl p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 transition-all cursor-pointer shadow-md"
+                      className="w-full text-left py-3.5 px-2 hover:bg-[#121826] rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors cursor-pointer"
                     >
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500/20 to-sky-500/20 border border-slate-700/80 flex items-center justify-center text-white font-black text-sm shrink-0">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-[#131B2C] border border-slate-800 flex items-center justify-center text-white font-black text-xs shrink-0">
                           {sig.symbol.slice(0, 3)}
                         </div>
                         <div className="space-y-0.5 min-w-0">
-                          <div className="text-sm font-extrabold text-white tracking-tight truncate">
-                            {sig.symbol.replace(/USDT$/, '')} • {sig.symbol}
+                          <div className="text-sm font-bold text-white tracking-tight truncate">
+                            {sig.symbol.replace(/USDT$/, '/USDT')}
                           </div>
-                          <div className="text-xs font-mono text-slate-400 flex items-center gap-2 flex-wrap">
+                          <div className="text-xs font-mono tabular-nums text-slate-400 flex items-center gap-1.5 flex-wrap">
                             <span className={isLong ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
                               {sig.direction} {lev}x
                             </span>
-                            <span>•</span>
+                            <span aria-hidden="true">·</span>
                             <span>Entry ${formatSignalPrice(entry)}</span>
-                            <span>•</span>
+                            <span aria-hidden="true">·</span>
                             <span>{timeStr}</span>
                           </div>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-4 shrink-0 w-full sm:w-auto justify-between sm:justify-end">
-                        <div className="text-right font-mono">
+                        <div className="text-right font-mono tabular-nums">
                           <div
                             className={`text-sm font-extrabold ${
                               isWin
                                 ? 'text-emerald-400'
                                 : isLoss
                                 ? 'text-rose-400'
-                                : info.isBreakeven
+                                : info.isBreakeven || isStale
                                 ? 'text-amber-300'
                                 : info.displayRoiPct >= 0
                                 ? 'text-sky-400'
                                 : 'text-rose-300'
                             }`}
                           >
-                            {roiBadge}
+                            {roiDisplay}
                           </div>
                           <div
-                            className={`inline-block text-[10px] font-bold mt-1 px-2 py-0.5 rounded-md border ${
+                            className={`text-[11px] font-semibold mt-0.5 ${
                               isWin
-                                ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                                ? 'text-emerald-300/90'
                                 : isLoss
-                                ? 'bg-rose-950/70 border-rose-500/40 text-rose-300'
-                                : info.isBreakeven
-                                ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
-                                : 'bg-sky-950/70 border-sky-500/40 text-sky-300'
+                                ? 'text-rose-300/90'
+                                : info.isBreakeven || isStale
+                                ? 'text-amber-300/90'
+                                : 'text-slate-400'
                             }`}
                           >
-                            {info.outcomeLabel}
+                            {outcomeDisplay}
                           </div>
                         </div>
 
@@ -700,7 +808,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
                           </svg>
                         </div>
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>

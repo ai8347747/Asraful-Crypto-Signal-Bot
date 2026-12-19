@@ -262,7 +262,7 @@ export async function fetchVerifiedLivePrice(rawSymbol: string): Promise<Verifie
         return {
           symbol,
           price,
-          source: data.source === 'BYBIT_V5' ? 'BYBIT_V5' : 'BINANCE_SPOT',
+          source: String(data?.source || 'BINANCE_SPOT'),
           timestamp: Number(data.timestamp) || Date.now(),
         };
       }
@@ -327,7 +327,30 @@ export async function fetchVerifiedLivePrice(rawSymbol: string): Promise<Verifie
       }
     }
   } catch {
-    // Both exchanges failed
+    // Try OKX V5 swap fallback
+  }
+
+  // 4. Direct OKX V5 USDT-SWAP fallback
+  try {
+    const is1000Contract = /^1000[A-Z]/.test(symbol);
+    const baseCoin = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const res = await fetch(
+      `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(baseCoin)}-USDT-SWAP`,
+      { signal: ctrl.signal }
+    );
+    clearTimeout(timer);
+    if (res.ok) {
+      const data = await res.json();
+      const rawPrice = parseFloat(data?.data?.[0]?.last);
+      const price = is1000Contract ? rawPrice * 1000 : rawPrice;
+      if (Number.isFinite(price) && price > 0) {
+        return { symbol, price, source: 'OKX_SWAP', timestamp: Date.now() };
+      }
+    }
+  } catch {
+    // All exchanges failed
   }
 
   return null;
@@ -365,7 +388,7 @@ export interface SpotTicker24hr {
   lastPrice: number;
   change24hPct: number;
   quoteVolume24h: number;
-  source: 'BINANCE_SPOT' | 'BYBIT_SPOT';
+  source: 'BINANCE_SPOT' | 'BYBIT_SPOT' | 'OKX_SWAP';
 }
 
 /**
@@ -438,7 +461,7 @@ export async function fetchSpotTickers24hr(): Promise<Map<string, SpotTicker24hr
     if (result.size > 0) return result;
   }
 
-  // 3. Server-side CORS-safe proxy fallback
+  // 3. Server-side CORS-safe proxy fallback (Binance Spot -> Bybit Spot -> OKX Swap)
   const proxySpot = await fetchJsonWithTimeout('/api/market/spot-tickers', 5500);
   if (Array.isArray(proxySpot?.tickers)) {
     for (const row of proxySpot.tickers) {
@@ -451,8 +474,44 @@ export async function fetchSpotTickers24hr(): Promise<Map<string, SpotTicker24hr
         lastPrice,
         change24hPct: Number(row?.change24hPct) || 0,
         quoteVolume24h: Number(row?.quoteVolume24h) || 0,
-        source: row?.source === 'BYBIT_SPOT' ? 'BYBIT_SPOT' : 'BINANCE_SPOT',
+        source:
+          row?.source === 'BYBIT_SPOT'
+            ? 'BYBIT_SPOT'
+            : row?.source === 'OKX_SWAP'
+            ? 'OKX_SWAP'
+            : 'BINANCE_SPOT',
       });
+    }
+    if (result.size > 0) return result;
+  }
+
+  // 4. Direct OKX V5 USDT-SWAP fallback
+  const okxSwap = await fetchJsonWithTimeout('https://www.okx.com/api/v5/market/tickers?instType=SWAP', 5000);
+  const okxList = okxSwap?.data;
+  if (Array.isArray(okxList) && okxList.length > 0) {
+    for (const row of okxList) {
+      const instId = String(row?.instId || '').toUpperCase();
+      if (!instId.endsWith('-USDT-SWAP')) continue;
+      const base = instId.replace(/-USDT-SWAP$/, '').replace(/[^A-Z0-9]/g, '');
+      const sym = `${base}USDT`;
+      if (!sym || isBlockedNonCryptoSymbol(sym)) continue;
+      const lastPrice = parseFloat(row?.last);
+      const open24 = parseFloat(row?.open24h || row?.sodUtc0);
+      const change24hPct =
+        Number.isFinite(open24) && open24 > 0 && Number.isFinite(lastPrice)
+          ? ((lastPrice - open24) / open24) * 100
+          : 0;
+      const quoteVolume24h = parseFloat(row?.volCcy24h) * (Number.isFinite(lastPrice) ? lastPrice : 0);
+      if (Number.isFinite(lastPrice) && lastPrice > 0) {
+        result.set(sym, {
+          symbol: sym,
+          baseCoin: base,
+          lastPrice,
+          change24hPct: Number.isFinite(change24hPct) ? Number(change24hPct.toFixed(2)) : 0,
+          quoteVolume24h: Number.isFinite(quoteVolume24h) ? Math.round(quoteVolume24h) : 0,
+          source: 'OKX_SWAP',
+        });
+      }
     }
   }
 
@@ -482,6 +541,7 @@ export async function discoverAllActiveUsdtPairs(forceRefresh = false): Promise<
           updateVerifiedCryptoWhitelist(data.pairs.map((p: any) => String(p.symbol || '')));
         }
 
+        const binanceIsOnline = data.sourcesOnline?.binance !== false;
         const discovered: DiscoveredPair[] = data.pairs
           .map((p: any) => ({
             symbol: String(p.symbol),
@@ -497,7 +557,7 @@ export async function discoverAllActiveUsdtPairs(forceRefresh = false): Promise<
             (p: DiscoveredPair) =>
               !isBlockedNonCryptoSymbol(p.symbol) &&
               p.markPrice > 0 &&
-              p.exchanges.binance &&
+              (!binanceIsOnline || p.exchanges.binance) &&
               (p.exchanges.bybit || p.exchanges.bitget || p.exchanges.okx)
           );
 
@@ -550,7 +610,12 @@ export async function discoverAllActiveUsdtPairs(forceRefresh = false): Promise<
         markPrice: live.lastPrice,
         change24hPct: live.change24hPct,
         quoteVolume24h: live.quoteVolume24h || p.quoteVolume24h,
-        prices: live.source === 'BINANCE_SPOT' ? { binance: live.lastPrice } : { bybit: live.lastPrice },
+        prices:
+          live.source === 'BINANCE_SPOT'
+            ? { binance: live.lastPrice }
+            : live.source === 'OKX_SWAP'
+            ? { okx: live.lastPrice }
+            : { bybit: live.lastPrice },
       };
     });
     return {
@@ -559,6 +624,7 @@ export async function discoverAllActiveUsdtPairs(forceRefresh = false): Promise<
         binance: Array.from(spotMap.values()).some((t) => t.source === 'BINANCE_SPOT'),
         bybit: Array.from(spotMap.values()).some((t) => t.source === 'BYBIT_SPOT'),
         bitget: false,
+        okx: Array.from(spotMap.values()).some((t) => t.source === 'OKX_SWAP'),
       },
       totalDiscovered: hydratedPairs.length,
       pairs: hydratedPairs,

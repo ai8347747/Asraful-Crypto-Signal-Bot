@@ -1,12 +1,9 @@
 {
-  "projectId": "hybrid-ceiling-tc62s",
-  "appId": "1:18659474533:web:9dd1d4778bec705cbfda8c",
-  "apiKey": "AIzaSyCtxuT78kXdSw-8Zrq3IVmOwgGz09bE5_8",
-  "authDomain": "hybrid-ceiling-tc62s.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-asrafulcryptosig-98db4354-9740-449e-9179-864092861e8e",
-  "storageBucket": "hybrid-ceiling-tc62s.firebasestorage.app",
-  "messagingSenderId": "18659474533",
-  "measurementId": "",
-  "oAuthClientId": "18659474533-k6n1jm2n8gar539mekl0j6c5ele1injv.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "apiKey": "AIzaSyD3E9SqBApbq2OMx5nVk70019Ud_rZLKh0",
+  "authDomain": "asraful-crypto-signal.firebaseapp.com",
+  "projectId": "asraful-crypto-signal",
+  "storageBucket": "asraful-crypto-signal.firebasestorage.app",
+  "messagingSenderId": "848223996582",
+  "appId": "1:848223996582:web:bde2ad1f085ccf7eabc267",
+  "measurementId": "G-6Y391LFJ9J"
 }

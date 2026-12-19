@@ -1,14 +1,14 @@
-/* eslint-disable no-undef */
 importScripts('https://www.gstatic.com/firebasejs/13.5.0/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/13.5.0/firebase-messaging-compat.js');
 
 firebase.initializeApp({
-  apiKey: 'AIzaSyCtxuT78kXdSw-8Zrq3IVmOwgGz09bE5_8',
-  authDomain: 'hybrid-ceiling-tc62s.firebaseapp.com',
-  projectId: 'hybrid-ceiling-tc62s',
-  storageBucket: 'hybrid-ceiling-tc62s.firebasestorage.app',
-  messagingSenderId: '18659474533',
-  appId: '1:18659474533:web:9dd1d4778bec705cbfda8c',
+  apiKey: 'AIzaSyD3E9SqBApbq2OMx5nVk70019Ud_rZLKh0',
+  authDomain: 'asraful-crypto-signal.firebaseapp.com',
+  projectId: 'asraful-crypto-signal',
+  storageBucket: 'asraful-crypto-signal.firebasestorage.app',
+  messagingSenderId: '848223996582',
+  appId: '1:848223996582:web:bde2ad1f085ccf7eabc267',
+  measurementId: 'G-6Y391LFJ9J',
 });
 
 const messaging = firebase.messaging();

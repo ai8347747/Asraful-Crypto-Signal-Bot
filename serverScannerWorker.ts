@@ -780,6 +780,65 @@ async function fetchTopPairs(): Promise<PairTicker[]> {
       }));
   }
 
+  // Fallback 3: OKX V5 USDT-SWAP Tickers (US/Cloud geo-block resilient)
+  const okx = await fetchJsonTimeout('https://www.okx.com/api/v5/market/tickers?instType=SWAP', 6500);
+  const okxList = okx?.data;
+  if (Array.isArray(okxList) && okxList.length > 0) {
+    const okxPairs = okxList
+      .map((t: any) => {
+        const instId = String(t?.instId || '').toUpperCase();
+        if (!instId.endsWith('-USDT-SWAP')) return null;
+        const base = instId.replace(/-USDT-SWAP$/, '').replace(/[^A-Z0-9]/g, '');
+        const symbol = `${base}USDT`;
+        if (!isValidUsdtPair(symbol)) return null;
+        const lastPrice = Number(t.last);
+        const open24h = Number(t.open24h || t.sodUtc0);
+        const quoteVolume = Number(t.volCcy24h) * (Number.isFinite(lastPrice) ? lastPrice : 0);
+        const priceChangePct =
+          Number.isFinite(open24h) && open24h > 0 && Number.isFinite(lastPrice)
+            ? Number((((lastPrice - open24h) / open24h) * 100).toFixed(2))
+            : 0;
+        if (!Number.isFinite(lastPrice) || lastPrice <= 0 || !Number.isFinite(quoteVolume)) return null;
+        return {
+          symbol,
+          lastPrice,
+          quoteVolume,
+          priceChangePct,
+          source: 'OKX SWAP',
+        };
+      })
+      .filter((p: PairTicker | null): p is PairTicker => p !== null && p.quoteVolume >= MIN_PAIR_VOLUME_24H_USD)
+      .sort((a: PairTicker, b: PairTicker) => b.quoteVolume - a.quoteVolume)
+      .slice(0, TOP_PAIRS_LIMIT);
+    if (okxPairs.length >= 10) return okxPairs;
+  }
+
+  // Fallback 4: Gate.io USDT Perpetual Futures Tickers
+  const gate = await fetchJsonTimeout('https://api.gateio.ws/api/v4/futures/usdt/tickers', 6500);
+  if (Array.isArray(gate) && gate.length > 0) {
+    return gate
+      .map((t: any) => {
+        const contract = String(t?.contract || '').toUpperCase();
+        if (!contract.endsWith('_USDT')) return null;
+        const symbol = contract.replace('_USDT', 'USDT').replace(/[^A-Z0-9]/g, '');
+        if (!isValidUsdtPair(symbol)) return null;
+        const lastPrice = Number(t.last || t.mark_price);
+        const quoteVolume = Number(t.volume_24h_settle || t.volume_24h_quote);
+        const priceChangePct = Number(t.change_percentage) || 0;
+        if (!Number.isFinite(lastPrice) || lastPrice <= 0 || !Number.isFinite(quoteVolume)) return null;
+        return {
+          symbol,
+          lastPrice,
+          quoteVolume,
+          priceChangePct,
+          source: 'Gate.io Futures',
+        };
+      })
+      .filter((p: PairTicker | null): p is PairTicker => p !== null && p.quoteVolume >= MIN_PAIR_VOLUME_24H_USD)
+      .sort((a: PairTicker, b: PairTicker) => b.quoteVolume - a.quoteVolume)
+      .slice(0, TOP_PAIRS_LIMIT);
+  }
+
   return [];
 }
 
@@ -824,6 +883,48 @@ async function fetchCandles(
       }));
   }
 
+  const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+  const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+
+  // Fallback 3: OKX V5 USDT-SWAP Candles
+  const okxBar = interval === '1h' ? '1H' : interval === '5m' ? '5m' : '15m';
+  const okx = await fetchJsonTimeout(
+    `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(base)}-USDT-SWAP&bar=${okxBar}&limit=${Math.min(300, safeLimit)}`,
+    5500
+  );
+  const okxRows = okx?.data;
+  if (Array.isArray(okxRows) && okxRows.length >= 2) {
+    return okxRows
+      .slice()
+      .reverse()
+      .map((k: any) => ({
+        time: Number(k[0]),
+        open: Number(k[1]) * scale,
+        high: Number(k[2]) * scale,
+        low: Number(k[3]) * scale,
+        close: Number(k[4]) * scale,
+        volume: Number(k[5]),
+      }));
+  }
+
+  // Fallback 4: Gate.io USDT Perpetual Candlesticks
+  const gate = await fetchJsonTimeout(
+    `https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${encodeURIComponent(base)}_USDT&interval=${interval}&limit=${Math.min(300, safeLimit)}`,
+    5500
+  );
+  if (Array.isArray(gate) && gate.length >= 2) {
+    return gate
+      .map((k: any) => ({
+        time: Number(k.t) * 1000,
+        open: Number(k.o) * scale,
+        high: Number(k.h) * scale,
+        low: Number(k.l) * scale,
+        close: Number(k.c) * scale,
+        volume: Number(k.v),
+      }))
+      .sort((a: RawCandle, b: RawCandle) => a.time - b.time);
+  }
+
   return [];
 }
 
@@ -851,6 +952,23 @@ async function fetchLiveSymbolPrice(symbol: string): Promise<number | null> {
   );
   const sPrice = Number(spot?.price);
   if (Number.isFinite(sPrice) && sPrice > 0) return sPrice;
+
+  const base = sym.replace(/USDT$/, '').replace(/^1000/, '');
+  const scale = /^1000[A-Z]/.test(sym) ? 1000 : 1;
+
+  const okx = await fetchJsonTimeout(
+    `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(base)}-USDT-SWAP`,
+    3500
+  );
+  const oPrice = Number(okx?.data?.[0]?.last) * scale;
+  if (Number.isFinite(oPrice) && oPrice > 0) return oPrice;
+
+  const gate = await fetchJsonTimeout(
+    `https://api.gateio.ws/api/v4/futures/usdt/tickers?contract=${encodeURIComponent(base)}_USDT`,
+    3500
+  );
+  const gPrice = Number(gate?.[0]?.last || gate?.[0]?.mark_price) * scale;
+  if (Number.isFinite(gPrice) && gPrice > 0) return gPrice;
 
   return null;
 }
@@ -1139,14 +1257,19 @@ async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
   basisPct: number | null;
 }> {
   const sym = encodeURIComponent(symbol);
-  const [prem, taker, spot] = await Promise.all([
+  const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
+  const [prem, taker, spot, okxFund] = await Promise.all([
     fetchJsonTimeout(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${sym}`, 3500),
     fetchJsonTimeout(`https://fapi.binance.com/futures/data/takerlongshortRatio?symbol=${sym}&period=15m&limit=2`, 3500),
     fetchJsonTimeout(`https://api.binance.com/api/v3/ticker/price?symbol=${sym}`, 3500),
+    fetchJsonTimeout(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(base)}-USDT-SWAP`, 3500),
   ]);
+  const okxFrRaw = Number(okxFund?.data?.[0]?.fundingRate);
   const fundingRatePct =
     prem && Number.isFinite(Number(prem.lastFundingRate))
       ? Number(prem.lastFundingRate) * 100
+      : Number.isFinite(okxFrRaw)
+      ? okxFrRaw * 100
       : null;
   const markPx = Number(prem?.markPrice);
   const spotPx = Number(spot?.price);
@@ -1717,8 +1840,10 @@ export class Server247ScannerWorker {
                 }
               }
             } else if (evalRes.signalStatus === 'COMPLETED') {
-              sig.signalStatus = 'ACTIVE';
-              sig.slTrailedToBreakeven = true;
+              sig.signalStatus = evalRes.slTrailedToBreakeven ? 'ACTIVE' : 'COMPLETED';
+              if (evalRes.slTrailedToBreakeven) {
+                sig.slTrailedToBreakeven = true;
+              }
               sig.earlyExitReason = evalRes.earlyExitReason || sig.earlyExitReason;
               sig.updatedAt = Date.now();
               updatedCount += 1;

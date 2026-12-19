@@ -466,6 +466,16 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     }
   }, [signalSymbols]);
 
+  // Automatic 12s live ticker poll via /api/market/ticker whenever Binance WebSocket is blocked/disconnected
+  useEffect(() => {
+    if (wsConnected || signalSymbols.length === 0) return;
+    void handleSyncPrices();
+    const timer = window.setInterval(() => {
+      void handleSyncPrices();
+    }, 12_000);
+    return () => window.clearInterval(timer);
+  }, [wsConnected, signalSymbols.length, handleSyncPrices]);
+
   // Record exact real-time timestamp the first moment live price touches or crosses a signal's Entry Point
   useEffect(() => {
     if (signals.length === 0) return;
@@ -526,13 +536,19 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     [livePrices, wsPrices]
   );
 
+  const minuteBucketNowMs = Math.floor(nowMs / 60000) * 60000;
+
   // Classify today's signals using the exact shared helper from globalPortfolioSync
   // so Home Summary card numbers and Portfolio filtered lists always match 100%.
   const filterStats = useMemo(() => {
-    const partition = partitionTodayPortfolioSignals(signals, {
-      livePrices: mergedLivePrices,
-      discoveredPriceMap,
-    });
+    const partition = partitionTodayPortfolioSignals(
+      signals,
+      {
+        livePrices: mergedLivePrices,
+        discoveredPriceMap,
+      },
+      minuteBucketNowMs
+    );
     const entryHitSignals: CentralSignalRecord[] = [];
 
     for (const sig of signals) {
@@ -551,7 +567,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
       classifications: partition.classifications as Record<string, TodayPortfolioClassification>,
       entryHitSignals,
     };
-  }, [signals, mergedLivePrices, discoveredPriceMap, entryHitMap]);
+  }, [signals, mergedLivePrices, discoveredPriceMap, entryHitMap, minuteBucketNowMs]);
 
   const filteredSignals = useMemo(() => {
     if (currentFilter === 'today_all') return filterStats.todaySignals;
@@ -606,7 +622,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
       let histLow = entryPx > 0 ? entryPx : Number.POSITIVE_INFINITY;
 
       try {
-        let res = await fetch(
+        const res = await fetch(
           `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(tf)}&startTime=${startTime}&endTime=${endTime}&limit=500`
         );
         let raw = res.ok ? await res.json() : [];
@@ -636,6 +652,10 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
           });
         }
       } catch {
+        // Handled by proxy fallback below
+      }
+
+      if (loadedPts.length === 0) {
         try {
           const res2 = await fetch(
             `/api/market/klines?symbol=${encodeURIComponent(sym)}&interval=${encodeURIComponent(tf)}&limit=100`

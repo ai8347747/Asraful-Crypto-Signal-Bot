@@ -63,6 +63,22 @@ export interface TodayPortfolioPartition {
   classifications: Record<string, TodayPortfolioClassification>;
 }
 
+export interface DirectionWinBreakdown {
+  wins: number;
+  losses: number;
+  pending: number;
+  resolved: number;
+  total: number;
+}
+
+export interface DayCoinExtremum {
+  id: string;
+  symbol: string;
+  direction: 'LONG' | 'SHORT';
+  roiPct: number;
+  outcomeLabel: string;
+}
+
 export interface DailySignalPartitionAndStats {
   dateKey: string;
   signals: CentralSignalRecord[];
@@ -73,8 +89,17 @@ export interface DailySignalPartitionAndStats {
   wins: number;
   losses: number;
   pending: number;
+  resolvedCount: number;
   winRatePct: number;
+  netRoiPct: number;
   avgRoiPct: number;
+  breakevenEarlyExitCount: number;
+  beTrailedCount: number;
+  staleTradeCount: number;
+  longBreakdown: DirectionWinBreakdown;
+  shortBreakdown: DirectionWinBreakdown;
+  bestCoin: DayCoinExtremum | null;
+  worstCoin: DayCoinExtremum | null;
 }
 
 export interface GroupedBstSignalsResult {
@@ -179,6 +204,21 @@ export function getCanonicalBstDayBounds(nowMs: number = Date.now()): {
   const dayStartMs = Date.UTC(year, month, day) - BST_OFFSET_MS;
   const dayEndMs = dayStartMs + 24 * 60 * 60 * 1000;
   return { dateKey, dayStartMs, dayEndMs };
+}
+
+/**
+ * Filters a signals list strictly to signals whose `createdAt` timestamp falls within
+ * the current day's 24-hour window in Asia/Dhaka (BST / UTC+6).
+ */
+export function filterTodayBstSignals(
+  signals: CentralSignalRecord[],
+  nowMs: number = Date.now()
+): CentralSignalRecord[] {
+  const { dayStartMs, dayEndMs } = getCanonicalBstDayBounds(nowMs);
+  return (signals || []).filter((sig) => {
+    const createdAtMs = Number(sig?.createdAt) || 0;
+    return createdAtMs >= dayStartMs && createdAtMs < dayEndMs;
+  });
 }
 
 function normalizeStatusToken(rawStatus: unknown): string {
@@ -429,27 +469,93 @@ function finalizeDailyStats(
   const gainers10: CentralSignalRecord[] = [];
   const lossCoins: CentralSignalRecord[] = [];
   const pendingCoins: CentralSignalRecord[] = [];
+  const longBreakdown: DirectionWinBreakdown = { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 };
+  const shortBreakdown: DirectionWinBreakdown = { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 };
+
   let roiSum = 0;
+  let breakevenEarlyExitCount = 0;
+  let beTrailedCount = 0;
+  let staleTradeCount = 0;
 
   for (const { sig, info } of items) {
     signals.push(sig);
     roiSum += info.displayRoiPct;
+
+    const isLong = String(sig.direction || 'LONG').toUpperCase() !== 'SHORT';
+    const dirStats = isLong ? longBreakdown : shortBreakdown;
+    dirStats.total += 1;
+
     if (info.bucket === 'WIN_10') {
       gainers10.push(sig);
+      dirStats.wins += 1;
     } else if (info.bucket === 'LOSS') {
       lossCoins.push(sig);
+      dirStats.losses += 1;
     } else {
       pendingCoins.push(sig);
+      dirStats.pending += 1;
     }
+
+    const isStaleExit =
+      Boolean(sig.timeStopTriggered) ||
+      /STALE_TRADE|EARLY_EXIT/i.test(String(sig.earlyExitReason || ''));
+    const isBe = Boolean(info.isBreakeven);
+    if (isBe) beTrailedCount += 1;
+    if (isStaleExit) staleTradeCount += 1;
+    if (isBe || isStaleExit) breakevenEarlyExitCount += 1;
   }
+
+  longBreakdown.resolved = longBreakdown.wins + longBreakdown.losses;
+  shortBreakdown.resolved = shortBreakdown.wins + shortBreakdown.losses;
 
   const total = signals.length;
   const wins = gainers10.length;
   const losses = lossCoins.length;
   const pending = pendingCoins.length;
-  const resolved = wins + losses;
-  const winRatePct = resolved > 0 ? Number(((wins / resolved) * 100).toFixed(1)) : 0;
+  const resolvedCount = wins + losses;
+  const winRatePct = resolvedCount > 0 ? Number(((wins / resolvedCount) * 100).toFixed(1)) : 0;
+  const netRoiPct = Number(roiSum.toFixed(1));
   const avgRoiPct = total > 0 ? Number((roiSum / total).toFixed(1)) : 0;
+
+  const bucketRank = (b: TodayPortfolioBucket) => (b === 'WIN_10' ? 2 : b === 'PENDING' ? 1 : 0);
+  const toExtremum = (item: { sig: CentralSignalRecord; info: TodayPortfolioClassification }): DayCoinExtremum => ({
+    id: item.sig.id,
+    symbol: item.sig.symbol,
+    direction: String(item.sig.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+    roiPct: item.info.displayRoiPct,
+    outcomeLabel: item.info.outcomeLabel,
+  });
+
+  let bestCoin: DayCoinExtremum | null = null;
+  let worstCoin: DayCoinExtremum | null = null;
+
+  if (items.length === 1) {
+    const only = items[0];
+    if (only.info.displayRoiPct >= 0) {
+      bestCoin = toExtremum(only);
+    } else {
+      worstCoin = toExtremum(only);
+    }
+  } else if (items.length >= 2) {
+    const sortedBest = [...items].sort((a, b) => {
+      const diff = b.info.displayRoiPct - a.info.displayRoiPct;
+      if (diff !== 0) return diff;
+      const rankDiff = bucketRank(b.info.bucket) - bucketRank(a.info.bucket);
+      if (rankDiff !== 0) return rankDiff;
+      return b.info.peakRoiPct - a.info.peakRoiPct;
+    });
+    const bestItem = sortedBest[0];
+    const remaining = sortedBest.slice(1);
+    const sortedWorst = [...remaining].sort((a, b) => {
+      const diff = a.info.displayRoiPct - b.info.displayRoiPct;
+      if (diff !== 0) return diff;
+      const rankDiff = bucketRank(a.info.bucket) - bucketRank(b.info.bucket);
+      if (rankDiff !== 0) return rankDiff;
+      return a.info.peakRoiPct - b.info.peakRoiPct;
+    });
+    bestCoin = toExtremum(bestItem);
+    worstCoin = toExtremum(sortedWorst[0]);
+  }
 
   return {
     dateKey,
@@ -461,8 +567,17 @@ function finalizeDailyStats(
     wins,
     losses,
     pending,
+    resolvedCount,
     winRatePct,
+    netRoiPct,
     avgRoiPct,
+    breakevenEarlyExitCount,
+    beTrailedCount,
+    staleTradeCount,
+    longBreakdown,
+    shortBreakdown,
+    bestCoin,
+    worstCoin,
   };
 }
 
@@ -607,11 +722,17 @@ export function computeCanonicalPortfolioSummary(
   };
 }
 
-function mapGlobalPortfolioDoc(
+export function mapGlobalPortfolioDoc(
   data: Record<string, unknown>,
   fromCache: boolean
 ): GlobalPortfolioSummaryDoc {
   const rawUpdatedAt = data.updatedAt as { toMillis?: () => number } | undefined;
+  const rawDateKey =
+    typeof data.dateKey === 'string' && data.dateKey.trim()
+      ? data.dateKey.trim()
+      : typeof data.date === 'string' && data.date.trim()
+      ? data.date.trim()
+      : '';
   const totalCoins = Math.max(0, Number(data.totalCoins) || 0);
   const gainers10Count = Math.min(totalCoins, Math.max(0, Number(data.gainers10Count) || 0));
   const lossCount = Math.min(
@@ -622,7 +743,7 @@ function mapGlobalPortfolioDoc(
 
   return {
     id: typeof data.id === 'string' ? data.id : GLOBAL_PORTFOLIO_DOC_ID,
-    dateKey: typeof data.dateKey === 'string' ? data.dateKey : getCanonicalBstDayBounds().dateKey,
+    dateKey: rawDateKey,
     totalCoins,
     gainers10Count,
     lossCount,

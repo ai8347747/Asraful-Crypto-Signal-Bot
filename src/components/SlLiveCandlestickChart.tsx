@@ -659,11 +659,34 @@ export const SlLiveCandlestickChart: React.FC<SlLiveCandlestickChartProps> = ({
           if (cancelled) return;
           if (ws && ws.readyState === WebSocket.OPEN) return;
           try {
-            const r = await fetch(pollUrl);
-            if (!r.ok) return;
-            const raw = await r.json();
-            const parsed = Array.isArray(raw) ? parseBinanceRawKlines(raw) : [];
-            const latest = parsed[parsed.length - 1];
+            let latest: { timeMs: number; open: number; high: number; low: number; close: number } | undefined;
+            if (source !== 'PROXY') {
+              const r = await fetch(pollUrl);
+              if (r.ok) {
+                const raw = await r.json();
+                const parsed = Array.isArray(raw) ? parseBinanceRawKlines(raw) : [];
+                latest = parsed[parsed.length - 1];
+              }
+            }
+            if (!latest) {
+              const proxyRes = await fetch(
+                `/api/market/klines?symbol=${encodeURIComponent(cleanSymbol)}&interval=${encodeURIComponent(tf)}&limit=5`
+              );
+              if (proxyRes.ok) {
+                const payload = await proxyRes.json();
+                const rows = Array.isArray(payload?.candles) ? payload.candles : [];
+                const lastRow = rows[rows.length - 1];
+                if (lastRow && Number.isFinite(Number(lastRow.time)) && Number.isFinite(Number(lastRow.close))) {
+                  latest = {
+                    timeMs: Number(lastRow.time),
+                    open: Number(lastRow.open),
+                    high: Number(lastRow.high),
+                    low: Number(lastRow.low),
+                    close: Number(lastRow.close),
+                  };
+                }
+              }
+            }
             if (latest) {
               applyLiveKline({
                 t: latest.timeMs,

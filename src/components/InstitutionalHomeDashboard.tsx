@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Zap,
   Search,
@@ -25,6 +25,7 @@ import { CentralSignalRecord } from '../utils/signalCenterStore';
 import {
   GlobalPortfolioSummaryDoc,
   computeCanonicalPortfolioSummary,
+  filterTodayBstSignals,
   getCanonicalBstDayBounds,
 } from '../services/globalPortfolioSync';
 import { HomeTradingViewTerminal } from './HomeTradingViewTerminal';
@@ -271,26 +272,42 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
     return map;
   }, [discoveredPairs]);
 
-  // Compute Today's Portfolio Summary using the exact shared computeCanonicalPortfolioSummary helper
-  // so Total Coins = 10%+ ROI + Loss Coins + Pending and matches the Portfolio tab 1:1.
+  // Minute-precision clock tick so "Today" BST (UTC+6) boundary resets automatically at 00:00 BST
+  const [bstMinuteNowMs, setBstMinuteNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setBstMinuteNowMs(Date.now());
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Compute Today's Portfolio Summary strictly from signals created within Today's 24h BST (UTC+6) window,
+  // or /global_portfolio/summary when its dateKey matches Today in BST (never all-time historical signals).
   const todayPortfolioSummary = useMemo(() => {
-    const { dateKey: todayDateKey } = getCanonicalBstDayBounds();
-    const liveFromGlobalSignals = computeCanonicalPortfolioSummary(
-      signals,
+    const { dateKey: todayDateKey } = getCanonicalBstDayBounds(bstMinuteNowMs);
+    const todayOnlySignals = filterTodayBstSignals(signals, bstMinuteNowMs);
+    const liveFromTodaySignals = computeCanonicalPortfolioSummary(
+      todayOnlySignals,
       livePrices,
-      discoveredPriceMap
+      discoveredPriceMap,
+      bstMinuteNowMs
     );
 
-    if (signals.length > 0) {
+    if (todayOnlySignals.length > 0) {
       return {
-        totalCoinsToday: liveFromGlobalSignals.totalCoins,
-        gainers10Count: liveFromGlobalSignals.gainers10Count,
-        lossCount: liveFromGlobalSignals.lossCount,
-        pendingCount: liveFromGlobalSignals.pendingCount,
+        dateKey: todayDateKey,
+        totalCoinsToday: liveFromTodaySignals.totalCoins,
+        gainers10Count: liveFromTodaySignals.gainers10Count,
+        lossCount: liveFromTodaySignals.lossCount,
+        pendingCount: liveFromTodaySignals.pendingCount,
       };
     }
 
-    if (globalPortfolioSummary && globalPortfolioSummary.dateKey === todayDateKey) {
+    if (
+      signals.length === 0 &&
+      globalPortfolioSummary &&
+      globalPortfolioSummary.dateKey === todayDateKey
+    ) {
       const totalCoinsToday = globalPortfolioSummary.totalCoins;
       const gainers10Count = Math.min(totalCoinsToday, globalPortfolioSummary.gainers10Count);
       const lossCount = Math.min(
@@ -299,6 +316,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
       );
       const pendingCount = Math.max(0, totalCoinsToday - gainers10Count - lossCount);
       return {
+        dateKey: todayDateKey,
         totalCoinsToday,
         gainers10Count,
         lossCount,
@@ -307,12 +325,13 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
     }
 
     return {
-      totalCoinsToday: liveFromGlobalSignals.totalCoins,
-      gainers10Count: liveFromGlobalSignals.gainers10Count,
-      lossCount: liveFromGlobalSignals.lossCount,
-      pendingCount: liveFromGlobalSignals.pendingCount,
+      dateKey: todayDateKey,
+      totalCoinsToday: 0,
+      gainers10Count: 0,
+      lossCount: 0,
+      pendingCount: 0,
     };
-  }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap]);
+  }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap, bstMinuteNowMs]);
 
   const handleSummaryCardClick = (
     filter: 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
@@ -338,7 +357,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
                 Today's Portfolio Summary & Live Coin Performance
               </h2>
               <p className="text-[11px] text-slate-400 font-sans">
-                Tap any number to view those crypto signals in detail in Portfolio
+                Today only ({todayPortfolioSummary.dateKey} · BST UTC+6 24h) · Tap any card to view in Portfolio
               </p>
             </div>
           </div>

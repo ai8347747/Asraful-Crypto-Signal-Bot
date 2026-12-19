@@ -254,8 +254,7 @@ export function mapFirestoreDocToSignal(
     parseFirestoreEpochMs(data.createdAt) ??
     parseFirestoreEpochMs(data.timestamp) ??
     parseFirestoreEpochMs(data.entryAt) ??
-    parseFirestoreEpochMs(data.updatedAt) ??
-    Date.now();
+    0;
 
   const slTrailedToBreakeven = Boolean(data.slTrailedToBreakeven);
   const normalizedStatus = normalizeFirestoreSignalStatus(

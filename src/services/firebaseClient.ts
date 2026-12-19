@@ -46,11 +46,8 @@ export const firebaseApp: FirebaseApp = getApps().length
   ? getApp()
   : initializeApp(firebaseConfig);
 
-// CRITICAL: Explicit firestoreDatabaseId binding for Enterprise Firestore database
-export const db: Firestore = getFirestore(
-  firebaseApp,
-  firebaseConfig.firestoreDatabaseId
-);
+// Connect to the (default) Firestore database for asraful-crypto-signal
+export const db: Firestore = getFirestore(firebaseApp);
 
 export const auth: Auth = getAuth(firebaseApp);
 
@@ -89,7 +86,7 @@ export function formatFirestoreError(
     path,
   };
   console.error(
-    `[Firestore Error] (${errCode}) ${operationType} on ${path || 'unknown'} [project=${firebaseConfig.projectId}, db=${firebaseConfig.firestoreDatabaseId}]:`,
+    `[Firestore Error] (${errCode}) ${operationType} on ${path || 'unknown'} [project=${firebaseConfig.projectId}, db=(default)]:`,
     errMsg,
     info
   );
@@ -116,7 +113,7 @@ async function testConnection(): Promise<void> {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes('the client is offline')) {
       console.error(
-        `[Firestore Connection Check] Client is offline for project=${firebaseConfig.projectId}, db=${firebaseConfig.firestoreDatabaseId}.`
+        `[Firestore Connection Check] Client is offline for project=${firebaseConfig.projectId}, db=(default).`
       );
     }
   }

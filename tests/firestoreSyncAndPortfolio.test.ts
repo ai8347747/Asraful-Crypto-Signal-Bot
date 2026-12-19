@@ -8,9 +8,11 @@ import {
 import {
   computeBstDatePartitionAndStats,
   computeCanonicalPortfolioSummary,
+  filterTodayBstSignals,
   getBstDateInfo,
   getCanonicalBstDayBounds,
   groupSignalsByBstDate,
+  mapGlobalPortfolioDoc,
   partitionTodayPortfolioSignals,
 } from '../src/services/globalPortfolioSync.ts';
 
@@ -158,4 +160,151 @@ test('getBstDateInfo splits UTC midnight transitions cleanly into Asia/Dhaka BST
 
   assert.equal(getBstDateInfo(bstLateNightMs).dateKey, '2026-12-18');
   assert.equal(getBstDateInfo(bstEarlyMorningMs).dateKey, '2026-12-19');
+});
+
+test('filterTodayBstSignals & mapFirestoreDocToSignal exclude historical/undated signals and bind strict BST dateKey', () => {
+  const nowMs = Date.parse('2026-12-18T10:00:00.000Z'); // 16:00 BST Dec 18
+  const { dateKey: todayKey, dayStartMs, dayEndMs } = getCanonicalBstDayBounds(nowMs);
+
+  // Historical doc missing createdAt/createdAtMs (only updatedAt today) must NOT leak into Today
+  const undatedUpdatedToday = mapFirestoreDocToSignal('legacy_updated_only', {
+    symbol: 'ETHUSDT',
+    direction: 'LONG',
+    entryPrice: 3000,
+    stopLoss: 2900,
+    tp1: 3030,
+    updatedAt: { toMillis: () => nowMs },
+  });
+  assert.equal(undatedUpdatedToday.createdAt, 0);
+
+  const justBeforeMidnightBst = mapFirestoreDocToSignal('yesterday_23_59', {
+    symbol: 'XRPUSDT',
+    direction: 'LONG',
+    entryPrice: 2.0,
+    stopLoss: 1.9,
+    tp1: 2.02,
+    createdAtMs: dayStartMs - 1000,
+  });
+
+  const insideTodayBst = mapFirestoreDocToSignal('today_00_00', {
+    symbol: 'SOLUSDT',
+    direction: 'LONG',
+    entryPrice: 180,
+    stopLoss: 175,
+    tp1: 181.8,
+    createdAtMs: dayStartMs,
+  });
+
+  const tomorrowBst = mapFirestoreDocToSignal('tomorrow_00_00', {
+    symbol: 'ADAUSDT',
+    direction: 'LONG',
+    entryPrice: 1.0,
+    stopLoss: 0.95,
+    tp1: 1.01,
+    createdAtMs: dayEndMs,
+  });
+
+  const todayOnly = filterTodayBstSignals(
+    [undatedUpdatedToday, justBeforeMidnightBst, insideTodayBst, tomorrowBst],
+    nowMs
+  );
+  assert.equal(todayOnly.length, 1);
+  assert.equal(todayOnly[0].id, 'today_00_00');
+
+  // mapGlobalPortfolioDoc must preserve exact date / dateKey and never fabricate today's dateKey when absent
+  const missingDateDoc = mapGlobalPortfolioDoc({ totalCoins: 42 }, false);
+  assert.equal(missingDateDoc.dateKey, '');
+  assert.notEqual(missingDateDoc.dateKey, todayKey);
+
+  const dateAliasDoc = mapGlobalPortfolioDoc({ date: todayKey, totalCoins: 5, gainers10Count: 2, lossCount: 1 }, false);
+  assert.equal(dateAliasDoc.dateKey, todayKey);
+  assert.equal(dateAliasDoc.pendingCount, 2);
+});
+
+test('groupSignalsByBstDate computes all 8 detailed BST daily metrics accurately', () => {
+  const nowMs = Date.parse('2026-12-18T12:00:00.000Z'); // 18:00 BST Dec 18
+  const { dateKey, dayStartMs } = getCanonicalBstDayBounds(nowMs);
+
+  // 1. LONG TP1 Hit + BE trailed (+14.0% ROI)
+  const longWinBe = mapFirestoreDocToSignal('d_long_win_be', {
+    symbol: 'SOLUSDT',
+    direction: 'LONG',
+    signalStatus: 'TP HIT',
+    entryPrice: 100,
+    stopLoss: 100,
+    originalStopLoss: 95,
+    tp1: 101,
+    recommendedLeverage: 10,
+    slTrailedToBreakeven: true,
+    createdAtMs: dayStartMs + 60_000,
+  });
+
+  // 2. LONG Direct SL Hit before TP1 (-10.0% ROI)
+  const longSl = mapFirestoreDocToSignal('d_long_sl', {
+    symbol: 'XRPUSDT',
+    direction: 'LONG',
+    signalStatus: 'SL HIT',
+    entryPrice: 2.0,
+    stopLoss: 1.98,
+    tp1: 2.02,
+    recommendedLeverage: 10,
+    slHitPrice: 1.98,
+    createdAtMs: dayStartMs + 120_000,
+  });
+
+  // 3. LONG Still Running / Pending (+4.0% ROI)
+  const longPending = mapFirestoreDocToSignal('d_long_pending', {
+    symbol: 'ETHUSDT',
+    direction: 'LONG',
+    signalStatus: 'ACTIVE',
+    entryPrice: 3000,
+    stopLoss: 2940,
+    tp1: 3030,
+    recommendedLeverage: 10,
+    createdAtMs: dayStartMs + 180_000,
+  });
+
+  // 4. SHORT STALE_TRADE Early Exit / Pending (+1.0% ROI)
+  const shortStale = mapFirestoreDocToSignal('d_short_stale', {
+    symbol: 'BTCUSDT',
+    direction: 'SHORT',
+    signalStatus: 'ACTIVE',
+    entryPrice: 100000,
+    stopLoss: 101000,
+    tp1: 99000,
+    recommendedLeverage: 10,
+    timeStopTriggered: true,
+    earlyExitReason: 'EARLY_EXIT / STALE_TRADE (>24 bars)',
+    createdAtMs: dayStartMs + 240_000,
+  });
+
+  const livePrices = {
+    SOLUSDT: 101.4, // +14.0%
+    XRPUSDT: 1.98, // -10.0% SL
+    ETHUSDT: 3012, // +4.0%
+    BTCUSDT: 99900, // +1.0%
+  };
+
+  const grouped = groupSignalsByBstDate([longWinBe, longSl, longPending, shortStale], { livePrices });
+  const day = grouped.byDate[dateKey];
+
+  assert.equal(day.total, 4);
+  assert.equal(day.wins, 1);
+  assert.equal(day.losses, 1);
+  assert.equal(day.pending, 2);
+  assert.equal(day.resolvedCount, 2);
+  assert.equal(day.winRatePct, 50); // 1 / (1 + 1) excluding pending
+  assert.equal(day.breakevenEarlyExitCount, 2); // 1 BE + 1 STALE_TRADE
+  assert.equal(day.beTrailedCount, 1);
+  assert.equal(day.staleTradeCount, 1);
+  assert.equal(day.netRoiPct, 9.0); // 14 - 10 + 4 + 1
+  assert.equal(day.avgRoiPct, 2.3); // 9 / 4 = 2.25 -> 2.3
+
+  assert.deepEqual(day.longBreakdown, { wins: 1, losses: 1, pending: 1, resolved: 2, total: 3 });
+  assert.deepEqual(day.shortBreakdown, { wins: 0, losses: 0, pending: 1, resolved: 0, total: 1 });
+
+  assert.equal(day.bestCoin?.symbol, 'SOLUSDT');
+  assert.equal(day.bestCoin?.roiPct, 14);
+  assert.equal(day.worstCoin?.symbol, 'XRPUSDT');
+  assert.equal(day.worstCoin?.roiPct, -10);
 });

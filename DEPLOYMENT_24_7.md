@@ -67,7 +67,7 @@ If deploying on a platform that sleeps on inactivity:
 
 ---
 
-## 4. Firebase Note (`hybrid-ceiling-tc62s`)
-Projects created inside Google AI Studio (marked with the **AI Studio** badge) are Google-hosted Starter Tier projects:
-- **Client-side Firestore sync** (`onSnapshot`) works when users sign in inside the app.
-- **Server-side Admin SDK / Service Account keys** are disabled on Starter Tier projects. To enable server-side Firestore writes from the 24/7 worker or FCM push when the app is closed, upgrade the project to a standard user-owned Google Cloud project with Cloud Billing enabled via Google Cloud Console.
+## 4. Firebase Note (`asraful-crypto-signal`)
+This app is wired to the user-owned Firebase project **`asraful-crypto-signal`** using the **`(default)`** Firestore database:
+- **Client-side Firestore sync** (`onSnapshot`) reads live signals and `/global_portfolio/summary` directly from `asraful-crypto-signal`.
+- **Server-side Admin SDK (`scanner.js`)** writes signals, outcomes, `/global_portfolio/summary`, and FCM mobile push notifications using `FIREBASE_SERVICE_ACCOUNT` for `asraful-crypto-signal`.
