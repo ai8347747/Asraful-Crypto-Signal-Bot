@@ -43,18 +43,18 @@ const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 const FIREBASE_SERVICE_ACCOUNT_RAW = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
 
-const TOP_PAIRS_LIMIT = 30;
+const TOP_PAIRS_LIMIT = 500;
 const TIMEFRAMES = ['15m', '1h'];
 const MIN_CONFIDENCE_HIGH_PROB = 74;
 const MIN_CONFIDENCE_SNIPER = 80;
 const MIN_SNIPER_VOL_RATIO = 1.25;
 const HIGH_PROB_VOL_SPIKE = 1.6;
-const MIN_PAIR_VOLUME_24H_USD = 25_000_000;
+const MIN_PAIR_VOLUME_24H_USD = 1000000;
 const MAX_SL_DISTANCE_PCT = 2.6;
 const MIN_TP1_RR_RATIO = 1.25;
 const MAX_ALERTS_PER_RUN = 2;
-const MAX_EMA20_STRETCH_PCT = 1.2;
-const MAX_ZSCORE_ANTI_CHASE = 1.5;
+const MAX_EMA20_STRETCH_PCT = 1.6;
+const MAX_ZSCORE_ANTI_CHASE = 1.8;
 const MIN_ADX_TRENDING = 25;
 const MAX_ADX_EXHAUSTION = 38;
 const EXHAUSTION_RSI_LONG = 70;
@@ -177,7 +177,7 @@ function formatBangladeshTime(ts = Date.now()) {
   }
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs = 9000) {
+async function fetchJsonWithTimeout(url, timeoutMs = 25000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1590,7 +1590,7 @@ async function fetchLiveSymbolPrice(symbol) {
   // 1. Primary (US/Cloud-safe): OKX V5 USDT-SWAP ticker
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     const res = await fetch(
       `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(base)}-USDT-SWAP`,
       { signal: ctrl.signal }
@@ -1607,7 +1607,7 @@ async function fetchLiveSymbolPrice(symbol) {
   // 2. Secondary (US/Cloud-safe): Gate.io USDT Perpetual ticker
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     const res = await fetch(
       `https://api.gateio.ws/api/v4/futures/usdt/tickers?contract=${encodeURIComponent(base)}_USDT`,
       { signal: ctrl.signal }
@@ -1624,7 +1624,7 @@ async function fetchLiveSymbolPrice(symbol) {
   // 3. Optional Fallback: Binance Futures
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     const res = await fetch(
       `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(symbol)}`,
       { signal: ctrl.signal }
@@ -1641,7 +1641,7 @@ async function fetchLiveSymbolPrice(symbol) {
   // 4. Optional Fallback: Bybit V5
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     const res = await fetch(
       `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(symbol)}`,
       { signal: ctrl.signal }
