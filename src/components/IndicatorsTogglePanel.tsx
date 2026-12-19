@@ -46,6 +46,7 @@ export interface IndicatorsTogglePanelProps {
   enabledMap: Record<string, boolean>;
   accuracyState?: PersistedIndicatorAccuracyState;
   signals?: CentralSignalRecord[];
+  livePrices?: Record<string, number>;
   discoveredPairs?: DiscoveredPair[];
   defaultSymbol?: string;
   onToggleIndicator: (id: string) => void;
@@ -250,6 +251,7 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
   enabledMap,
   accuracyState,
   signals = [],
+  livePrices,
   discoveredPairs = [],
   defaultSymbol = 'BTCUSDT',
   onToggleIndicator,
@@ -466,6 +468,7 @@ export const IndicatorsTogglePanel: React.FC<IndicatorsTogglePanelProps> = ({
         stats={item.stats}
         signals={signals}
         enabledMap={enabledMap}
+        livePrices={livePrices}
         discoveredPairs={discoveredPairs}
         defaultSymbol={defaultSymbol}
         onBack={() => setSelectedIndicatorId(null)}

@@ -918,10 +918,29 @@ def evaluate_dataframe(
             "id": "adx_filter",
             "name": CANONICAL_INDICATOR_NAMES["adx_filter"],
             "category": "Trend & Moving Averages",
-            "signal": "BLOCKED" if adx14 < 16 else ("BULLISH" if plus_di > minus_di and adx14 >= 20 else ("BEARISH" if minus_di > plus_di and adx14 >= 20 else "NEUTRAL")),
+            "signal": (
+                "BLOCKED"
+                if (
+                    adx14 < 25
+                    or (adx14 > 38 and inferred_dir == "LONG" and rsi14 >= 70)
+                    or (adx14 > 38 and inferred_dir == "SHORT" and rsi14 <= 30)
+                )
+                else ("BULLISH" if plus_di > minus_di and adx14 >= 25 else ("BEARISH" if minus_di > plus_di and adx14 >= 25 else "NEUTRAL"))
+            ),
             "badge": f"ADX {adx14:.1f}",
-            "reading": f"ADX {adx14:.1f} · +DI {plus_di:.1f} / -DI {minus_di:.1f}",
-            "detail": "Directional trend strength filter (ADX < 16 blocks choppy dead zones).",
+            "reading": (
+                f"Exhausted trend / late-chase (ADX: {adx14:.1f}, RSI: {rsi14:.1f})"
+                if (
+                    (adx14 > 38 and inferred_dir == "LONG" and rsi14 >= 70)
+                    or (adx14 > 38 and inferred_dir == "SHORT" and rsi14 <= 30)
+                )
+                else (
+                    f"Weak trend / low ADX chop (ADX: {adx14:.1f} < 25)"
+                    if adx14 < 25
+                    else f"ADX {adx14:.1f} · +DI {plus_di:.1f} / -DI {minus_di:.1f}"
+                )
+            ),
+            "detail": "Directional trend strength filter (ADX >= 25 required; blocks ADX > 38 with RSI >= 70 LONG or <= 30 SHORT).",
         },
         {
             "id": "atr_sizing",
@@ -1050,7 +1069,7 @@ def evaluate_dataframe(
 
         cat = item["category"]
         if "Trend" in cat:
-            regime_fit = 78.0 if adx14 >= 22 and chop14 <= 55 else 54.0
+            regime_fit = 78.0 if adx14 >= 25 and chop14 <= 55 else 54.0
         elif "Volume" in cat:
             regime_fit = 82.0 if vol_ratio >= 1.1 else 58.0
         elif "SMC" in cat:
@@ -1117,6 +1136,11 @@ def evaluate_dataframe(
         "atrPct": round(atr_pct, 3),
         "adx14": round(adx14, 2),
         "rsi14": round(rsi14, 2),
+        "adxThresholdUsed": 25,
+        "entryAdx": round(adx14, 2),
+        "entryPlusDI": round(plus_di, 2),
+        "entryMinusDI": round(minus_di, 2),
+        "entryRsi": round(rsi14, 2),
         "volumeRatio": round(vol_ratio, 3),
         "zScore20": round(z_score20, 2),
         "basisPct": basis_val,

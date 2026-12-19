@@ -53,6 +53,12 @@ const MIN_PAIR_VOLUME_24H_USD = 25_000_000;
 const MAX_SL_DISTANCE_PCT = 2.6;
 const MIN_TP1_RR_RATIO = 1.25;
 const MAX_ALERTS_PER_RUN = 2;
+const MAX_EMA20_STRETCH_PCT = 1.2;
+const MAX_ZSCORE_ANTI_CHASE = 1.5;
+const MIN_ADX_TRENDING = 25;
+const MAX_ADX_EXHAUSTION = 38;
+const EXHAUSTION_RSI_LONG = 70;
+const EXHAUSTION_RSI_SHORT = 30;
 
 const BLOCKED_BASE_ASSETS = new Set([
   'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'USTC', 'AEUR',
@@ -614,10 +620,10 @@ function analyzeCandles(candles) {
 
   // EMA Ribbon (20/50/200) Post-Mortem Audit Guards
   const slice20 = closes.slice(-20);
-  const sma20 = slice20.reduce((s, v) => s + v, 0) / Math.max(1, slice20.length);
-  const var20 = slice20.reduce((s, v) => s + (v - sma20) ** 2, 0) / Math.max(1, slice20.length);
+  const mean20 = slice20.reduce((s, v) => s + v, 0) / Math.max(1, slice20.length);
+  const var20 = slice20.reduce((s, v) => s + (v - mean20) ** 2, 0) / Math.max(1, slice20.length);
   const stdDev20 = Math.sqrt(Math.max(0, var20));
-  const zScore = stdDev20 > 0 ? (last.close - sma20) / stdDev20 : 0;
+  const zScore = stdDev20 > 0 ? (last.close - mean20) / stdDev20 : 0;
   const ema20StretchPct = ema20 > 0 ? (Math.abs(last.close - ema20) / ema20) * 100 : 0;
   const ribbonGapPct = ema50 > 0 ? (Math.abs(ema20 - ema50) / ema50) * 100 : 0;
   const ribbonTangled = ribbonGapPct < 0.15;
@@ -633,7 +639,7 @@ function analyzeCandles(candles) {
     const anyStretchExceeded = ema20StretchPct > 1.2;
     const dirZBlocked = (dir === 'LONG' && zScore > 1.5) || (dir === 'SHORT' && zScore < -1.5);
     const anyZExceeded = Math.abs(zScore) > 1.5;
-    const lowAdxBlocked = adx14 < 22;
+    const lowAdxBlocked = adx14 < MIN_ADX_TRENDING;
     const flags = [];
     if (dirStretchBlocked) flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
     if (dirZBlocked) flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
@@ -665,7 +671,7 @@ function analyzeCandles(candles) {
     emaGuardLong.isAllowed,
     rsi14 >= 48 && rsi14 <= 64 && rsi14 >= prevRsi14 - 0.5,
     macdCur > macdSig && macdHist >= prevMacdHist,
-    adx14 >= 22 && adx14 <= 52 && plusDi > minusDi + 2,
+    adx14 >= MIN_ADX_TRENDING && adx14 <= 52 && plusDi > minusDi,
     last.close >= vwap && volumeRatio >= MIN_SNIPER_VOL_RATIO,
     (last.close > prev.high && last.low >= prev10Low) || last.close > prev10High * 0.999,
   ];
@@ -674,7 +680,7 @@ function analyzeCandles(candles) {
     emaGuardShort.isAllowed,
     rsi14 >= 36 && rsi14 <= 52 && rsi14 <= prevRsi14 + 0.5,
     macdCur < macdSig && macdHist <= prevMacdHist,
-    adx14 >= 22 && adx14 <= 52 && minusDi > plusDi + 2,
+    adx14 >= MIN_ADX_TRENDING && adx14 <= 52 && minusDi > plusDi,
     last.close <= vwap && volumeRatio >= MIN_SNIPER_VOL_RATIO,
     (last.close < prev.low && last.high <= prev10High) || last.close < prev10Low * 1.001,
   ];
@@ -693,8 +699,8 @@ function analyzeCandles(candles) {
     : 'MIXED';
 
   let score = Math.round((passedCount / 6) * 74);
-  if (adx14 >= 24 && adx14 <= 48) score += 7;
-  else if (adx14 >= 22 && adx14 <= 52) score += 4;
+  if (adx14 >= MIN_ADX_TRENDING && adx14 <= MAX_ADX_EXHAUSTION) score += 7;
+  else if (adx14 >= MIN_ADX_TRENDING && adx14 <= 52) score += 4;
   if (volumeRatio >= 1.6) score += 8;
   else if (volumeRatio >= MIN_SNIPER_VOL_RATIO) score += 5;
   if ((direction === 'LONG' && emaCrossBull) || (direction === 'SHORT' && emaCrossBear)) score += 3;
@@ -710,6 +716,12 @@ function analyzeCandles(candles) {
       : rsi14 >= 36 && rsi14 <= 52;
   const htfTrendAligned = activeEmaGuard.isAllowed;
 
+  const dmiAligned = direction === 'LONG' ? plusDi > minusDi : minusDi > plusDi;
+  const adxExhaustionBlocked =
+    adx14 > MAX_ADX_EXHAUSTION &&
+    ((direction === 'LONG' && rsi14 >= EXHAUSTION_RSI_LONG) ||
+      (direction === 'SHORT' && rsi14 <= EXHAUSTION_RSI_SHORT));
+
   return {
     direction,
     passedCount,
@@ -717,6 +729,8 @@ function analyzeCandles(candles) {
     closePrice: last.close,
     atr14,
     adx14,
+    plusDi,
+    minusDi,
     rsi14,
     volumeRatio,
     emaCrossBull,
@@ -725,26 +739,169 @@ function analyzeCandles(candles) {
     emaRibbonAllowed: activeEmaGuard.isAllowed,
     emaRibbonFlag: activeEmaGuard.flag,
     emaRibbonFlags: activeEmaGuard.flags,
+    emaRibbonRawAligned: activeEmaGuard.rawAligned,
+    ema20,
+    mean20,
+    stdDev20,
     ema20StretchPct,
     ribbonGapPct,
     zScore,
     aboveVwap: last.close >= vwap,
     htfTrendAligned,
+    adxThresholdUsed: MIN_ADX_TRENDING,
     entryQualityPassed:
       activeEmaGuard.isAllowed &&
       notOverextended &&
       candleQualityOk &&
       rsiHealthy &&
       htfTrendAligned &&
-      adx14 >= 22 &&
-      adx14 <= 52,
+      adx14 >= MIN_ADX_TRENDING &&
+      adx14 <= 52 &&
+      dmiAligned &&
+      !adxExhaustionBlocked,
+  };
+}
+
+function checkAdxDmiFilters({ direction, adx14, plusDi, minusDi, rsi14 }) {
+  const dir = direction === 'SHORT' ? 'SHORT' : 'LONG';
+  const safeAdx = Number(adx14);
+  const safePlusDi = Number(plusDi);
+  const safeMinusDi = Number(minusDi);
+  const safeRsi = Number(rsi14);
+
+  // 1. Raise minimum ADX trending threshold to 25 (blocks weak trend / chop)
+  if (!Number.isFinite(safeAdx) || safeAdx < MIN_ADX_TRENDING) {
+    const adxText = Number.isFinite(safeAdx) ? safeAdx.toFixed(1) : '0.0';
+    return {
+      blocked: true,
+      code: 'LOW_ADX_CHOP',
+      reason: `Weak trend / low ADX chop (ADX: ${adxText} < ${MIN_ADX_TRENDING})`,
+    };
+  }
+
+  // 2. Block late-chase exhaustion (ADX > 38 + extreme RSI >= 70 LONG / <= 30 SHORT)
+  const isLongExhausted =
+    dir === 'LONG' &&
+    safeAdx > MAX_ADX_EXHAUSTION &&
+    Number.isFinite(safeRsi) &&
+    safeRsi >= EXHAUSTION_RSI_LONG;
+  const isShortExhausted =
+    dir === 'SHORT' &&
+    safeAdx > MAX_ADX_EXHAUSTION &&
+    Number.isFinite(safeRsi) &&
+    safeRsi <= EXHAUSTION_RSI_SHORT;
+  if (isLongExhausted || isShortExhausted) {
+    return {
+      blocked: true,
+      code: 'ADX_RSI_EXHAUSTION',
+      reason: `Exhausted trend / late-chase (ADX: ${safeAdx.toFixed(1)}, RSI: ${safeRsi.toFixed(1)})`,
+    };
+  }
+
+  // 3. Require matching DMI direction (+DI > -DI for LONG, -DI > +DI for SHORT)
+  const dmiAligned = dir === 'LONG' ? safePlusDi > safeMinusDi : safeMinusDi > safePlusDi;
+  if (!dmiAligned) {
+    return {
+      blocked: true,
+      code: 'DMI_MISMATCH',
+      reason: `DMI direction mismatch (+DI: ${Number.isFinite(safePlusDi) ? safePlusDi.toFixed(1) : '0.0'}, -DI: ${Number.isFinite(safeMinusDi) ? safeMinusDi.toFixed(1) : '0.0'})`,
+    };
+  }
+
+  return {
+    blocked: false,
+    code: null,
+    reason: null,
+  };
+}
+
+function checkAntiChaseFilters({ direction, close, ema20, mean20, stdDev20 }) {
+  const dir = direction === 'SHORT' ? 'SHORT' : 'LONG';
+  const safeClose = Number(close);
+  const safeEma20 = Number(ema20);
+  const safeMean20 = Number(mean20);
+  const safeStd20 = Number(stdDev20);
+
+  // 1. Directional Price vs EMA20 Stretch Limit (1.2% max)
+  const directionalStretchPct =
+    safeEma20 > 0 && Number.isFinite(safeClose)
+      ? dir === 'LONG'
+        ? ((safeClose - safeEma20) / safeEma20) * 100
+        : ((safeEma20 - safeClose) / safeEma20) * 100
+      : 0;
+  const stretchExceeded = directionalStretchPct > MAX_EMA20_STRETCH_PCT;
+
+  // 2. Z-Score Anti-Chase Filter (±1.5σ)
+  const zScore =
+    Number.isFinite(safeStd20) && safeStd20 > 0 && Number.isFinite(safeClose) && Number.isFinite(safeMean20)
+      ? (safeClose - safeMean20) / safeStd20
+      : 0;
+  const zScoreExceeded =
+    (dir === 'LONG' && zScore > MAX_ZSCORE_ANTI_CHASE) ||
+    (dir === 'SHORT' && zScore < -MAX_ZSCORE_ANTI_CHASE);
+
+  return {
+    blocked: stretchExceeded || zScoreExceeded,
+    stretchExceeded,
+    zScoreExceeded,
+    zScore,
+    ema20StretchPct: directionalStretchPct,
+    reason:
+      stretchExceeded || zScoreExceeded
+        ? `Overextended (Z-Score: ${zScore.toFixed(2)}, EMA20 stretch: ${directionalStretchPct.toFixed(1)}%)`
+        : null,
   };
 }
 
 function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }) {
-  if (!evalPrimary || !evalPrimary.entryQualityPassed || evalPrimary.passedCount < 5) return null;
+  if (!evalPrimary) return null;
+
+  // Strict Anti-Chase check on closed candle before qualification (logs EMA-aligned trend-lag rejections cleanly)
+  const closedAntiChase = checkAntiChaseFilters({
+    direction: evalPrimary.direction,
+    close: evalPrimary.closePrice,
+    ema20: evalPrimary.ema20,
+    mean20: evalPrimary.mean20,
+    stdDev20: evalPrimary.stdDev20,
+  });
+  if (closedAntiChase.blocked) {
+    if (evalPrimary.emaRibbonRawAligned || evalPrimary.passedCount >= 4) {
+      console.log(`Skipped ${pair.symbol}: ${closedAntiChase.reason}`);
+    }
+    return null;
+  }
+
+  // Strict ADX / DMI Trend Strength (14) check before qualification
+  const adxCheck = checkAdxDmiFilters({
+    direction: evalPrimary.direction,
+    adx14: evalPrimary.adx14,
+    plusDi: evalPrimary.plusDi,
+    minusDi: evalPrimary.minusDi,
+    rsi14: evalPrimary.rsi14,
+  });
+  if (adxCheck.blocked) {
+    if (evalPrimary.emaRibbonRawAligned || evalPrimary.passedCount >= 4 || adxCheck.code === 'ADX_RSI_EXHAUSTION') {
+      console.log(`Skipped ${pair.symbol}: ${adxCheck.reason}`);
+    }
+    return null;
+  }
+
+  if (!evalPrimary.entryQualityPassed || evalPrimary.passedCount < 5) return null;
 
   const entryPrice = pair.lastPrice > 0 ? pair.lastPrice : evalPrimary.closePrice;
+  // Strict Anti-Chase check on live entry price BEFORE dispatching any signal
+  const liveAntiChase = checkAntiChaseFilters({
+    direction: evalPrimary.direction,
+    close: entryPrice,
+    ema20: evalPrimary.ema20,
+    mean20: evalPrimary.mean20,
+    stdDev20: evalPrimary.stdDev20,
+  });
+  if (liveAntiChase.blocked) {
+    console.log(`Skipped ${pair.symbol}: ${liveAntiChase.reason}`);
+    return null;
+  }
+
   // Anti-slippage / anti-chase guard: reject if live price already ran >0.65% away from closed candle
   if (Math.abs(entryPrice - evalPrimary.closePrice) / Math.max(1e-9, evalPrimary.closePrice) > 0.0065) {
     return null;
@@ -828,6 +985,11 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }
     volumeRatio: evalPrimary.volumeRatio,
     adx14: evalPrimary.adx14,
     rsi14: evalPrimary.rsi14,
+    adxThresholdUsed: MIN_ADX_TRENDING,
+    entryAdx: Number(evalPrimary.adx14.toFixed(2)),
+    entryPlusDI: Number(evalPrimary.plusDi.toFixed(2)),
+    entryMinusDI: Number(evalPrimary.minusDi.toFixed(2)),
+    entryRsi: Number(evalPrimary.rsi14.toFixed(2)),
     entryPrice: roundPrice(entryPrice),
     leverage,
     tp1,
@@ -838,6 +1000,11 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }
     stopLoss,
     slDistancePct,
     slRoiPct,
+    ema20: evalPrimary.ema20,
+    mean20: evalPrimary.mean20,
+    stdDev20: evalPrimary.stdDev20,
+    zScore: liveAntiChase.zScore,
+    ema20StretchPct: liveAntiChase.ema20StretchPct,
     createdAtMs: nowMs,
     bstTime: formatBangladeshTime(nowMs),
   };
@@ -973,6 +1140,11 @@ async function saveSignalToFirestore(db, sig, telegramStatus, meta = {}) {
     beAlertSent: false,
     slAlertSent: false,
     source: 'CLOUD_SCANNER',
+    adxThresholdUsed: sig.adxThresholdUsed ?? MIN_ADX_TRENDING,
+    entryAdx: Number((sig.entryAdx ?? sig.adx14 ?? 0).toFixed(2)),
+    entryPlusDI: Number((sig.entryPlusDI ?? 0).toFixed(2)),
+    entryMinusDI: Number((sig.entryMinusDI ?? 0).toFixed(2)),
+    entryRsi: Number((sig.entryRsi ?? sig.rsi14 ?? 0).toFixed(2)),
     smcReason: smcReason.slice(0, 250),
     formattedDhakaTime: sig.bstTime.slice(0, 90),
     ownerId: 'cloud_scanner_bot',
@@ -1733,6 +1905,32 @@ async function runCloudScan() {
   console.log(`Found ${bestBySymbol.size} qualified signal(s). Dispatching top ${topSignals.length}.`);
 
   for (const sig of topSignals) {
+    // Final strict Anti-Chase guard right before dispatching to Telegram / Firestore / FCM
+    const dispatchAntiChase = checkAntiChaseFilters({
+      direction: sig.direction,
+      close: sig.entryPrice,
+      ema20: sig.ema20,
+      mean20: sig.mean20,
+      stdDev20: sig.stdDev20,
+    });
+    if (dispatchAntiChase.blocked) {
+      console.log(`Skipped ${sig.symbol}: ${dispatchAntiChase.reason}`);
+      continue;
+    }
+
+    // Final strict ADX / DMI Trend Strength & Exhaustion guard right before dispatch
+    const dispatchAdxCheck = checkAdxDmiFilters({
+      direction: sig.direction,
+      adx14: sig.entryAdx ?? sig.adx14,
+      plusDi: sig.entryPlusDI,
+      minusDi: sig.entryMinusDI,
+      rsi14: sig.entryRsi ?? sig.rsi14,
+    });
+    if (dispatchAdxCheck.blocked) {
+      console.log(`Skipped ${sig.symbol}: ${dispatchAdxCheck.reason}`);
+      continue;
+    }
+
     const html = formatTelegramHtml(sig);
     const signalUrl = buildSignalDeepLink(sig.id, 'signals');
     console.log(

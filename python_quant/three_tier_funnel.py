@@ -907,13 +907,37 @@ def evaluate_three_tier_funnel(
         add_ind(2, "supertrend", "Supertrend (10, 2.5 / 2.0)", "A", "BLOCK" if st_flip else ("PASS" if st_3ok else "NEUTRAL"), p2, 7, st_3ok, f"ST(10,{st_mult})={st_dir}")
 
         # 3. ADX (14) (6 pts)
+        cur_rsi = float(rsi[-1])
+        cur_pdi = float(pdi14[-1])
+        cur_mdi = float(mdi14[-1])
         adx_rising = adx14[-1] > adx14[-4]
-        adx_exhausted = cur_adx > 38.0
+        dmi_aligned = (cur_pdi > cur_mdi) if is_long else (cur_mdi > cur_pdi)
+        adx_low_chop = cur_adx < 25.0
+        adx_exhausted = cur_adx > 38.0 and ((is_long and cur_rsi >= 70.0) or ((not is_long) and cur_rsi <= 30.0))
+        if adx_low_chop:
+            block_reasons.append(f"Weak trend / low ADX chop (ADX: {cur_adx:.1f} < 25)")
         if adx_exhausted:
-            block_reasons.append(f"ADX(14)={cur_adx:.1f} > 38 climax exhaustion")
-        p3 = 6.0 if (25.0 <= cur_adx <= 38.0 and adx_rising and ((pdi14[-1] > mdi14[-1]) if is_long else (mdi14[-1] > pdi14[-1]))) else (3.0 if 20.0 <= cur_adx <= 38.0 else 0.0)
+            block_reasons.append(f"Exhausted trend / late-chase (ADX: {cur_adx:.1f}, RSI: {cur_rsi:.1f})")
+        p3 = 6.0 if (25.0 <= cur_adx <= 38.0 and adx_rising and dmi_aligned) else (3.0 if (cur_adx >= 25.0 and not adx_exhausted and dmi_aligned) else 0.0)
         group_a += p3
-        add_ind(3, "adx_filter", "ADX / DMI Trend Strength (14)", "A", "BLOCK" if adx_exhausted else ("PASS" if p3 == 6.0 else "NEUTRAL"), p3, 6, adx_rising, f"ADX={cur_adx:.1f} rising={adx_rising}")
+        add_ind(
+            3,
+            "adx_filter",
+            "ADX / DMI Trend Strength (14)",
+            "A",
+            "BLOCK" if (adx_low_chop or adx_exhausted) else ("PASS" if p3 == 6.0 else "NEUTRAL"),
+            p3,
+            6,
+            adx_rising,
+            f"ADX={cur_adx:.1f} · +DI={cur_pdi:.1f} / -DI={cur_mdi:.1f} · RSI={cur_rsi:.1f} rising={adx_rising}",
+            {
+                "adxThresholdUsed": 25,
+                "entryAdx": round(cur_adx, 2),
+                "entryPlusDI": round(cur_pdi, 2),
+                "entryMinusDI": round(cur_mdi, 2),
+                "entryRsi": round(cur_rsi, 2),
+            },
+        )
 
         # 4. Ichimoku (9/26/52) (5 pts)
         tk_cur = (float(np.max(highs[-9:])) + float(np.min(lows[-9:]))) / 2.0

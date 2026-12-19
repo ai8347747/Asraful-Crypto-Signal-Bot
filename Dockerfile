@@ -18,9 +18,9 @@ COPY python_quant/requirements.txt ./python_quant/requirements.txt
 RUN python3 -m venv /app/.venv \
   && /app/.venv/bin/pip install --no-cache-dir -r ./python_quant/requirements.txt
 
-# Install Node.js dependencies
+# Install Node.js dependencies (supports both locked npm ci and lockless repo deployments)
 COPY package*.json ./
-RUN npm ci
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 
 # Copy application source & build Vite SPA bundle
 COPY . .

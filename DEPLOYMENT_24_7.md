@@ -52,7 +52,7 @@ docker run -d --name asraful-bot --restart unless-stopped \
 Or directly on Ubuntu with Node 22 + Python 3:
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r python_quant/requirements.txt
-npm ci && npm run build
+npm install && npm run build
 DATA_DIR=./data TELEGRAM_BOT_TOKEN="..." TELEGRAM_CHAT_ID="..." pm2 start npm --name "asraful-bot" -- start
 pm2 save
 ```

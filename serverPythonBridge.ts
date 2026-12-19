@@ -166,8 +166,11 @@ export function mergeServerIndicatorWeights(
   return saveServerIndicatorWeights(current);
 }
 
+const MAX_PYTHON_RESTARTS = 5;
+let pythonDisabledReason: string | null = null;
+
 export function startPythonQuantService(): void {
-  if (isShuttingDown || pythonProc) return;
+  if (isShuttingDown || pythonProc || pythonDisabledReason) return;
   const pythonBin = resolvePythonExecutable();
 
   try {
@@ -197,6 +200,7 @@ export function startPythonQuantService(): void {
 
     pythonProc = child;
     lastPythonError = null;
+    let stderrBuf = '';
 
     child.stdout?.on('data', (buf: Buffer) => {
       const msg = buf.toString('utf8').trim();
@@ -206,22 +210,40 @@ export function startPythonQuantService(): void {
     child.stderr?.on('data', (buf: Buffer) => {
       const msg = buf.toString('utf8').trim();
       if (msg) {
+        stderrBuf += `${msg}\n`;
         lastPythonError = msg.slice(0, 300);
-        if (!/INFO:|WARNING:/i.test(msg)) {
+        if (!/INFO:|WARNING:|No module named (uvicorn|fastapi)/i.test(msg)) {
           console.error(`[python-quant] ${msg}`);
         }
       }
     });
 
-    child.on('error', (err) => {
+    child.on('error', (err: NodeJS.ErrnoException) => {
       lastPythonError = err.message;
+      if (err.code === 'ENOENT') {
+        pythonDisabledReason = `Python binary not found (${pythonBin})`;
+        console.log('[python-quant] Optional Python microservice skipped (python3 not available in this runtime).');
+        return;
+      }
       console.error('[python-quant] spawn error:', err.message);
     });
 
     child.on('exit', (code, signal) => {
       pythonProc = null;
-      if (isShuttingDown) return;
+      if (isShuttingDown || pythonDisabledReason) return;
+      if (/No module named (uvicorn|fastapi|pydantic|numpy|pandas)/i.test(stderrBuf)) {
+        pythonDisabledReason = stderrBuf.trim().slice(0, 200);
+        console.log(
+          '[python-quant] Optional Python microservice disabled (missing Python packages in this runtime; TypeScript quant engine remains active).'
+        );
+        return;
+      }
       restartCount += 1;
+      if (restartCount > MAX_PYTHON_RESTARTS) {
+        pythonDisabledReason = `Exceeded max restarts (${MAX_PYTHON_RESTARTS})`;
+        console.warn('[python-quant] Disabled after repeated exits; TypeScript quant engine remains active.');
+        return;
+      }
       const delayMs = Math.min(30_000, 1500 * Math.min(10, restartCount));
       console.warn(
         `[python-quant] exited (code=${code}, signal=${signal}); restarting in ${delayMs}ms...`

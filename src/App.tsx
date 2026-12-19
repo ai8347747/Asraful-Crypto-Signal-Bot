@@ -576,14 +576,18 @@ export default function App() {
   const signalCenterRecordsRef = useRef<CentralSignalRecord[]>(signalCenterRecords);
   signalCenterRecordsRef.current = signalCenterRecords;
   const [lastSignalsSeenAt, setLastSignalsSeenAt] = useState<number>(() => {
-    const saved = localStorage.getItem('lastSignalsSeenAt');
-    if (saved) {
-      const parsed = parseInt(saved, 10);
-      if (Number.isFinite(parsed)) return parsed;
+    try {
+      const saved = localStorage.getItem('lastSignalsSeenAt');
+      if (saved) {
+        const parsed = parseInt(saved, 10);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      const now = Date.now();
+      localStorage.setItem('lastSignalsSeenAt', String(now));
+      return now;
+    } catch {
+      return Date.now();
     }
-    const now = Date.now();
-    localStorage.setItem('lastSignalsSeenAt', String(now));
-    return now;
   });
 
   const unreadSignalsCount = useMemo(() => {
@@ -600,7 +604,11 @@ export default function App() {
       0
     );
     const seenAt = Math.max(Date.now(), maxSigTime);
-    localStorage.setItem('lastSignalsSeenAt', String(seenAt));
+    try {
+      localStorage.setItem('lastSignalsSeenAt', String(seenAt));
+    } catch {
+      // Ignore storage access errors in sandboxed iframes
+    }
     setLastSignalsSeenAt(seenAt);
   }, []);
 
@@ -1530,7 +1538,11 @@ export default function App() {
         } else if (tab === 'history') setActiveTab('history');
         else if (tab === 'analytics' || tab === 'technical-analysis') setActiveTab('technical-analysis');
         else if (tab === 'dashboard' || tab === 'home') setActiveTab('dashboard');
-        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+        try {
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+        } catch {
+          // Ignore sandboxed iframe history restrictions
+        }
         return;
       }
 
@@ -1583,7 +1595,11 @@ export default function App() {
       setSelectedSignalDetail(matched);
 
       // Clean URL once resolved so refreshes don't re-open the modal unexpectedly
-      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      try {
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      } catch {
+        // Ignore sandboxed iframe history restrictions
+      }
 
       // Smooth-scroll to the matching card once rendered
       let attempts = 0;
@@ -1615,7 +1631,11 @@ export default function App() {
     if (syncFinished || timedOut) {
       const missingId = pending.signalId;
       pendingDeepLinkRef.current = null;
-      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      try {
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      } catch {
+        // Ignore sandboxed iframe history restrictions
+      }
       const toastMsg = `Signal ${formatDisplaySignalId(missingId)} was not found or has expired.`;
       setDeepLinkToast(toastMsg);
       setSignalCenterAlert({ type: 'info', message: toastMsg });
@@ -1627,7 +1647,11 @@ export default function App() {
         const id = pendingDeepLinkRef.current?.signalId;
         if (id && id === pending.signalId) {
           pendingDeepLinkRef.current = null;
-          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          try {
+            window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          } catch {
+            // Ignore sandboxed iframe history restrictions
+          }
           const toastMsg = `Signal ${formatDisplaySignalId(id)} was not found or has expired.`;
           setDeepLinkToast(toastMsg);
           setSignalCenterAlert({ type: 'info', message: toastMsg });
@@ -3837,10 +3861,13 @@ export default function App() {
     if (currentSignal.confidence < 75 || currentSignal.direction === 'WAIT') return;
 
     const autoKey = `cornix_auto_exec_v2_${selectedSymbol}_${selectedTimeframe}_${currentSignal.direction}`;
-    if (localStorage.getItem(autoKey)) return;
-
-    handleExecuteTradeOnExchange();
-    localStorage.setItem(autoKey, 'true');
+    try {
+      if (localStorage.getItem(autoKey)) return;
+      handleExecuteTradeOnExchange();
+      localStorage.setItem(autoKey, 'true');
+    } catch {
+      // Ignore storage access errors in sandboxed iframes
+    }
   }, [currentSignal, autoExecuteOnConfidence, cornixApiKey, selectedSymbol, selectedTimeframe]);
 
   const handleMoveSLToBreakeven = (id: string) => {
@@ -6780,6 +6807,7 @@ export default function App() {
             enabledMap={enabledIndicatorsMap}
             accuracyState={indicatorAccuracyState}
             signals={signalCenterRecords}
+            livePrices={rtStats.livePrices}
             discoveredPairs={discoveredPairs}
             defaultSymbol={selectedSymbol}
             onToggleIndicator={handleToggleIndicator}

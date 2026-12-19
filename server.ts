@@ -3237,6 +3237,10 @@ Rules:
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
+process.on('unhandledRejection', (reason) => {
+  console.warn('[Server] Unhandled promise rejection:', reason instanceof Error ? reason.message : reason);
+});
+
 startServer().catch((err) => {
   console.error('Fatal server startup error:', err);
   process.exit(1);

@@ -13,8 +13,6 @@ import {
 import { IndicatorDefinition } from '../utils/indicatorRegistry';
 import {
   IndicatorAccuracyStats,
-  inferParticipatingIndicators,
-  resolveSignalOutcomeInfo,
 } from '../utils/indicatorPerformanceStore';
 import {
   getDefaultParamsForIndicator,
@@ -29,9 +27,10 @@ import {
   runSingleIndicatorBacktest,
 } from '../utils/indicatorChartEngine';
 import { TechnicalCandle } from '../utils/technicalEngine';
-import { CentralSignalRecord, formatSignalPrice, getRelativeTime } from '../utils/signalCenterStore';
+import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import { IndicatorDetailChartCanvas } from './IndicatorDetailChartCanvas';
+import { IndicatorHistoryDashboard } from './IndicatorHistoryDashboard';
 
 export type DetailTimeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
 type DetailSubTab = 'logic' | 'tune' | 'backtest';
@@ -44,6 +43,7 @@ export interface IndicatorDetailModalProps {
   stats: IndicatorAccuracyStats;
   signals: CentralSignalRecord[];
   enabledMap: Record<string, boolean>;
+  livePrices?: Record<string, number>;
   discoveredPairs: DiscoveredPair[];
   defaultSymbol?: string;
   onBack: () => void;
@@ -144,6 +144,7 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
   stats,
   signals,
   enabledMap,
+  livePrices,
   discoveredPairs,
   defaultSymbol = 'BTCUSDT',
   onBack,
@@ -349,19 +350,6 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
     });
   }, [backtestResult, candles, chartData.markers]);
 
-  const recentContributedSignals = useMemo(() => {
-    const matched: CentralSignalRecord[] = [];
-    const sorted = [...signals].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    for (const sig of sorted) {
-      const participants = inferParticipatingIndicators(sig, enabledMap);
-      if (participants.includes(indicator.id)) {
-        matched.push(sig);
-        if (matched.length >= 5) break;
-      }
-    }
-    return matched;
-  }, [signals, enabledMap, indicator.id]);
-
   const handleSaveAndApply = useCallback(() => {
     saveIndicatorConfig(indicator.id, draftParams, draftWeight);
     setSaveToast(`Saved · ${draftWeight}x vote weight active`);
@@ -417,7 +405,6 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
 
   const winPalette = getWinPctPalette(stats.allTimeWinPct);
   const allPctStr = stats.allTimeWinPct !== null ? `${stats.allTimeWinPct.toFixed(1)}%` : '--';
-  const todayPctStr = stats.todayWinPct !== null ? `${stats.todayWinPct.toFixed(1)}%` : '--';
 
   return (
     <section className="space-y-3.5 pb-24">
@@ -859,6 +846,16 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Quick Jump to Indicator Performance & History Calendar */}
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('backtest')}
+            className="w-full rounded-2xl bg-[#101827]/85 hover:bg-[#152034] border border-white/[0.08] hover:border-emerald-500/35 px-4 py-3 flex items-center justify-between gap-2 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+          >
+            <span>Indicator Performance &amp; Calendar History</span>
+            <span className="text-emerald-400 font-mono">Open →</span>
+          </button>
         </div>
       )}
 
@@ -1026,100 +1023,15 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
             )}
           </div>
 
-          {/* Live Performance (All-Time vs Today) + Last 5 Triggered Signals */}
-          <div className="rounded-2xl bg-[#101827]/85 backdrop-blur-md border border-white/[0.08] p-4 sm:p-5 space-y-4">
-            <h3 className="text-sm font-bold text-white">
-              Live Accuracy &amp; Last 5 Triggered Signals
-            </h3>
-
-            <div className="grid grid-cols-3 gap-2.5 font-mono tabular-nums">
-              <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
-                <div className="text-[10px] text-slate-400">ALL-TIME</div>
-                <div className={`text-base font-extrabold mt-0.5 ${winPalette.text}`}>
-                  {allPctStr}
-                </div>
-                <div className="text-[10px] text-slate-500">
-                  {stats.allTimeTp} TP / {stats.allTimeSl} SL
-                </div>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
-                <div className="text-[10px] text-slate-400">TODAY</div>
-                <div
-                  className={`text-base font-extrabold mt-0.5 ${
-                    getWinPctPalette(stats.todayWinPct).text
-                  }`}
-                >
-                  {todayPctStr}
-                </div>
-                <div className="text-[10px] text-slate-500">
-                  {stats.todayTp} TP / {stats.todaySl} SL
-                </div>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
-                <div className="text-[10px] text-slate-400">TRIGGERED</div>
-                <div className="text-base font-extrabold text-white mt-0.5">
-                  {stats.triggeredCount}
-                </div>
-                <div className="text-[10px] text-slate-500">Live signals</div>
-              </div>
-            </div>
-
-            {recentContributedSignals.length === 0 ? (
-              <div className="py-5 text-center text-xs font-mono text-slate-500">
-                No live signals contributed by this indicator yet.
-              </div>
-            ) : (
-              <div className="divide-y divide-white/[0.06] rounded-xl bg-[#0A0F1A] border border-white/[0.07] overflow-hidden">
-                {recentContributedSignals.map((sig) => {
-                  const { outcome } = resolveSignalOutcomeInfo(sig);
-                  const statusText =
-                    outcome === 'TP'
-                      ? 'TP HIT'
-                      : outcome === 'SL'
-                      ? 'SL HIT'
-                      : sig.signalStatus || 'ACTIVE';
-                  const statusColor =
-                    outcome === 'TP'
-                      ? 'text-emerald-400'
-                      : outcome === 'SL'
-                      ? 'text-rose-400'
-                      : 'text-amber-400';
-
-                  return (
-                    <button
-                      key={sig.id}
-                      type="button"
-                      onClick={() => onSelectSignal?.(sig)}
-                      className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2 font-mono text-xs min-w-0">
-                        <span className="font-bold text-white">{formatPairDisplay(sig.symbol)}</span>
-                        <span
-                          className={`font-bold ${
-                            sig.direction === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {sig.direction}
-                        </span>
-                        <span className="text-slate-500 truncate">
-                          {(sig.timeframe || '15m').toUpperCase()} · ${formatSignalPrice(sig.entryPrice)}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2.5 font-mono text-xs tabular-nums shrink-0">
-                        <span className={`font-bold ${statusColor}`}>{statusText}</span>
-                        <span className="text-[10.5px] text-slate-500">
-                          {getRelativeTime(sig.createdAt)}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          {/* Indicator Performance & History Dashboard (Matches Main History/Analytics Calendar View) */}
+          <IndicatorHistoryDashboard
+            indicator={indicator}
+            signals={signals}
+            enabledMap={enabledMap}
+            livePrices={livePrices}
+            discoveredPairs={discoveredPairs}
+            onSelectSignal={onSelectSignal}
+          />
         </div>
       )}
     </section>
