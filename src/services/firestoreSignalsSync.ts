@@ -30,6 +30,33 @@ const PENDING_SYNC_STORAGE_KEY = 'asraful_pending_firestore_sync_v1';
 interface PendingSyncStore {
   upserts: Record<string, CentralSignalRecord>;
   deletes: string[];
+  failureCounts?: Record<string, number>;
+}
+
+const MAX_QUEUE_RETRY_ATTEMPTS = 3;
+
+function stripUndefinedValues<T>(input: T): T {
+  if (input === null || input === undefined) return input;
+  if (Array.isArray(input)) {
+    return input
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedValues(item)) as unknown as T;
+  }
+  if (typeof input === 'object') {
+    const proto = Object.getPrototypeOf(input);
+    // Preserve Firestore FieldValue / Timestamp / Date instances untouched
+    if (proto !== Object.prototype && proto !== null) {
+      return input;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      if (typeof v === 'number' && !Number.isFinite(v)) continue;
+      clean[k] = stripUndefinedValues(v);
+    }
+    return clean as T;
+  }
+  return input;
 }
 
 export interface FirestoreSignalsSnapshot {
@@ -52,14 +79,18 @@ export function sanitizeSignalDocId(rawId: string): string {
 function readPendingSyncStore(): PendingSyncStore {
   try {
     const raw = localStorage.getItem(PENDING_SYNC_STORAGE_KEY);
-    if (!raw) return { upserts: {}, deletes: [] };
+    if (!raw) return { upserts: {}, deletes: [], failureCounts: {} };
     const parsed = JSON.parse(raw);
     return {
       upserts: parsed?.upserts && typeof parsed.upserts === 'object' ? parsed.upserts : {},
       deletes: Array.isArray(parsed?.deletes) ? parsed.deletes : [],
+      failureCounts:
+        parsed?.failureCounts && typeof parsed.failureCounts === 'object'
+          ? parsed.failureCounts
+          : {},
     };
   } catch {
-    return { upserts: {}, deletes: [] };
+    return { upserts: {}, deletes: [], failureCounts: {} };
   }
 }
 
@@ -96,10 +127,28 @@ function queuePendingUpsert(signal: CentralSignalRecord): void {
 
 function removePendingUpsert(docId: string): void {
   const store = readPendingSyncStore();
+  let changed = false;
   if (store.upserts[docId]) {
     delete store.upserts[docId];
+    changed = true;
+  }
+  if (store.failureCounts?.[docId]) {
+    delete store.failureCounts[docId];
+    changed = true;
+  }
+  if (changed) {
     writePendingSyncStore(store);
   }
+}
+
+function recordPendingUpsertFailure(docId: string): number {
+  const store = readPendingSyncStore();
+  const counts = store.failureCounts && typeof store.failureCounts === 'object' ? store.failureCounts : {};
+  const nextCount = (Number(counts[docId]) || 0) + 1;
+  counts[docId] = nextCount;
+  store.failureCounts = counts;
+  writePendingSyncStore(store);
+  return nextCount;
 }
 
 function queuePendingDelete(docId: string): void {
@@ -974,13 +1023,23 @@ export function buildFirestoreSignalCreatePayload(
 export async function syncSignalToFirestore(
   signal: CentralSignalRecord
 ): Promise<{ synced: boolean; queued: boolean }> {
+  const docId = sanitizeSignalDocId(signal.id || `${signal.symbol}_${Date.now()}`);
   if (signal.source === 'TEST_SIGNAL' || signal.source === 'HISTORICAL') {
+    removePendingUpsert(docId);
     return { synced: false, queued: false };
   }
   if (!Number.isFinite(signal.entryPrice) || signal.entryPrice <= 0) {
+    removePendingUpsert(docId);
     return { synced: false, queued: false };
   }
   if (!Number.isFinite(signal.stopLoss) || signal.stopLoss <= 0) {
+    removePendingUpsert(docId);
+    return { synced: false, queued: false };
+  }
+
+  const normalizedSymbol = String(signal.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!/^[A-Z0-9]{2,20}USDT$/.test(normalizedSymbol)) {
+    removePendingUpsert(docId);
     return { synced: false, queued: false };
   }
 
@@ -990,15 +1049,9 @@ export async function syncSignalToFirestore(
     return { synced: false, queued: true };
   }
 
-  const docId = sanitizeSignalDocId(signal.id);
   const path = `${SIGNALS_COLLECTION}/${docId}`;
   const sigRef = doc(db, SIGNALS_COLLECTION, docId);
   const isAdmin = user.email === ADMIN_EMAIL;
-
-  const normalizedSymbol = signal.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!/^[A-Z0-9]{2,20}USDT$/.test(normalizedSymbol)) {
-    return { synced: false, queued: false };
-  }
 
   const normalizedTelegramStatus =
     signal.telegramStatus === 'SENDING' ||
@@ -1043,22 +1096,23 @@ export async function syncSignalToFirestore(
       // Only the signal owner or admin can mutate an existing document under Firestore rules
       if (!isAdmin && existingData.ownerId !== user.uid) {
         removePendingUpsert(docId);
-        return { synced: false, queued: false };
+        return { synced: true, queued: false };
       }
 
-      const patch = buildFirestoreSignalUpdatePatch(
+      const rawPatch = buildFirestoreSignalUpdatePatch(
         signal,
         normalizedSignalStatus,
         normalizedTelegramStatus,
         existingData,
         serverTimestamp()
       );
+      const patch = stripUndefinedValues(rawPatch);
       await updateDoc(sigRef, patch);
       removePendingUpsert(docId);
       return { synced: true, queued: false };
     }
 
-    const createPayload = buildFirestoreSignalCreatePayload(
+    const rawCreatePayload = buildFirestoreSignalCreatePayload(
       signal,
       docId,
       user.uid,
@@ -1066,13 +1120,25 @@ export async function syncSignalToFirestore(
       normalizedTelegramStatus,
       serverTimestamp()
     );
+    const createPayload = stripUndefinedValues(rawCreatePayload);
     await setDoc(sigRef, createPayload);
     removePendingUpsert(docId);
     return { synced: true, queued: false };
   } catch (error) {
-    // Keep signal safely queued for automatic retry if transient/network write failed
-    queuePendingUpsert(signal);
-    handleFirestoreError(error, OperationType.WRITE, path);
+    const formatted = formatFirestoreError(error, OperationType.WRITE, path);
+    const isPermanentInvalid =
+      formatted.code === 'invalid-argument' ||
+      formatted.code === 'data-loss' ||
+      /Unsupported field value|invalid data|undefined/i.test(formatted.message);
+    if (isPermanentInvalid) {
+      console.warn(
+        `[Cloud Sync Queue] Dropping permanently invalid queued signal ${docId} (${signal.symbol}): ${formatted.code} — ${formatted.message}`
+      );
+      removePendingUpsert(docId);
+    } else {
+      queuePendingUpsert(signal);
+    }
+    throw Object.assign(new Error(formatted.message), { code: formatted.code, path });
   }
 }
 
@@ -1131,33 +1197,85 @@ export async function clearSignalsInFirestore(signalIds: string[]): Promise<void
   clearPendingSyncStore();
 }
 
-export async function flushPendingSignalSyncs(): Promise<{ synced: number; failed: number }> {
+export interface FlushPendingResult {
+  synced: number;
+  failed: number;
+  clearedStale: number;
+  lastError?: { code: string; message: string; path: string };
+}
+
+export async function flushPendingSignalSyncs(): Promise<FlushPendingResult> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) {
-    return { synced: 0, failed: 0 };
+    return { synced: 0, failed: 0, clearedStale: 0 };
   }
 
   const store = readPendingSyncStore();
   let synced = 0;
   let failed = 0;
+  let clearedStale = 0;
+  let lastError: FlushPendingResult['lastError'];
 
-  for (const delId of store.deletes) {
+  for (const delId of [...store.deletes]) {
     try {
       await deleteSignalFromFirestore(delId);
+      removePendingDelete(delId);
       synced += 1;
-    } catch {
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || 'delete-error')
+          : 'delete-error';
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[Cloud Sync Flush] Failed delete ${delId}: (${code}) ${message}`);
+      lastError = { code, message, path: `${SIGNALS_COLLECTION}/${delId}` };
       failed += 1;
     }
   }
 
-  for (const sig of Object.values(store.upserts)) {
+  for (const [key, sig] of Object.entries(store.upserts)) {
+    const docId = sanitizeSignalDocId(sig?.id || key);
     try {
-      const res = await syncSignalToFirestore(sig);
-      if (res.synced) synced += 1;
-    } catch {
-      failed += 1;
+      const cleanSignal = stripUndefinedValues(sig);
+      const res = await syncSignalToFirestore(cleanSignal);
+      if (res.synced) {
+        removePendingUpsert(key);
+        removePendingUpsert(docId);
+        synced += 1;
+      } else if (!res.queued) {
+        // Signal was skipped as ineligible/duplicate/already-owned-by-bot; clear it immediately
+        removePendingUpsert(key);
+        removePendingUpsert(docId);
+        clearedStale += 1;
+      }
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || 'write-error')
+          : 'write-error';
+      const message = error instanceof Error ? error.message : String(error);
+      const path = `${SIGNALS_COLLECTION}/${docId}`;
+      console.error(
+        `[Cloud Sync Flush] Failed upsert ${docId} (${sig?.symbol || 'UNKNOWN'}): (${code}) ${message}`
+      );
+      lastError = { code, message, path };
+      const attempts = recordPendingUpsertFailure(docId);
+      const isPermanent =
+        code === 'invalid-argument' ||
+        code === 'data-loss' ||
+        /Unsupported field value|invalid data|undefined/i.test(message);
+      if (isPermanent || attempts >= MAX_QUEUE_RETRY_ATTEMPTS) {
+        console.warn(
+          `[Cloud Sync Flush] Clearing stuck queued signal ${docId} after ${attempts} attempt(s) (${code}).`
+        );
+        removePendingUpsert(key);
+        removePendingUpsert(docId);
+        clearedStale += 1;
+      } else {
+        failed += 1;
+      }
     }
   }
 
-  return { synced, failed };
+  return { synced, failed, clearedStale, lastError };
 }

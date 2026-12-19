@@ -280,6 +280,7 @@ import {
   subscribeForegroundPushMessages,
 } from './services/pushNotificationService';
 import {
+  clearPendingSyncStore,
   clearSignalsInFirestore,
   deleteSignalFromFirestore,
   fetchFirestoreSignalsOnce,
@@ -667,10 +668,13 @@ export default function App() {
 
   // Firebase Auth, 24/7 Mobile Push (FCM), and Cloud Firestore Signal Sync
   const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
+  const [firebaseSignedIn, setFirebaseSignedIn] = useState<boolean>(false);
   const [firebaseUserEmail, setFirebaseUserEmail] = useState<string | null>(null);
   const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean>(false);
   const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
   const [firestoreSyncError, setFirestoreSyncError] = useState<FirestoreSyncFailure | null>(null);
+  const [queueSyncError, setQueueSyncError] = useState<{ code: string; message: string; path: string } | null>(null);
+  const [isFlushingQueue, setIsFlushingQueue] = useState<boolean>(false);
   const [pushEnabled, setPushEnabled] = useState<boolean>(() => getSavedPushPreferences().enabled);
   const [pushLoading, setPushLoading] = useState<boolean>(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
@@ -1315,11 +1319,50 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = subscribeFirebaseAuth(({ authReady, user }) => {
       setFirebaseAuthReady(authReady);
+      setFirebaseSignedIn(Boolean(user));
       setFirebaseUserEmail(user?.email || null);
       setFirebaseEmailVerified(Boolean(user?.emailVerified));
+      if (user && !user.emailVerified) {
+        void user.reload().then(() => {
+          if (user.emailVerified) setFirebaseEmailVerified(true);
+        }).catch(() => {});
+      }
+      if (user) {
+        setQueueSyncError(null);
+      }
     });
     return unsubscribe;
   }, []);
+
+  const handleClearStuckQueue = useCallback(() => {
+    clearPendingSyncStore();
+    setPendingCloudSyncCount(0);
+    setQueueSyncError(null);
+  }, []);
+
+  const handleRetryPendingQueue = useCallback(async () => {
+    if (isFlushingQueue) return;
+    setIsFlushingQueue(true);
+    setQueueSyncError(null);
+    try {
+      const res = await flushPendingSignalSyncs();
+      setPendingCloudSyncCount(getPendingSignalSyncCount());
+      if (res.lastError && res.failed > 0) {
+        setQueueSyncError(res.lastError);
+      } else {
+        setQueueSyncError(null);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setQueueSyncError({
+        code: /permission/i.test(msg) ? 'permission-denied' : 'sync-error',
+        message: msg,
+        path: 'signals',
+      });
+    } finally {
+      setIsFlushingQueue(false);
+    }
+  }, [isFlushingQueue]);
 
   useEffect(() => {
     if (!firebaseAuthReady) return;
@@ -1355,12 +1398,30 @@ export default function App() {
     void hydrateSharedWeights();
 
     if (firebaseEmailVerified) {
+      setIsFlushingQueue(true);
       void flushPendingSignalSyncs()
-        .then(() => {
-          if (active) setPendingCloudSyncCount(getPendingSignalSyncCount());
+        .then((res) => {
+          if (!active) return;
+          setPendingCloudSyncCount(getPendingSignalSyncCount());
+          if (res.lastError && res.failed > 0) {
+            setQueueSyncError(res.lastError);
+          } else {
+            setQueueSyncError(null);
+          }
         })
         .catch((err) => {
-          console.warn('Pending signal flush skipped:', err instanceof Error ? err.message : err);
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn('Pending signal flush skipped:', msg);
+          if (active) {
+            setQueueSyncError({
+              code: /permission/i.test(msg) ? 'permission-denied' : 'sync-error',
+              message: msg,
+              path: 'signals',
+            });
+          }
+        })
+        .finally(() => {
+          if (active) setIsFlushingQueue(false);
         });
     }
     return () => {
@@ -5822,7 +5883,7 @@ export default function App() {
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {firestoreSyncError.code === 'permission-denied' && !firebaseEmailVerified && (
+            {firestoreSyncError.code === 'permission-denied' && !firebaseSignedIn && (
               <button
                 type="button"
                 onClick={() => void signInWithGoogleForSync()}
@@ -5850,18 +5911,54 @@ export default function App() {
         </div>
       )}
 
-      {pendingCloudSyncCount > 0 && !firebaseEmailVerified && (
-        <div className="bg-cyan-950/50 border-b border-cyan-500/30 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="text-cyan-200 font-medium">
-            {pendingCloudSyncCount} browser signal{pendingCloudSyncCount === 1 ? '' : 's'} queued for Cloud Sync across Preview, Web App &amp; APK.
-          </span>
-          <button
-            type="button"
-            onClick={() => void signInWithGoogleForSync()}
-            className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
-          >
-            Sign in with Google to Sync Now
-          </button>
+      {pendingCloudSyncCount > 0 && (
+        <div
+          className={`border-b px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+            firebaseSignedIn && queueSyncError
+              ? 'bg-amber-950/50 border-amber-500/35'
+              : 'bg-cyan-950/50 border-cyan-500/30'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={firebaseSignedIn && queueSyncError ? 'text-amber-200 font-medium' : 'text-cyan-200 font-medium'}>
+              {pendingCloudSyncCount} browser signal{pendingCloudSyncCount === 1 ? '' : 's'} queued for Cloud Sync across Preview, Web App &amp; APK.
+            </span>
+            {firebaseSignedIn && queueSyncError && (
+              <span
+                className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-400/40 text-rose-200 text-[10px] font-mono font-bold"
+                title={queueSyncError.message}
+              >
+                {queueSyncError.code}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {!firebaseSignedIn ? (
+              <button
+                type="button"
+                onClick={() => void signInWithGoogleForSync()}
+                className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
+              >
+                Sign in with Google to Sync Now
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isFlushingQueue}
+                onClick={() => void handleRetryPendingQueue()}
+                className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
+              >
+                {isFlushingQueue ? 'Syncing...' : 'Retry Sync'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleClearStuckQueue}
+              className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600/70 text-slate-200 font-bold text-[11px] transition-colors cursor-pointer"
+            >
+              Clear Stuck Queue
+            </button>
+          </div>
         </div>
       )}
 

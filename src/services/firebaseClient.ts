@@ -2,7 +2,12 @@ import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  setPersistence,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   onAuthStateChanged,
   type Auth,
@@ -53,6 +58,27 @@ export const auth: Auth = getAuth(firebaseApp);
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+let persistencePromise: Promise<void> | null = null;
+export function ensureAuthLocalPersistence(): Promise<void> {
+  if (!persistencePromise) {
+    persistencePromise = setPersistence(auth, browserLocalPersistence)
+      .catch((err) => {
+        console.warn(
+          '[Firebase Auth] browserLocalPersistence unavailable, falling back to session persistence:',
+          err instanceof Error ? err.message : err
+        );
+        return setPersistence(auth, browserSessionPersistence).catch((sessionErr) => {
+          console.warn(
+            '[Firebase Auth] browserSessionPersistence unavailable:',
+            sessionErr instanceof Error ? sessionErr.message : sessionErr
+          );
+        });
+      });
+  }
+  return persistencePromise;
+}
+void ensureAuthLocalPersistence();
 
 export function formatFirestoreError(
   error: unknown,
@@ -120,9 +146,58 @@ async function testConnection(): Promise<void> {
 }
 void testConnection();
 
+let redirectResultPromise: Promise<User | null> | null = null;
+export function resolveFirebaseRedirectResult(): Promise<User | null> {
+  if (!redirectResultPromise) {
+    redirectResultPromise = ensureAuthLocalPersistence()
+      .then(() => getRedirectResult(auth))
+      .then((result) => {
+        if (result?.user) {
+          console.log('[Firebase Auth] Redirect sign-in restored for:', result.user.email || result.user.uid);
+          return result.user;
+        }
+        return null;
+      })
+      .catch((err) => {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        if (code && code !== 'auth/no-current-user') {
+          console.warn('[Firebase Auth] getRedirectResult warning:', code, err instanceof Error ? err.message : err);
+        }
+        return null;
+      });
+  }
+  return redirectResultPromise;
+}
+
 export async function signInWithGoogleForSync(): Promise<User> {
-  const credential = await signInWithPopup(auth, googleProvider);
-  return credential.user;
+  await ensureAuthLocalPersistence();
+  try {
+    const credential = await signInWithPopup(auth, googleProvider);
+    return credential.user;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    // Only fall back to redirect when popups are blocked or unsupported (never on explicit user cancel)
+    const shouldFallbackToRedirect =
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/web-storage-unsupported' ||
+      code === 'auth/cancelled-popup-request';
+
+    if (shouldFallbackToRedirect) {
+      console.warn(`[Firebase Auth] Popup sign-in (${code}) fell back to signInWithRedirect.`);
+      await setPersistence(auth, browserLocalPersistence).catch(() => {});
+      await signInWithRedirect(auth, googleProvider);
+      // Execution navigates away on redirect; keep promise pending briefly
+      return new Promise<User>(() => {});
+    }
+    throw err;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {
@@ -132,6 +207,7 @@ export async function signOutFirebase(): Promise<void> {
 export function subscribeFirebaseAuth(
   callback: (state: { authReady: boolean; user: User | null }) => void
 ): () => void {
+  void resolveFirebaseRedirectResult();
   return onAuthStateChanged(
     auth,
     (user) => {
