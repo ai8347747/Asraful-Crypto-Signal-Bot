@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronLeft,
@@ -9,6 +9,9 @@ import {
   TrendingDown,
   Search,
   ChevronDown,
+  Info,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { IndicatorDefinition } from '../utils/indicatorRegistry';
 import {
@@ -31,6 +34,14 @@ import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterSto
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import { IndicatorDetailChartCanvas } from './IndicatorDetailChartCanvas';
 import { IndicatorHistoryDashboard } from './IndicatorHistoryDashboard';
+import {
+  CHART_HISTORY_RANGES,
+  ChartHistoryRange,
+  fetchPaginatedHistoricalKlines,
+  isOrderflowApproximationIndicator,
+  mergeTailCandles,
+  resolveTargetCandleCount,
+} from '../utils/historicalKlinesFetcher';
 
 export type DetailTimeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
 type DetailSubTab = 'logic' | 'tune' | 'backtest';
@@ -171,11 +182,22 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
   const [coinMenuOpen, setCoinMenuOpen] = useState(false);
   const [coinSearch, setCoinSearch] = useState('');
 
-  // Live OHLCV candles
+  // Live OHLCV candles + Multi-Range History & Signal Marker Controls
   const [candles, setCandles] = useState<TechnicalCandle[]>([]);
   const [loadingCandles, setLoadingCandles] = useState<boolean>(true);
   const [candleError, setCandleError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [historyRange, setHistoryRange] = useState<ChartHistoryRange>('500');
+  const [rangeCapped, setRangeCapped] = useState<boolean>(false);
+  const [showSignals, setShowSignals] = useState<boolean>(true);
+  const [focusCandleIndex, setFocusCandleIndex] = useState<number | null>(null);
+  const [focusNonce, setFocusNonce] = useState<number>(0);
+  const chartContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const isOrderflowApprox = useMemo(
+    () => isOrderflowApproximationIndicator(indicator.id, indicator.name, indicator.category),
+    [indicator.id, indicator.name, indicator.category]
+  );
 
   // Live Parameter & Vote Weight state
   const [draftParams, setDraftParams] = useState<Record<string, number>>(
@@ -186,7 +208,7 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
   );
   const [saveToast, setSaveToast] = useState<string | null>(null);
 
-  // Quick 100-Candle Backtest state
+  // Range Backtest state
   const [backtestResult, setBacktestResult] = useState<SingleIndicatorBacktestResult | null>(null);
 
   useEffect(() => {
@@ -195,11 +217,13 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
     setDraftWeight(saved.voteWeight);
     setBacktestResult(null);
     setSaveToast(null);
+    setFocusCandleIndex(null);
   }, [indicator.id, indicator.name, indicator.category]);
 
   useEffect(() => {
     setBacktestResult(null);
-  }, [symbol, timeframe]);
+    setFocusCandleIndex(null);
+  }, [symbol, timeframe, historyRange]);
 
   const availableCoins = useMemo(() => {
     const seen = new Set<string>();
@@ -230,21 +254,54 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
     [availableCoins, symbol]
   );
 
-  // Live OHLCV fetch + Binance Futures WebSocket live stream
+  // Paginated historical OHLCV fetch + Binance Futures WebSocket live stream
   useEffect(() => {
     let active = true;
     let ws: WebSocket | null = null;
+    const controller = new AbortController();
+    const { targetCount } = resolveTargetCandleCount(historyRange, timeframe);
+    const maxBuffer = Math.max(180, targetCount);
+
     setLoadingCandles(true);
     setCandleError(null);
 
-    const fetchKlines = async () => {
+    const fetchInitialRange = async () => {
+      try {
+        const result = await fetchPaginatedHistoricalKlines(
+          symbol,
+          timeframe,
+          historyRange,
+          controller.signal
+        );
+        if (!active) return;
+        if (result.candles.length < 10) {
+          setCandleError(`Live candle feed unavailable for ${formatPairDisplay(symbol)}.`);
+          setCandles([]);
+          setRangeCapped(false);
+        } else {
+          setCandles(result.candles);
+          setRangeCapped(result.capped);
+          setCandleError(null);
+        }
+      } catch {
+        if (active && !controller.signal.aborted) {
+          setCandleError(`Unable to fetch live ${formatPairDisplay(symbol)} candles right now.`);
+          setCandles([]);
+        }
+      } finally {
+        if (active) setLoadingCandles(false);
+      }
+    };
+
+    const pollLatestTail = async () => {
       try {
         const res = await fetch(
-          `/api/market/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&limit=180`
+          `/api/market/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(timeframe)}&limit=100`,
+          { signal: controller.signal }
         );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok || !active) return;
         const data = await res.json();
-        const raw: TechnicalCandle[] = Array.isArray(data?.candles)
+        const incoming: TechnicalCandle[] = Array.isArray(data?.candles)
           ? data.candles.map((c: any) => ({
               time: Number(c.time),
               open: Number(c.open),
@@ -254,25 +311,15 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
               volume: Number(c.volume),
             }))
           : [];
-        if (!active) return;
-        if (raw.length < 10) {
-          setCandleError(`Live candle feed unavailable for ${formatPairDisplay(symbol)}.`);
-          setCandles([]);
-        } else {
-          setCandles(raw);
-          setCandleError(null);
+        if (incoming.length > 0 && active) {
+          setCandles((prev) => mergeTailCandles(prev, incoming, maxBuffer));
         }
       } catch {
-        if (active) {
-          setCandleError(`Unable to fetch live ${formatPairDisplay(symbol)} candles right now.`);
-          setCandles([]);
-        }
-      } finally {
-        if (active) setLoadingCandles(false);
+        // silent poll failure
       }
     };
 
-    void fetchKlines();
+    void fetchInitialRange();
 
     try {
       const wsSym = symbol.toLowerCase();
@@ -301,7 +348,9 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
               return next;
             }
             if (bar.time > last.time) {
-              return [...prev.slice(-179), bar];
+              return prev.length >= maxBuffer
+                ? [...prev.slice(-(maxBuffer - 1)), bar]
+                : [...prev, bar];
             }
             return prev;
           });
@@ -313,9 +362,12 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
       // silent REST fallback
     }
 
-    const poll = window.setInterval(fetchKlines, 20000);
+    const poll = window.setInterval(() => {
+      void pollLatestTail();
+    }, 20000);
     return () => {
       active = false;
+      controller.abort();
       window.clearInterval(poll);
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         try {
@@ -325,7 +377,7 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
         }
       }
     };
-  }, [symbol, timeframe, reloadNonce]);
+  }, [symbol, timeframe, historyRange, reloadNonce]);
 
   const chartData = useMemo(
     () =>
@@ -339,16 +391,26 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
     [indicator.id, indicator.name, indicator.category, candles, draftParams]
   );
 
-  // Automatic lightweight preview stats for the bottom Quick 100-Candle Backtest bar
+  // Dynamic backtest matching the full selected history range
   const previewBacktest = useMemo(() => {
     if (backtestResult) return backtestResult;
     if (candles.length < 20) return null;
     return runSingleIndicatorBacktest({
       candles,
       markers: chartData.markers,
-      lookbackCandles: 100,
+      lookbackCandles: candles.length,
     });
   }, [backtestResult, candles, chartData.markers]);
+
+  // Map each trigger candle index to its simulated WIN / LOSS outcome for chart marker dots
+  const markerOutcomes = useMemo(() => {
+    const map: Record<number, 'WIN' | 'LOSS' | 'OPEN'> = {};
+    if (!previewBacktest) return map;
+    for (const t of previewBacktest.trades) {
+      map[t.entryIndex] = t.pnlPct > 0 ? 'WIN' : 'LOSS';
+    }
+    return map;
+  }, [previewBacktest]);
 
   const handleSaveAndApply = useCallback(() => {
     saveIndicatorConfig(indicator.id, draftParams, draftWeight);
@@ -371,11 +433,18 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
     const res = runSingleIndicatorBacktest({
       candles,
       markers: chartData.markers,
-      lookbackCandles: 100,
+      lookbackCandles: candles.length,
     });
     setBacktestResult(res);
     setActiveSubTab('backtest');
   }, [candles, chartData.markers]);
+
+  const handleJumpToTradeCandle = useCallback((entryIndex: number) => {
+    setShowSignals(true);
+    setFocusCandleIndex(entryIndex);
+    setFocusNonce((n) => n + 1);
+    chartContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, []);
 
   const latestClose = candles.length > 0 ? candles[candles.length - 1].close : selectedPairInfo?.price || 0;
   const priceChangePct =
@@ -586,16 +655,71 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
             </div>
           </div>
 
+          {/* History Range Selector (100 | 500 | 1000 | 1M | 3M | 1Y) & Show Signals Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#090D16] border border-white/[0.08] overflow-x-auto">
+              {CHART_HISTORY_RANGES.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setHistoryRange(r.id)}
+                  className={`px-2 py-1 rounded-md text-[10.5px] font-mono font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    historyRange === r.id
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {candles.length > 0 && (
+                <span className="hidden sm:inline text-[10px] font-mono text-slate-500 tabular-nums">
+                  {candles.length.toLocaleString()} bars{rangeCapped ? ' (max)' : ''}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSignals((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10.5px] font-mono font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                  showSignals
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-[#090D16] border-white/[0.1] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {showSignals ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                <span>Show Signals: {showSignals ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
+          </div>
+
+          {isOrderflowApprox && (
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/[0.08] border border-amber-500/25 text-[10.5px] text-amber-200/90">
+              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                Historical orderflow/footprint tick data is not served over long ranges — showing OHLCV candle-based approximation.
+              </span>
+            </div>
+          )}
+
           {/* Interactive Candlestick Chart Canvas */}
-          <IndicatorDetailChartCanvas
-            symbol={symbol}
-            timeframe={timeframe}
-            candles={candles}
-            chartData={chartData}
-            loading={loadingCandles}
-            errorMsg={candleError}
-            onRetry={() => setReloadNonce((n) => n + 1)}
-          />
+          <div ref={chartContainerRef}>
+            <IndicatorDetailChartCanvas
+              symbol={symbol}
+              timeframe={timeframe}
+              candles={candles}
+              chartData={chartData}
+              loading={loadingCandles}
+              errorMsg={candleError}
+              onRetry={() => setReloadNonce((n) => n + 1)}
+              showSignals={showSignals}
+              markerOutcomes={markerOutcomes}
+              focusCandleIndex={focusCandleIndex}
+              focusNonce={focusNonce}
+            />
+          </div>
         </div>
       </div>
 
@@ -811,7 +935,7 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
               disabled={candles.length < 15}
               className="w-full py-2.5 px-4 rounded-xl bg-[#182235] hover:bg-[#202D45] border border-white/[0.1] text-white text-xs sm:text-sm font-bold transition-colors cursor-pointer disabled:opacity-50"
             >
-              Quick 100-Candle Backtest
+              Run {historyRange} Range Backtest ({candles.length.toLocaleString()} Bars)
             </button>
             <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-[11px] font-mono tabular-nums text-slate-400">
               <span>
@@ -916,13 +1040,15 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
 
       {activeSubTab === 'backtest' && (
         <div className="space-y-3.5">
-          {/* Quick 100-Candle Backtest Runner & Full Results */}
+          {/* Range-Matched Backtest Runner & Full Interactive Trade History */}
           <div className="rounded-2xl bg-[#101827]/85 backdrop-blur-md border border-white/[0.08] p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-0.5">
-                <h3 className="text-sm font-bold text-white">Quick 100-Candle Backtest</h3>
+                <h3 className="text-sm font-bold text-white">
+                  {historyRange} Range Backtest ({candles.length.toLocaleString()} Bars)
+                </h3>
                 <p className="text-xs text-slate-400">
-                  Simulates {indTitle} entries on the last 100 {formatPairDisplay(symbol)} ({timeframe.toUpperCase()}) candles.
+                  Simulates {indTitle} signals across {formatPairDisplay(symbol)} ({timeframe.toUpperCase()}). Tap any trade row to jump the chart to that candle.
                 </p>
               </div>
               <button
@@ -932,13 +1058,22 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5" />
-                <span>Run 100-Candle Backtest</span>
+                <span>Refresh Backtest</span>
               </button>
             </div>
 
             {previewBacktest && (
               <div className="space-y-3 pt-3 border-t border-white/[0.07]">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono tabular-nums">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 font-mono tabular-nums">
+                  <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
+                    <div className="text-[10px] text-slate-400">TOTAL SIGNALS</div>
+                    <div className="text-base font-extrabold text-white mt-0.5">
+                      {previewBacktest.totalTrades}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {previewBacktest.wins}W / {previewBacktest.losses}L
+                    </div>
+                  </div>
                   <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
                     <div className="text-[10px] text-slate-400">WIN RATE</div>
                     <div className="text-base font-extrabold text-emerald-400 mt-0.5">
@@ -947,7 +1082,7 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
                         : '--'}
                     </div>
                     <div className="text-[10px] text-slate-500">
-                      {previewBacktest.wins}W / {previewBacktest.losses}L
+                      {previewBacktest.wins} Wins / {previewBacktest.losses} Losses
                     </div>
                   </div>
                   <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
@@ -963,60 +1098,98 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
                     <div className="text-[10px] text-slate-500">Net of 0.08% fees</div>
                   </div>
                   <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
-                    <div className="text-[10px] text-slate-400">MAX DRAWDOWN</div>
-                    <div className="text-base font-extrabold text-rose-400 mt-0.5">
-                      -{previewBacktest.maxDrawdownPct.toFixed(2)}%
-                    </div>
-                    <div className="text-[10px] text-slate-500">
-                      {previewBacktest.candlesTested} bars
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
                     <div className="text-[10px] text-slate-400">PROFIT FACTOR</div>
                     <div className="text-base font-extrabold text-amber-400 mt-0.5">
                       {previewBacktest.profitFactor.toFixed(2)}
                     </div>
                     <div className="text-[10px] text-slate-500">1.8R Target / 1.35 ATR</div>
                   </div>
+                  <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
+                    <div className="text-[10px] text-slate-400">MAX DRAWDOWN</div>
+                    <div className="text-base font-extrabold text-rose-400 mt-0.5">
+                      -{previewBacktest.maxDrawdownPct.toFixed(2)}%
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {previewBacktest.candlesTested.toLocaleString()} bars
+                    </div>
+                  </div>
                 </div>
 
-                {previewBacktest.trades.length > 0 && (
-                  <div className="overflow-x-auto">
+                {previewBacktest.trades.length > 0 ? (
+                  <div className="max-h-72 overflow-y-auto overflow-x-auto rounded-xl border border-white/[0.06] bg-[#0A0F1A]/70">
                     <table className="w-full text-left font-mono text-[11px] tabular-nums">
-                      <thead className="text-slate-500 border-b border-white/[0.07]">
+                      <thead className="sticky top-0 bg-[#0D1320] text-slate-500 border-b border-white/[0.07] z-10">
                         <tr>
-                          <th className="py-2 pr-3 font-semibold">Side</th>
-                          <th className="py-2 pr-3 font-semibold">Entry</th>
-                          <th className="py-2 pr-3 font-semibold">Exit</th>
-                          <th className="py-2 pr-3 font-semibold">Result</th>
-                          <th className="py-2 text-right font-semibold">PnL</th>
+                          <th className="py-2 pl-3 pr-2 font-semibold">Timestamp</th>
+                          <th className="py-2 px-2 font-semibold">Direction</th>
+                          <th className="py-2 px-2 font-semibold">Entry</th>
+                          <th className="py-2 px-2 font-semibold">Outcome</th>
+                          <th className="py-2 pl-2 pr-3 text-right font-semibold">Return</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/[0.05]">
-                        {previewBacktest.trades.slice(0, 6).map((t, idx) => (
-                          <tr key={`${t.entryIndex}_${idx}`} className="text-slate-300">
-                            <td
-                              className={`py-2 pr-3 font-bold ${
-                                t.direction === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
+                        {previewBacktest.trades.map((t, idx) => {
+                          const isWin = t.pnlPct > 0;
+                          const isFocused = focusCandleIndex === t.entryIndex;
+                          const dt = new Date(t.entryTime);
+                          const tsLabel = dt.toLocaleString('en-GB', {
+                            month: 'short',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          });
+                          return (
+                            <tr
+                              key={`${t.entryIndex}_${idx}`}
+                              onClick={() => handleJumpToTradeCandle(t.entryIndex)}
+                              className={`cursor-pointer transition-colors ${
+                                isFocused
+                                  ? 'bg-amber-500/15 text-white'
+                                  : 'text-slate-300 hover:bg-white/[0.05]'
                               }`}
+                              title="Tap to jump chart to this signal candle"
                             >
-                              {t.direction}
-                            </td>
-                            <td className="py-2 pr-3">${formatSignalPrice(t.entryPrice)}</td>
-                            <td className="py-2 pr-3">${formatSignalPrice(t.exitPrice)}</td>
-                            <td className="py-2 pr-3 text-slate-400">{t.outcome}</td>
-                            <td
-                              className={`py-2 text-right font-bold ${
-                                t.pnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                              }`}
-                            >
-                              {t.pnlPct >= 0 ? '+' : ''}
-                              {t.pnlPct.toFixed(2)}%
-                            </td>
-                          </tr>
-                        ))}
+                              <td className="py-2 pl-3 pr-2 text-slate-400 whitespace-nowrap">
+                                {tsLabel}
+                              </td>
+                              <td
+                                className={`py-2 px-2 font-bold whitespace-nowrap ${
+                                  t.direction === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {t.direction === 'LONG' ? '▲ BUY' : '▼ SELL'}
+                              </td>
+                              <td className="py-2 px-2 whitespace-nowrap">
+                                ${formatSignalPrice(t.entryPrice)}
+                              </td>
+                              <td className="py-2 px-2 whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                    isWin
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                      : 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                                  }`}
+                                >
+                                  {isWin ? 'WIN ✓' : 'LOSS ×'}
+                                </span>
+                              </td>
+                              <td
+                                className={`py-2 pl-2 pr-3 text-right font-bold whitespace-nowrap ${
+                                  isWin ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {t.pnlPct >= 0 ? '+' : ''}
+                                {t.pnlPct.toFixed(2)}%
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
+                  </div>
+                ) : (
+                  <div className="p-4 rounded-xl bg-[#0A0F1A] border border-white/[0.06] text-xs text-slate-400 text-center">
+                    No signals triggered in the selected {historyRange} range. Try a larger range or adjust parameters.
                   </div>
                 )}
               </div>

@@ -12,6 +12,10 @@ export interface IndicatorDetailChartCanvasProps {
   loading: boolean;
   errorMsg: string | null;
   onRetry?: () => void;
+  showSignals?: boolean;
+  markerOutcomes?: Record<number, 'WIN' | 'LOSS' | 'OPEN'>;
+  focusCandleIndex?: number | null;
+  focusNonce?: number;
 }
 
 function formatSubVal(val: number): string {
@@ -54,21 +58,91 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
   loading,
   errorMsg,
   onRetry,
+  showSignals = true,
+  markerOutcomes,
+  focusCandleIndex = null,
+  focusNonce = 0,
 }) => {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [highlightedFullIdx, setHighlightedFullIdx] = useState<number | null>(null);
   const hasSubChart = chartData.mode === 'subchart' && chartData.subSeries.length > 0;
   const targetHeight = hasSubChart ? 420 : 340;
   const [canvasSize, setCanvasSize] = useState({ width: 720, height: targetHeight });
 
-  const visibleCount = Math.min(90, candles.length);
-  const sliceOffset = Math.max(0, candles.length - visibleCount);
+  // Interactive Zoom & Pan viewport state (measured from right/latest edge)
+  const [zoomBars, setZoomBars] = useState<number>(90);
+  const [endOffset, setEndOffset] = useState<number>(0);
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startOffset: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startOffset: 0, moved: false });
+  const pinchRef = useRef<{ active: boolean; startDist: number; startZoom: number }>({
+    active: false,
+    startDist: 0,
+    startZoom: 90,
+  });
+
+  const maxZoom = Math.max(20, Math.min(350, candles.length || 90));
+  const minZoom = Math.min(20, Math.max(8, candles.length || 20));
+  const visibleCount = Math.max(minZoom, Math.min(maxZoom, Math.min(zoomBars, candles.length)));
+  const maxOffset = Math.max(0, candles.length - visibleCount);
+  const clampedEndOffset = Math.max(0, Math.min(maxOffset, endOffset));
+  const sliceOffset = Math.max(0, candles.length - clampedEndOffset - visibleCount);
 
   const visibleCandles = useMemo(
-    () => candles.slice(sliceOffset),
-    [candles, sliceOffset]
+    () => candles.slice(sliceOffset, sliceOffset + visibleCount),
+    [candles, sliceOffset, visibleCount]
   );
+
+  // Clamp endOffset when candle array length changes
+  useEffect(() => {
+    setEndOffset((prev) => Math.max(0, Math.min(Math.max(0, candles.length - visibleCount), prev)));
+  }, [candles.length, visibleCount]);
+
+  // Reset highlighted beam when symbol/timeframe/dataset resets
+  useEffect(() => {
+    setHighlightedFullIdx(null);
+  }, [symbol, timeframe]);
+
+  // Jump & center directly onto a requested historical signal candle
+  useEffect(() => {
+    if (focusCandleIndex === null || focusCandleIndex === undefined || candles.length === 0) return;
+    const clampedIdx = Math.max(0, Math.min(candles.length - 1, focusCandleIndex));
+    const targetZoom = Math.max(minZoom, Math.min(Math.min(zoomBars, 110), candles.length));
+    const desiredEndOffset = Math.round(candles.length - 1 - clampedIdx - targetZoom / 2);
+    const nextOffset = Math.max(0, Math.min(Math.max(0, candles.length - targetZoom), desiredEndOffset));
+    setZoomBars(targetZoom);
+    setEndOffset(nextOffset);
+    setHighlightedFullIdx(clampedIdx);
+    const nextSliceOffset = Math.max(0, candles.length - nextOffset - targetZoom);
+    setHoverIdx(Math.max(0, Math.min(targetZoom - 1, clampedIdx - nextSliceOffset)));
+    const timer = window.setTimeout(() => {
+      setHighlightedFullIdx((cur) => (cur === clampedIdx ? null : cur));
+    }, 5500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusCandleIndex, focusNonce]);
+
+  const applyZoomDelta = (deltaFactor: number, anchorRatio = 0.5) => {
+    if (candles.length < 10) return;
+    setZoomBars((prev) => {
+      const curVis = Math.max(minZoom, Math.min(maxZoom, prev));
+      const nextVis = Math.max(minZoom, Math.min(maxZoom, Math.round(curVis * deltaFactor)));
+      if (nextVis === curVis) return prev;
+      setEndOffset((curOff) => {
+        const curSlice = Math.max(0, candles.length - curOff - curVis);
+        const anchorFullIdx = curSlice + curVis * anchorRatio;
+        const nextSlice = Math.round(anchorFullIdx - nextVis * anchorRatio);
+        const nextOff = candles.length - nextSlice - nextVis;
+        return Math.max(0, Math.min(Math.max(0, candles.length - nextVis), nextOff));
+      });
+      return nextVis;
+    });
+  };
 
   useEffect(() => {
     const el = wrapperRef.current;
@@ -339,77 +413,140 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
       }
     }
 
-    // 7. Historical "▲ BUY ($...)" & "▼ SELL ($...)" Markers
-    const visibleMarkers = chartData.markers.filter((m) => {
-      const vi = m.index - sliceOffset;
-      return vi >= 0 && vi < visibleCandles.length;
-    });
+    // 7. Historical "BUY/B" & "SELL/S" Signal Markers with subtle WIN/LOSS badges
+    if (showSignals) {
+      const visibleMarkers = chartData.markers.filter((m) => {
+        const vi = m.index - sliceOffset;
+        return vi >= 0 && vi < visibleCandles.length;
+      });
 
-    // Pick latest BUY and latest SELL markers to get full TradingView pill callouts; earlier ones get clean arrows
-    let latestBuy: IndicatorTriggerMarker | null = null;
-    let latestSell: IndicatorTriggerMarker | null = null;
-    for (const m of visibleMarkers) {
-      if (m.direction === 'LONG') latestBuy = m;
-      else latestSell = m;
-    }
-
-    for (const m of visibleMarkers) {
-      const visIdx = m.index - sliceOffset;
-      const bar = visibleCandles[visIdx];
-      const cx = xAt(visIdx);
-      const isLong = m.direction === 'LONG';
-      const isFeatured = m === latestBuy || m === latestSell;
-
-      if (!isFeatured) {
-        const anchorY = isLong
-          ? Math.min(padTop + mainH - 6, yPrice(bar.low) + 9)
-          : Math.max(padTop + 8, yPrice(bar.high) - 9);
-        ctx.fillStyle = isLong ? '#10B981' : '#F43F5E';
-        ctx.beginPath();
-        if (isLong) {
-          ctx.moveTo(cx, anchorY - 5);
-          ctx.lineTo(cx - 4, anchorY + 2);
-          ctx.lineTo(cx + 4, anchorY + 2);
-        } else {
-          ctx.moveTo(cx, anchorY + 5);
-          ctx.lineTo(cx - 4, anchorY - 2);
-          ctx.lineTo(cx + 4, anchorY - 2);
-        }
-        ctx.closePath();
-        ctx.fill();
-        continue;
+      // Pick latest BUY and latest SELL markers to get full TradingView pill callouts; earlier ones get clean triangle + compact B/S pill + WIN/LOSS dot
+      let latestBuy: IndicatorTriggerMarker | null = null;
+      let latestSell: IndicatorTriggerMarker | null = null;
+      for (const m of visibleMarkers) {
+        if (m.direction === 'LONG') latestBuy = m;
+        else latestSell = m;
       }
 
-      // Featured TradingView-style Callout Pill: "▲ BUY ($45,210)" or "▼ SELL ($46,120)"
-      const pillText = `${isLong ? '▲ BUY' : '▼ SELL'} ($${formatSignalPrice(m.price)})`;
-      ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
-      const textW = ctx.measureText(pillText).width;
-      const pillW = textW + 14;
-      const pillH = 19;
-      const clampedX = Math.max(padLeft + 4, Math.min(padLeft + plotW - pillW - 4, cx - pillW / 2));
-      const pillY = isLong
-        ? Math.min(padTop + mainH - pillH - 2, yPrice(bar.low) + 10)
-        : Math.max(padTop + 4, yPrice(bar.high) - pillH - 10);
+      const compactBadges = stepX < 9.5;
+      const ultraDense = stepX < 4.5;
 
-      // Connector stem
-      ctx.strokeStyle = isLong ? 'rgba(16,185,129,0.65)' : 'rgba(244,63,94,0.65)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(cx, isLong ? yPrice(bar.low) + 2 : yPrice(bar.high) - 2);
-      ctx.lineTo(cx, isLong ? pillY : pillY + pillH);
-      ctx.stroke();
+      for (const m of visibleMarkers) {
+        const visIdx = m.index - sliceOffset;
+        const bar = visibleCandles[visIdx];
+        const cx = xAt(visIdx);
+        const isLong = m.direction === 'LONG';
+        const isFeatured = m === latestBuy || m === latestSell;
+        const outcome = markerOutcomes?.[m.index];
+        const isWin = outcome === 'WIN';
+        const isLoss = outcome === 'LOSS';
 
-      // Pill box
-      drawRoundedRect(ctx, clampedX, pillY, pillW, pillH, 5);
-      ctx.fillStyle = isLong ? 'rgba(6, 46, 36, 0.92)' : 'rgba(58, 12, 24, 0.92)';
-      ctx.fill();
-      ctx.strokeStyle = isLong ? 'rgba(16, 185, 129, 0.75)' : 'rgba(244, 63, 94, 0.75)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+        if (!isFeatured) {
+          const anchorY = isLong
+            ? Math.min(padTop + mainH - 12, yPrice(bar.low) + 8)
+            : Math.max(padTop + 12, yPrice(bar.high) - 8);
 
-      ctx.fillStyle = isLong ? '#6ee7b7' : '#fda4af';
-      ctx.textAlign = 'center';
-      ctx.fillText(pillText, clampedX + pillW / 2, pillY + 12.5);
+          // Upward green / downward red triangle
+          ctx.fillStyle = isLong ? '#10B981' : '#F43F5E';
+          ctx.beginPath();
+          if (isLong) {
+            ctx.moveTo(cx, anchorY - 5);
+            ctx.lineTo(cx - 4, anchorY + 2);
+            ctx.lineTo(cx + 4, anchorY + 2);
+          } else {
+            ctx.moveTo(cx, anchorY + 5);
+            ctx.lineTo(cx - 4, anchorY - 2);
+            ctx.lineTo(cx + 4, anchorY - 2);
+          }
+          ctx.closePath();
+          ctx.fill();
+
+          if (!ultraDense) {
+            const labelText = compactBadges ? (isLong ? 'B' : 'S') : isLong ? 'BUY' : 'SELL';
+            ctx.font = 'bold 8px "JetBrains Mono", monospace';
+            const tw = ctx.measureText(labelText).width;
+            const bw = tw + 7;
+            const bh = 12;
+            const bx = Math.max(padLeft + 2, Math.min(padLeft + plotW - bw - 2, cx - bw / 2));
+            const by = isLong
+              ? Math.min(padTop + mainH - bh - 1, anchorY + 4)
+              : Math.max(padTop + 2, anchorY - bh - 4);
+            drawRoundedRect(ctx, bx, by, bw, bh, 3);
+            ctx.fillStyle = isLong ? 'rgba(6, 78, 59, 0.88)' : 'rgba(136, 19, 55, 0.88)';
+            ctx.fill();
+            ctx.strokeStyle = isLong ? 'rgba(52, 211, 153, 0.65)' : 'rgba(251, 113, 133, 0.65)';
+            ctx.lineWidth = 0.75;
+            ctx.stroke();
+
+            ctx.fillStyle = isLong ? '#a7f3d0' : '#fecdd3';
+            ctx.textAlign = 'center';
+            ctx.fillText(labelText, bx + bw / 2, by + 8.7);
+
+            // Subtle WIN/LOSS outcome dot/checkmark on badge corner
+            if (isWin || isLoss) {
+              const dotX = bx + bw - 1;
+              const dotY = by + 1;
+              ctx.beginPath();
+              ctx.arc(dotX, dotY, 4.2, 0, Math.PI * 2);
+              ctx.fillStyle = isWin ? '#10B981' : '#F43F5E';
+              ctx.fill();
+              ctx.strokeStyle = '#0A0F1A';
+              ctx.lineWidth = 1;
+              ctx.stroke();
+
+              ctx.fillStyle = '#060A13';
+              ctx.font = 'bold 6.5px sans-serif';
+              ctx.textAlign = 'center';
+              ctx.fillText(isWin ? '✓' : '×', dotX, dotY + 2.3);
+            }
+          } else if (isWin || isLoss) {
+            const dotY = isLong ? anchorY + 7 : anchorY - 7;
+            ctx.beginPath();
+            ctx.arc(cx, Math.max(padTop + 3, Math.min(padTop + mainH - 3, dotY)), 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = isWin ? '#34d399' : '#fb7185';
+            ctx.fill();
+          }
+          continue;
+        }
+
+        // Featured TradingView-style Callout Pill: "▲ BUY ($45,210)" or "▼ SELL ($46,120)" + WIN/LOSS tag
+        const outcomeSuffix = isWin ? ' ✓' : isLoss ? ' ×' : '';
+        const pillText = `${isLong ? '▲ BUY' : '▼ SELL'} ($${formatSignalPrice(m.price)})${outcomeSuffix}`;
+        ctx.font = 'bold 9.5px "JetBrains Mono", monospace';
+        const textW = ctx.measureText(pillText).width;
+        const pillW = textW + 14;
+        const pillH = 19;
+        const clampedX = Math.max(padLeft + 4, Math.min(padLeft + plotW - pillW - 4, cx - pillW / 2));
+        const pillY = isLong
+          ? Math.min(padTop + mainH - pillH - 2, yPrice(bar.low) + 10)
+          : Math.max(padTop + 4, yPrice(bar.high) - pillH - 10);
+
+        // Connector stem
+        ctx.strokeStyle = isLong ? 'rgba(16,185,129,0.65)' : 'rgba(244,63,94,0.65)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx, isLong ? yPrice(bar.low) + 2 : yPrice(bar.high) - 2);
+        ctx.lineTo(cx, isLong ? pillY : pillY + pillH);
+        ctx.stroke();
+
+        // Pill box
+        drawRoundedRect(ctx, clampedX, pillY, pillW, pillH, 5);
+        ctx.fillStyle = isLong ? 'rgba(6, 46, 36, 0.94)' : 'rgba(58, 12, 24, 0.94)';
+        ctx.fill();
+        ctx.strokeStyle = isWin
+          ? 'rgba(52, 211, 153, 0.9)'
+          : isLoss
+          ? 'rgba(251, 113, 133, 0.9)'
+          : isLong
+          ? 'rgba(16, 185, 129, 0.75)'
+          : 'rgba(244, 63, 94, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = isLong ? '#6ee7b7' : '#fda4af';
+        ctx.textAlign = 'center';
+        ctx.fillText(pillText, clampedX + pillW / 2, pillY + 12.5);
+      }
     }
 
     // 8. Live Last Price Tag on Right Axis
@@ -580,10 +717,15 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
       }
     }
 
-    // 10. Time Axis
+    // 10. Time Axis (adapts cleanly for multi-day / 1M / 3M / 1Y spans)
     ctx.fillStyle = '#64748b';
     ctx.font = '9.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
+    const spanMs =
+      visibleCandles.length >= 2
+        ? visibleCandles[visibleCandles.length - 1].time - visibleCandles[0].time
+        : 0;
+    const isMultiDaySpan = spanMs > 36 * 60 * 60 * 1000 || timeframe === '4h' || timeframe === '1d';
     const ticks = 5;
     for (let t = 0; t < ticks; t++) {
       const idx = Math.min(
@@ -591,11 +733,30 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
         Math.floor((t / Math.max(1, ticks - 1)) * (visibleCandles.length - 1))
       );
       const d = new Date(visibleCandles[idx].time);
-      const label =
-        timeframe === '4h' || timeframe === '1d'
-          ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-          : d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+      const label = isMultiDaySpan
+        ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+        : d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
       ctx.fillText(label, xAt(idx), height - 6);
+    }
+
+    // 10b. Jumped-to Trade Highlight Beam (when tapping a row in Backtest & History)
+    if (highlightedFullIdx !== null) {
+      const hVis = highlightedFullIdx - sliceOffset;
+      if (hVis >= 0 && hVis < visibleCandles.length) {
+        const hx = xAt(hVis);
+        const bottomY = hasSubChart ? subTop + subHeight : volTop + volStripH;
+        ctx.save();
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.12)';
+        ctx.fillRect(hx - Math.max(4, stepX * 0.65), padTop, Math.max(8, stepX * 1.3), bottomY - padTop);
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(hx, padTop);
+        ctx.lineTo(hx, bottomY);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // 11. Synchronized Crosshair
@@ -617,7 +778,19 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
       ctx.stroke();
       ctx.restore();
     }
-  }, [visibleCandles, candles.length, sliceOffset, chartData, canvasSize, hoverIdx, hasSubChart, timeframe]);
+  }, [
+    visibleCandles,
+    candles.length,
+    sliceOffset,
+    chartData,
+    canvasSize,
+    hoverIdx,
+    hasSubChart,
+    timeframe,
+    showSignals,
+    markerOutcomes,
+    highlightedFullIdx,
+  ]);
 
   const activeVisIdx =
     hoverIdx !== null && visibleCandles[hoverIdx]
@@ -636,17 +809,135 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
     else setHoverIdx(null);
   };
 
+  const wheelStateRef = useRef({
+    candlesLen: candles.length,
+    visibleCount,
+    maxOffset,
+    applyZoomDelta,
+  });
+  wheelStateRef.current = {
+    candlesLen: candles.length,
+    visibleCount,
+    maxOffset,
+    applyZoomDelta,
+  };
+
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      const s = wheelStateRef.current;
+      if (s.candlesLen < 10) return;
+      if (e.cancelable) e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const plotW = Math.max(120, rect.width - 80);
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 8) / plotW));
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.15) {
+        const barsPerPx = s.visibleCount / plotW;
+        const panBars = Math.round(e.deltaX * barsPerPx);
+        if (panBars !== 0) {
+          setEndOffset((prev) => Math.max(0, Math.min(s.maxOffset, prev - panBars)));
+        }
+        return;
+      }
+      s.applyZoomDelta(e.deltaY > 0 ? 1.18 : 0.85, ratio);
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || candles.length < 10) return;
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startOffset: clampedEndOffset,
+      moved: false,
+    };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (dragRef.current.active && wrapperRef.current) {
+      const dx = e.clientX - dragRef.current.startX;
+      if (Math.abs(dx) > 3) dragRef.current.moved = true;
+      const rect = wrapperRef.current.getBoundingClientRect();
+      const plotW = Math.max(120, rect.width - 80);
+      const barsDelta = Math.round((dx / plotW) * visibleCount);
+      setEndOffset(Math.max(0, Math.min(maxOffset, dragRef.current.startOffset + barsDelta)));
+      return;
+    }
+    handlePointerAtX(e.clientX);
+  };
+
+  const endMouseDrag = () => {
+    dragRef.current.active = false;
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchRef.current = {
+        active: true,
+        startDist: Math.max(10, Math.hypot(dx, dy)),
+        startZoom: visibleCount,
+      };
+      dragRef.current.active = false;
+    } else if (e.touches.length === 1) {
+      dragRef.current = {
+        active: true,
+        startX: e.touches[0].clientX,
+        startOffset: clampedEndOffset,
+        moved: false,
+      };
+      pinchRef.current.active = false;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchRef.current.active) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.max(10, Math.hypot(dx, dy));
+      const scale = pinchRef.current.startDist / dist;
+      const nextZoom = Math.max(minZoom, Math.min(maxZoom, Math.round(pinchRef.current.startZoom * scale)));
+      setZoomBars(nextZoom);
+      return;
+    }
+    if (e.touches.length === 1 && dragRef.current.active && wrapperRef.current) {
+      const dx = e.touches[0].clientX - dragRef.current.startX;
+      if (Math.abs(dx) > 4) dragRef.current.moved = true;
+      if (dragRef.current.moved) {
+        const rect = wrapperRef.current.getBoundingClientRect();
+        const plotW = Math.max(120, rect.width - 80);
+        const barsDelta = Math.round((dx / plotW) * visibleCount);
+        setEndOffset(Math.max(0, Math.min(maxOffset, dragRef.current.startOffset + barsDelta)));
+      }
+      handlePointerAtX(e.touches[0].clientX);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    dragRef.current.active = false;
+    pinchRef.current.active = false;
+    setHoverIdx(null);
+  };
+
   return (
     <div
       ref={wrapperRef}
-      style={{ height: `${targetHeight}px` }}
+      style={{ height: `${targetHeight}px`, touchAction: 'pan-y' }}
       className="relative w-full rounded-xl bg-[#0A0F1A] border border-white/[0.07] overflow-hidden select-none"
-      onMouseMove={(e) => handlePointerAtX(e.clientX)}
-      onMouseLeave={() => setHoverIdx(null)}
-      onTouchMove={(e) => {
-        if (e.touches[0]) handlePointerAtX(e.touches[0].clientX);
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onMouseUp={endMouseDrag}
+      onMouseLeave={() => {
+        endMouseDrag();
+        setHoverIdx(null);
       }}
-      onTouchEnd={() => setHoverIdx(null)}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
     >
       {/* Top OHLCV & Live Series Readout */}
       {activeBar && !loading && !errorMsg && (
@@ -711,8 +1002,49 @@ export const IndicatorDetailChartCanvas: React.FC<IndicatorDetailChartCanvasProp
       ) : (
         <canvas
           ref={canvasRef}
-          className="absolute inset-0 block w-full h-full cursor-crosshair"
+          className="absolute inset-0 block w-full h-full cursor-grab active:cursor-grabbing"
         />
+      )}
+
+      {/* Subtle Floating Zoom / Jump-to-Live Controls */}
+      {!loading && !errorMsg && visibleCandles.length >= 10 && (
+        <div
+          className="absolute right-[78px] top-1.5 z-10 inline-flex items-center gap-1 bg-[#0D1320]/85 backdrop-blur-md border border-white/[0.1] rounded-lg px-1 py-0.5 text-[10px] font-mono text-slate-300"
+          onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => applyZoomDelta(0.75)}
+            className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/[0.1] text-slate-200 cursor-pointer"
+            title="Zoom in"
+            aria-label="Zoom in"
+          >
+            +
+          </button>
+          <button
+            type="button"
+            onClick={() => applyZoomDelta(1.33)}
+            className="w-5 h-5 flex items-center justify-center rounded hover:bg-white/[0.1] text-slate-200 cursor-pointer"
+            title="Zoom out"
+            aria-label="Zoom out"
+          >
+            −
+          </button>
+          {clampedEndOffset > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setEndOffset(0);
+                setHighlightedFullIdx(null);
+              }}
+              className="px-1.5 h-5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold cursor-pointer"
+              title="Jump back to latest live candle"
+            >
+              Live
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
