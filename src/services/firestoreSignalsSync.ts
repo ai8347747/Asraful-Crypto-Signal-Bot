@@ -340,6 +340,19 @@ export function mapFirestoreDocToSignal(
     timeStopTriggered: Boolean(data.timeStopTriggered),
     timeStopAlertAt: parseFirestoreEpochMs(data.timeStopAlertAt) ?? undefined,
     earlyExitReason: typeof data.earlyExitReason === 'string' ? data.earlyExitReason : undefined,
+    telegramMessageId:
+      typeof data.telegramMessageId === 'number' && Number.isInteger(data.telegramMessageId) && data.telegramMessageId > 0
+        ? data.telegramMessageId
+        : undefined,
+    messageId:
+      typeof data.telegramMessageId === 'number' && Number.isInteger(data.telegramMessageId) && data.telegramMessageId > 0
+        ? data.telegramMessageId
+        : undefined,
+    newAlertSent: Boolean(data.newAlertSent),
+    tp1AlertSent: Boolean(data.tp1AlertSent),
+    tp2AlertSent: Boolean(data.tp2AlertSent),
+    beAlertSent: Boolean(data.beAlertSent),
+    slAlertSent: Boolean(data.slAlertSent),
   };
 
   const hydrated = normalizeSignalRecord(rawRecord);
@@ -706,6 +719,24 @@ function computeSanitizedOutcomeFields(
     const reason = (signal.earlyExitReason || (existingData?.earlyExitReason as string | undefined) || '').trim();
     if (reason) out.earlyExitReason = reason.slice(0, 160);
   }
+  const resolvedTgMsgId =
+    (typeof signal.telegramMessageId === 'number' && Number.isInteger(signal.telegramMessageId) && signal.telegramMessageId > 0
+      ? signal.telegramMessageId
+      : undefined) ??
+    (typeof signal.messageId === 'number' && Number.isInteger(signal.messageId) && signal.messageId > 0
+      ? signal.messageId
+      : undefined) ??
+    (typeof existingData?.telegramMessageId === 'number' && Number.isInteger(existingData.telegramMessageId) && existingData.telegramMessageId > 0
+      ? existingData.telegramMessageId
+      : undefined);
+  if (resolvedTgMsgId !== undefined) {
+    out.telegramMessageId = resolvedTgMsgId;
+  }
+  if (signal.newAlertSent || existingData?.newAlertSent) out.newAlertSent = true;
+  if (signal.tp1AlertSent || existingData?.tp1AlertSent) out.tp1AlertSent = true;
+  if (signal.tp2AlertSent || existingData?.tp2AlertSent) out.tp2AlertSent = true;
+  if (signal.beAlertSent || existingData?.beAlertSent) out.beAlertSent = true;
+  if (signal.slAlertSent || existingData?.slAlertSent) out.slAlertSent = true;
 
   return out;
 }

@@ -120,6 +120,11 @@ import {
   checkBroadcastCooldown,
   getSignalCooldownKey,
 } from './utils/telegramNotifier';
+import {
+  extractUrlDeepLinkParams,
+  formatDisplaySignalId,
+  matchesDeepLinkSignalId,
+} from './utils/telegramDeepLink';
 import { runLiveMultiCoinScan, fetchLiveKlinesForPair, TRACKED_SCAN_PAIRS } from './utils/liveMultiCoinScanner';
 import {
   calculateVipSignalPackage,
@@ -617,6 +622,10 @@ export default function App() {
   const [signalSubFilter, setSignalSubFilter] = useState<'all' | 'qualified' | 'long' | 'short' | 'rejected' | 'active' | 'completed' | 'tphit' | 'slhit' | 'expired'>('all');
   const [signalSearch, setSignalSearch] = useState<string>('');
   const [selectedSignalDetail, setSelectedSignalDetail] = useState<CentralSignalRecord | null>(null);
+  const [highlightedSignalId, setHighlightedSignalId] = useState<string | null>(null);
+  const [deepLinkChartSignalId, setDeepLinkChartSignalId] = useState<string | null>(null);
+  const [deepLinkToast, setDeepLinkToast] = useState<string | null>(null);
+  const pendingDeepLinkRef = useRef<{ tab: string | null; signalId: string | null; startedAt: number } | null>(null);
   const [slPostMortemSignalId, setSlPostMortemSignalId] = useState<string | null>(null);
   const [tpPostMortemSignalId, setTpPostMortemSignalId] = useState<string | null>(null);
   const [signalCenterAlert, setSignalCenterAlert] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
@@ -1417,6 +1426,13 @@ export default function App() {
                       cloudSig.maxFavorableExcursionPct ?? 0,
                       existing.maxFavorableExcursionPct ?? 0
                     ) || undefined,
+                  telegramMessageId: cloudSig.telegramMessageId ?? existing.telegramMessageId,
+                  messageId: cloudSig.messageId ?? cloudSig.telegramMessageId ?? existing.messageId,
+                  newAlertSent: Boolean(cloudSig.newAlertSent || existing.newAlertSent),
+                  tp1AlertSent: Boolean(cloudSig.tp1AlertSent || existing.tp1AlertSent),
+                  tp2AlertSent: Boolean(cloudSig.tp2AlertSent || existing.tp2AlertSent),
+                  beAlertSent: Boolean(cloudSig.beAlertSent || existing.beAlertSent),
+                  slAlertSent: Boolean(cloudSig.slAlertSent || existing.slAlertSent),
                   sizing: existing.sizing ?? cloudSig.sizing,
                   telemetry: existing.telemetry ?? cloudSig.telemetry,
                 }
@@ -1498,6 +1514,131 @@ export default function App() {
     );
     return unsubscribe;
   }, [firebaseAuthReady, firebaseEmailVerified, firebaseUserEmail, applyCloudSignalsSnapshot]);
+
+  // 1b. Clickable Telegram Deep-Link Handling (?tab=signals|portfolio&signalId=...)
+  // Handles both initial page load and browser URL changes (popstate).
+  useEffect(() => {
+    const consumeLocationParams = () => {
+      const { tab, signalId } = extractUrlDeepLinkParams(window.location.search);
+      if (!tab && !signalId) return;
+
+      if (tab && !signalId) {
+        if (tab === 'signals' || tab === 'signal-center') setActiveTab('signal-center');
+        else if (tab === 'portfolio' || tab === 'portfolio-overview') {
+          setPortfolioFilter('all');
+          setActiveTab('portfolio-overview');
+        } else if (tab === 'history') setActiveTab('history');
+        else if (tab === 'analytics' || tab === 'technical-analysis') setActiveTab('technical-analysis');
+        else if (tab === 'dashboard' || tab === 'home') setActiveTab('dashboard');
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+        return;
+      }
+
+      if (signalId) {
+        pendingDeepLinkRef.current = { tab, signalId, startedAt: Date.now() };
+        if (tab === 'portfolio' || tab === 'portfolio-overview') {
+          setPortfolioFilter('all');
+          setActiveTab('portfolio-overview');
+        } else {
+          setSignalSearch('');
+          setSignalSubFilter('all');
+          setActiveTab('signal-center');
+        }
+      }
+    };
+
+    consumeLocationParams();
+    window.addEventListener('popstate', consumeLocationParams);
+    return () => window.removeEventListener('popstate', consumeLocationParams);
+  }, [setActiveTab]);
+
+  useEffect(() => {
+    const pending = pendingDeepLinkRef.current;
+    if (!pending || !pending.signalId) return;
+
+    const matched = signalCenterRecords.find((sig) =>
+      matchesDeepLinkSignalId(sig.id, pending.signalId!)
+    );
+
+    if (matched) {
+      pendingDeepLinkRef.current = null;
+      const isClosedOrCompleted =
+        matched.signalStatus === 'SL HIT' ||
+        matched.signalStatus === 'COMPLETED' ||
+        matched.signalStatus === 'EXPIRED';
+      const wantsPortfolio =
+        pending.tab === 'portfolio' || pending.tab === 'portfolio-overview' || isClosedOrCompleted;
+
+      if (wantsPortfolio) {
+        setPortfolioFilter('all');
+        setActiveTab('portfolio-overview');
+        setDeepLinkChartSignalId(matched.id);
+      } else {
+        setSignalSearch('');
+        setSignalSubFilter('all');
+        setActiveTab('signal-center');
+      }
+
+      setHighlightedSignalId(matched.id);
+      setSelectedSignalDetail(matched);
+
+      // Clean URL once resolved so refreshes don't re-open the modal unexpectedly
+      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+
+      // Smooth-scroll to the matching card once rendered
+      let attempts = 0;
+      const tryScroll = () => {
+        attempts += 1;
+        const escapedId =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(matched.id)
+            : matched.id.replace(/["\\]/g, '\\$&');
+        const el = document.querySelector(`[data-signal-id="${escapedId}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+        if (attempts < 8) {
+          window.setTimeout(tryScroll, 120);
+        }
+      };
+      window.requestAnimationFrame(tryScroll);
+
+      const clearTimer = window.setTimeout(() => {
+        setHighlightedSignalId((cur) => (cur === matched.id ? null : cur));
+      }, 4500);
+      return () => window.clearTimeout(clearTimer);
+    }
+
+    const timedOut = Date.now() - pending.startedAt > 5000;
+    const syncFinished = firestoreSyncStatus === 'synced' || firestoreSyncStatus === 'error';
+    if (syncFinished || timedOut) {
+      const missingId = pending.signalId;
+      pendingDeepLinkRef.current = null;
+      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      const toastMsg = `Signal ${formatDisplaySignalId(missingId)} was not found or has expired.`;
+      setDeepLinkToast(toastMsg);
+      setSignalCenterAlert({ type: 'info', message: toastMsg });
+      window.setTimeout(() => {
+        setDeepLinkToast((cur) => (cur === toastMsg ? null : cur));
+      }, 5000);
+    } else {
+      const retryTimer = window.setTimeout(() => {
+        const id = pendingDeepLinkRef.current?.signalId;
+        if (id && id === pending.signalId) {
+          pendingDeepLinkRef.current = null;
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          const toastMsg = `Signal ${formatDisplaySignalId(id)} was not found or has expired.`;
+          setDeepLinkToast(toastMsg);
+          setSignalCenterAlert({ type: 'info', message: toastMsg });
+          window.setTimeout(() => {
+            setDeepLinkToast((cur) => (cur === toastMsg ? null : cur));
+          }, 5000);
+        }
+      }, 5500);
+      return () => window.clearTimeout(retryTimer);
+    }
+  }, [signalCenterRecords, firestoreSyncStatus, setActiveTab]);
 
   // 2. Direct real-time `onSnapshot` subscription to shared global Firestore `/global_portfolio/summary`
   // Ensures Portfolio Summary, Total Coins, 10%+ ROI, and Loss Coins stay 100% identical across Web Preview, Published Web App, and Android APK.
@@ -1860,6 +2001,8 @@ export default function App() {
           ...sendingSignal,
           telegramStatus: 'SENT',
           messageId: dispatchRes.messageId,
+          telegramMessageId: dispatchRes.messageId,
+          newAlertSent: true,
           telegramError: undefined,
         });
         upsertSignalCenterRecord(sentSignal);
@@ -5233,6 +5376,24 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#090D16] bg-[radial-gradient(ellipse_at_top,rgba(16,185,129,0.06),transparent_55%)] text-slate-100 font-sans flex flex-col selection:bg-emerald-500/30 selection:text-emerald-200 pb-20">
+      {deepLinkToast && (
+        <div className="fixed top-20 right-4 left-4 sm:left-auto z-[110] sm:max-w-md shadow-2xl">
+          <div className="p-3.5 rounded-2xl border border-cyan-500/60 bg-cyan-950/95 text-cyan-100 text-xs font-mono flex items-center justify-between gap-3 backdrop-blur-md">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 text-cyan-300" />
+              <span className="break-words">{deepLinkToast}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDeepLinkToast(null)}
+              className="text-slate-300 hover:text-white px-2 py-0.5 rounded bg-black/30 shrink-0"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {signalCenterAlert && activeTab !== 'signal-center' && (
         <div className="fixed bottom-20 right-4 left-4 sm:left-auto z-[100] sm:max-w-md shadow-2xl">
           <div className={`p-3.5 rounded-2xl border text-xs font-mono flex items-center justify-between gap-3 backdrop-blur-md ${
@@ -7655,6 +7816,8 @@ export default function App() {
             onOpenSlFailureAnalysis={handleOpenSlFailureAnalysis}
             onOpenTpWinAnalysis={handleOpenTpWinAnalysis}
             getRelativeTime={getRelativeTime}
+            highlightedSignalId={highlightedSignalId}
+            autoOpenChartSignalId={deepLinkChartSignalId}
           />
         </main>
       ) : activeTab === 'asset-allocation' ? (
@@ -9337,6 +9500,7 @@ export default function App() {
                   key={sig.id}
                   signal={sig}
                   isLatest={index === 0}
+                  isHighlighted={highlightedSignalId === sig.id}
                   orderflowAlert={activeOrderflowAlerts[sig.id]}
                   onSelect={(selected) => setSelectedSignalDetail(selected)}
                   onResendTelegram={(target) => {
@@ -10729,8 +10893,11 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
           <div className="bg-[#151A23] border border-emerald-500/40 rounded-2xl max-w-2xl w-full p-6 space-y-5 font-mono text-xs shadow-2xl relative max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 flex-wrap">
                 <h3 className="text-lg font-extrabold text-white">{selectedSignalDetail.symbol.replace(/USDT$/, '/USDT')} — VIP Quant Dossier</h3>
+                <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-bold text-cyan-300">
+                  {formatDisplaySignalId(selectedSignalDetail.id)}
+                </span>
                 <span className={`px-2.5 py-1 rounded text-xs font-bold ${
                   selectedSignalDetail.direction === 'LONG' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
                 }`}>

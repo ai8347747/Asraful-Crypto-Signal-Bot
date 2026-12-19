@@ -62,6 +62,7 @@ service cloud.firestore {
           'roiPct', 'peakRoiPct', 'maxFavorableExcursionPct',
           'slDistancePct', 'tp1RoiPct', 'riskRewardRatio',
           'signalTier', 'signalStatus', 'telegramStatus', 'source', 'smcReason',
+          'telegramMessageId', 'newAlertSent', 'tp1AlertSent', 'tp2AlertSent', 'beAlertSent', 'slAlertSent',
           'formattedDhakaTime', 'ownerId', 'sharedFeed', 'slTrailedToBreakeven',
           'timeStopTriggered', 'timeStopAlertAt', 'earlyExitReason',
           'createdAtMs', 'createdAt', 'updatedAt'
@@ -96,6 +97,12 @@ service cloud.firestore {
         && (!('signalTier' in data) || (data.signalTier is string && data.signalTier in ['SNIPER', 'HIGH_PROBABILITY']))
         && data.signalStatus is string && data.signalStatus in ['GENERATED', 'QUALIFIED', 'REJECTED', 'ACTIVE', 'COMPLETED', 'TP HIT', 'SL HIT', 'EXPIRED']
         && (!('telegramStatus' in data) || (data.telegramStatus is string && data.telegramStatus in ['SENDING', 'SENT', 'FAILED', 'PENDING', 'REJECTED']))
+        && (!('telegramMessageId' in data) || (data.telegramMessageId is number && data.telegramMessageId > 0))
+        && (!('newAlertSent' in data) || data.newAlertSent is bool)
+        && (!('tp1AlertSent' in data) || data.tp1AlertSent is bool)
+        && (!('tp2AlertSent' in data) || data.tp2AlertSent is bool)
+        && (!('beAlertSent' in data) || data.beAlertSent is bool)
+        && (!('slAlertSent' in data) || data.slAlertSent is bool)
         && (!('source' in data) || (data.source is string && data.source in ['LIVE_SCANNER', 'AUTO_SCANNER', 'CLOUD_SCANNER', 'TEST_SIGNAL']))
         && (!('smcReason' in data) || (data.smcReason is string && data.smcReason.size() <= 256))
         && (!('formattedDhakaTime' in data) || (data.formattedDhakaTime is string && data.formattedDhakaTime.size() <= 96))
@@ -236,6 +243,7 @@ service cloud.firestore {
             'tpLevelsHit', 'tp1HitAt', 'slHitAt', 'slHitPrice', 'slHitReasonSummary',
             'roiPct', 'peakRoiPct', 'maxFavorableExcursionPct',
             'timeStopTriggered', 'timeStopAlertAt', 'earlyExitReason',
+            'telegramMessageId', 'newAlertSent', 'tp1AlertSent', 'tp2AlertSent', 'beAlertSent', 'slAlertSent',
             'updatedAt'
           ])
         );

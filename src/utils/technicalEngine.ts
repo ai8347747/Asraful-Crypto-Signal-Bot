@@ -24,6 +24,176 @@ export interface TechnicalCandle {
 
 export type TechnicalDirection = 'LONG' | 'SHORT' | 'WAIT';
 export type SignalTier = 'SNIPER' | 'HIGH_PROBABILITY';
+export type EmaRibbonAlignment = 'BULLISH' | 'BEARISH' | 'NEUTRAL_TANGLED' | 'MIXED';
+export type EmaRibbonGuardFlag =
+  | 'NONE'
+  | 'EMA20_STRETCHED_WAIT_PULLBACK'
+  | 'ZSCORE_ANTI_CHASE_BLOCKED'
+  | 'NEUTRAL_TANGLED'
+  | 'LOW_ADX_BLOCKED';
+
+export interface EmaRibbonGuardInput {
+  close: number;
+  ema9?: number;
+  ema20: number;
+  ema21?: number;
+  ema50: number;
+  ema200: number;
+  emaCrossBull?: boolean;
+  emaCrossBear?: boolean;
+  sma20: number;
+  stdDev20: number;
+  adx14: number;
+  direction?: TechnicalDirection;
+}
+
+export interface EmaRibbonGuardResult {
+  alignment: EmaRibbonAlignment;
+  isAllowed: boolean;
+  flag: EmaRibbonGuardFlag;
+  flags: EmaRibbonGuardFlag[];
+  ema20StretchPct: number;
+  ribbonGapPct: number;
+  zScore: number;
+  isTangled: boolean;
+  stretchBlocked: boolean;
+  zScoreBlocked: boolean;
+  lowAdxBlocked: boolean;
+  reason: string;
+}
+
+export const EMA_RIBBON_MAX_STRETCH_PCT = 1.2;
+export const EMA_RIBBON_MAX_ZSCORE = 1.5;
+export const EMA_RIBBON_MIN_GAP_PCT = 0.15;
+export const EMA_RIBBON_MIN_ADX = 22;
+
+export function calcSmaAndStdDev(closes: number[], period = 20): { sma: number; stdDev: number } {
+  if (!closes || closes.length === 0) return { sma: 0, stdDev: 0 };
+  const slice = closes.slice(-Math.max(1, period));
+  const len = slice.length;
+  const sma = slice.reduce((acc, v) => acc + v, 0) / len;
+  const variance = slice.reduce((acc, v) => acc + (v - sma) ** 2, 0) / len;
+  return { sma, stdDev: Math.sqrt(Math.max(0, variance)) };
+}
+
+export function evaluateEmaRibbonGuard(input: EmaRibbonGuardInput): EmaRibbonGuardResult {
+  const {
+    close,
+    ema9,
+    ema20,
+    ema21,
+    ema50,
+    ema200,
+    emaCrossBull = false,
+    emaCrossBear = false,
+    sma20,
+    stdDev20,
+    adx14,
+    direction,
+  } = input;
+
+  const ema20StretchPct = ema20 > 0 ? (Math.abs(close - ema20) / ema20) * 100 : 0;
+  const ribbonGapPct = ema50 > 0 ? (Math.abs(ema20 - ema50) / ema50) * 100 : 0;
+  const zScore = stdDev20 > 0 ? (close - sma20) / stdDev20 : 0;
+
+  const isTangled = ribbonGapPct < EMA_RIBBON_MIN_GAP_PCT;
+  const rawBull =
+    (close > ema20 && ema20 > ema50 && ema50 > ema200) ||
+    (emaCrossBull && close > ema20 && (ema9 ?? ema20) > (ema21 ?? ema50));
+  const rawBear =
+    (close < ema20 && ema20 < ema50 && ema50 < ema200) ||
+    (emaCrossBear && close < ema20 && (ema9 ?? ema20) < (ema21 ?? ema50));
+
+  const alignment: EmaRibbonAlignment = isTangled
+    ? 'NEUTRAL_TANGLED'
+    : rawBull
+    ? 'BULLISH'
+    : rawBear
+    ? 'BEARISH'
+    : 'MIXED';
+
+  const effectiveDir: TechnicalDirection =
+    direction && direction !== 'WAIT'
+      ? direction
+      : rawBull
+      ? 'LONG'
+      : rawBear
+      ? 'SHORT'
+      : 'WAIT';
+
+  const dirStretchBlocked =
+    (effectiveDir === 'LONG' && close > ema20 && ema20StretchPct > EMA_RIBBON_MAX_STRETCH_PCT) ||
+    (effectiveDir === 'SHORT' && close < ema20 && ema20StretchPct > EMA_RIBBON_MAX_STRETCH_PCT);
+  const anyStretchExceeded = ema20StretchPct > EMA_RIBBON_MAX_STRETCH_PCT;
+  const stretchBlocked = dirStretchBlocked || anyStretchExceeded;
+
+  const dirZScoreBlocked =
+    (effectiveDir === 'LONG' && zScore > EMA_RIBBON_MAX_ZSCORE) ||
+    (effectiveDir === 'SHORT' && zScore < -EMA_RIBBON_MAX_ZSCORE);
+  const anyZScoreExceeded = Math.abs(zScore) > EMA_RIBBON_MAX_ZSCORE;
+  const zScoreBlocked = dirZScoreBlocked || anyZScoreExceeded;
+
+  const lowAdxBlocked = adx14 < EMA_RIBBON_MIN_ADX;
+
+  const flags: EmaRibbonGuardFlag[] = [];
+  if (dirStretchBlocked) flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
+  if (dirZScoreBlocked) flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
+  if (isTangled) flags.push('NEUTRAL_TANGLED');
+  if (anyStretchExceeded && !flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
+    flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
+  }
+  if (anyZScoreExceeded && !flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {
+    flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
+  }
+  if (lowAdxBlocked) flags.push('LOW_ADX_BLOCKED');
+
+  const flag: EmaRibbonGuardFlag = flags.length > 0 ? flags[0] : 'NONE';
+  const dirAligned =
+    effectiveDir === 'LONG' ? rawBull : effectiveDir === 'SHORT' ? rawBear : false;
+  const isAllowed =
+    dirAligned && !isTangled && !stretchBlocked && !zScoreBlocked && !lowAdxBlocked;
+
+  const reasons: string[] = [];
+  if (flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
+    reasons.push(
+      `EMA20_STRETCHED_WAIT_PULLBACK (${ema20StretchPct.toFixed(2)}% > ${EMA_RIBBON_MAX_STRETCH_PCT}%)`
+    );
+  }
+  if (flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {
+    reasons.push(
+      `ZSCORE_ANTI_CHASE_BLOCKED (Z=${zScore >= 0 ? '+' : ''}${zScore.toFixed(2)}σ beyond ±${EMA_RIBBON_MAX_ZSCORE}σ)`
+    );
+  }
+  if (isTangled) {
+    reasons.push(
+      `NEUTRAL_TANGLED (gap ${ribbonGapPct.toFixed(2)}% < ${EMA_RIBBON_MIN_GAP_PCT}%)`
+    );
+  }
+  if (lowAdxBlocked) {
+    reasons.push(`ADX ${adx14.toFixed(1)} < ${EMA_RIBBON_MIN_ADX}`);
+  }
+  const reason =
+    reasons.length > 0
+      ? reasons.join(' • ')
+      : isAllowed
+      ? `Ribbon ${alignment} confirmed (stretch ${ema20StretchPct.toFixed(2)}%, Z=${zScore >= 0 ? '+' : ''}${zScore.toFixed(2)}σ, gap ${ribbonGapPct.toFixed(2)}%)`
+      : 'Ribbon mixed / unaligned';
+
+  return {
+    alignment,
+    isAllowed,
+    flag,
+    flags,
+    ema20StretchPct,
+    ribbonGapPct,
+    zScore,
+    isTangled,
+    stretchBlocked,
+    zScoreBlocked,
+    lowAdxBlocked,
+    reason,
+  };
+}
 
 export interface TechnicalPillarCheck {
   id: number;
@@ -242,7 +412,13 @@ export interface TechnicalConfluenceReport {
   ema20: number;
   ema50: number;
   ema200: number;
-  emaAlignment: 'BULLISH' | 'BEARISH' | 'MIXED';
+  emaAlignment: EmaRibbonAlignment;
+  ema20StretchPct?: number;
+  emaRibbonGapPct?: number;
+  emaZScore20?: number;
+  emaRibbonAllowed?: boolean;
+  emaRibbonFlag?: EmaRibbonGuardFlag;
+  emaRibbonFlags?: EmaRibbonGuardFlag[];
   // 2. Market Structure & Price Action
   structureBias: TechnicalDirection;
   structureLabel: string; // e.g. "Bullish BOS", "Bearish CHoCH"
@@ -2708,6 +2884,12 @@ export function evaluatePureTechnicalConfluence(params: {
       ema50: lastClose,
       ema200: lastClose,
       emaAlignment: 'MIXED',
+      ema20StretchPct: 0,
+      emaRibbonGapPct: 0,
+      emaZScore20: 0,
+      emaRibbonAllowed: false,
+      emaRibbonFlag: 'NONE',
+      emaRibbonFlags: [],
       structureBias: 'WAIT',
       structureLabel: 'Insufficient Closed Bars',
       structureConfirmed: false,
@@ -2783,23 +2965,62 @@ export function evaluatePureTechnicalConfluence(params: {
     if (ema20Series[i - 1] >= ema50Series[i - 1] && ema20Series[i] < ema50Series[i]) emaCrossBear = true;
   }
 
-  const isBullEma =
-    (closePrice > ema20 && ema20 > ema50 && ema50 > ema200) ||
-    (emaCrossBull && closePrice > ema20 && ema9 > ema21);
-  const isBearEma =
-    (closePrice < ema20 && ema20 < ema50 && ema50 < ema200) ||
-    (emaCrossBear && closePrice < ema20 && ema9 < ema21);
-  const emaAlignment: 'BULLISH' | 'BEARISH' | 'MIXED' = isBullEma
-    ? 'BULLISH'
-    : isBearEma
-    ? 'BEARISH'
-    : 'MIXED';
-  const emaBias: TechnicalDirection = isBullEma ? 'LONG' : isBearEma ? 'SHORT' : 'WAIT';
-
-  // 3 & 6. Wilder ADX(14) & ATR(14)
+  // 3 & 6. Wilder ADX(14) & ATR(14) (computed before EMA Ribbon guard for non-bypassable ADX >= 22 gate)
   const { atr14, adx14, diPlus14, diMinus14 } = calculateWilderAdxAndAtr(closed, 14);
   const isTrending = adx14 >= ADAPTIVE_MIN_ADX;
   const atrPct = closePrice > 0 ? (atr14 / closePrice) * 100 : 0;
+
+  // SMA(20) & StdDev(20) for Z-Score (±1.5σ) Anti-Chase Filter
+  const { sma: sma20Val, stdDev: stdDev20Val } = calcSmaAndStdDev(closes, 20);
+
+  const emaGuardPrimary = evaluateEmaRibbonGuard({
+    close: closePrice,
+    ema9,
+    ema20,
+    ema21,
+    ema50,
+    ema200,
+    emaCrossBull,
+    emaCrossBear,
+    sma20: sma20Val,
+    stdDev20: stdDev20Val,
+    adx14,
+  });
+  const emaGuardLong = evaluateEmaRibbonGuard({
+    close: closePrice,
+    ema9,
+    ema20,
+    ema21,
+    ema50,
+    ema200,
+    emaCrossBull,
+    emaCrossBear,
+    sma20: sma20Val,
+    stdDev20: stdDev20Val,
+    adx14,
+    direction: 'LONG',
+  });
+  const emaGuardShort = evaluateEmaRibbonGuard({
+    close: closePrice,
+    ema9,
+    ema20,
+    ema21,
+    ema50,
+    ema200,
+    emaCrossBull,
+    emaCrossBear,
+    sma20: sma20Val,
+    stdDev20: stdDev20Val,
+    adx14,
+    direction: 'SHORT',
+  });
+
+  const emaAlignment: EmaRibbonAlignment = emaGuardPrimary.alignment;
+  const emaBias: TechnicalDirection = emaGuardLong.isAllowed
+    ? 'LONG'
+    : emaGuardShort.isAllowed
+    ? 'SHORT'
+    : 'WAIT';
 
   // 2. Market Structure & Price Action
   const structure = evaluateStructureAndPriceAction(closed);
@@ -2972,9 +3193,9 @@ export function evaluatePureTechnicalConfluence(params: {
     volumeRatio,
   });
 
-  // Core 6-pillar vote count (supports EMA crossover, trend continuation, and oversold bounce / resistance rejection)
+  // Core 6-pillar vote count (EMA Ribbon strictly guarded by stretch, Z-score, ribbon gap & ADX >= 22)
   const bullMatches = [
-    emaBias === 'LONG' || emaCrossBull || (closePrice > ema20 && ema9 > ema21 && ema20 >= ema50 * 0.997),
+    emaGuardLong.isAllowed,
     structure.confirmed && structure.bias === 'LONG',
     isTrending && (diPlus14 > diMinus14 || oversoldBounceLong),
     rsiMacdLong,
@@ -2982,7 +3203,7 @@ export function evaluatePureTechnicalConfluence(params: {
     atrValid,
   ];
   const bearMatches = [
-    emaBias === 'SHORT' || emaCrossBear || (closePrice < ema20 && ema9 < ema21 && ema20 <= ema50 * 1.003),
+    emaGuardShort.isAllowed,
     structure.confirmed && structure.bias === 'SHORT',
     isTrending && (diMinus14 > diPlus14 || overboughtRejectShort),
     rsiMacdShort,
@@ -3239,6 +3460,25 @@ export function evaluatePureTechnicalConfluence(params: {
 
     if (entropyPct > MAX_ALLOWED_ENTROPY_PCT) {
       return { pass: null, reason: `High-Entropy Noise Blocked (Entropy ${entropyPct.toFixed(1)}% > ${MAX_ALLOWED_ENTROPY_PCT}%)` };
+    }
+    const emaGuardForDir = dir === 'LONG' ? emaGuardLong : emaGuardShort;
+    if (emaGuardForDir.flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
+      return {
+        pass: null,
+        reason: `EMA20_STRETCHED_WAIT_PULLBACK: Price ${emaGuardForDir.ema20StretchPct.toFixed(2)}% from EMA20 (> ${EMA_RIBBON_MAX_STRETCH_PCT}%)`,
+      };
+    }
+    if (emaGuardForDir.flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {
+      return {
+        pass: null,
+        reason: `ZSCORE_ANTI_CHASE_BLOCKED: Z-Score ${emaGuardForDir.zScore >= 0 ? '+' : ''}${emaGuardForDir.zScore.toFixed(2)}σ beyond ±${EMA_RIBBON_MAX_ZSCORE}σ`,
+      };
+    }
+    if (emaGuardForDir.lowAdxBlocked) {
+      return {
+        pass: null,
+        reason: `EMA Ribbon Non-Bypassable ADX Guard Blocked (ADX ${adx14.toFixed(1)} < ${EMA_RIBBON_MIN_ADX})`,
+      };
     }
     if (!isTrending) {
       return { pass: null, reason: `ADX Chop Filter Blocked (ADX ${adx14.toFixed(1)} < ${ADAPTIVE_MIN_ADX})` };
@@ -3886,20 +4126,33 @@ export function evaluatePureTechnicalConfluence(params: {
     checks: advancedChecks,
   };
 
+  const activeEmaGuard =
+    targetDir === 'LONG' ? emaGuardLong : targetDir === 'SHORT' ? emaGuardShort : emaGuardPrimary;
+
   const pillars: TechnicalPillarCheck[] = [
     {
       id: 1,
       key: 'ema_ribbon',
       name: 'EMA Ribbon (20 / 50 / 200)',
-      passed: emaBias !== 'WAIT' && emaBias === targetDir,
+      passed: activeEmaGuard.isAllowed,
       bias: emaBias,
       reading:
-        emaAlignment === 'BULLISH'
-          ? 'Close > EMA20 > EMA50 > EMA200'
+        activeEmaGuard.flag === 'EMA20_STRETCHED_WAIT_PULLBACK'
+          ? `EMA20_STRETCHED_WAIT_PULLBACK (${activeEmaGuard.ema20StretchPct.toFixed(2)}%)`
+          : activeEmaGuard.flag === 'ZSCORE_ANTI_CHASE_BLOCKED'
+          ? `ZSCORE_ANTI_CHASE_BLOCKED (Z=${activeEmaGuard.zScore >= 0 ? '+' : ''}${activeEmaGuard.zScore.toFixed(2)}σ)`
+          : emaAlignment === 'NEUTRAL_TANGLED'
+          ? `NEUTRAL_TANGLED (gap ${activeEmaGuard.ribbonGapPct.toFixed(2)}% < ${EMA_RIBBON_MIN_GAP_PCT}%)`
+          : emaAlignment === 'BULLISH'
+          ? activeEmaGuard.isAllowed
+            ? 'Close > EMA20 > EMA50 > EMA200'
+            : `BULLISH Ribbon Blocked (${activeEmaGuard.flag})`
           : emaAlignment === 'BEARISH'
-          ? 'Close < EMA20 < EMA50 < EMA200'
-          : 'Ribbon Mixed / Tangled',
-      detail: `EMA20 ${formatTechnicalNumber(ema20)} • EMA50 ${formatTechnicalNumber(ema50)} • EMA200 ${formatTechnicalNumber(ema200)}`,
+          ? activeEmaGuard.isAllowed
+            ? 'Close < EMA20 < EMA50 < EMA200'
+            : `BEARISH Ribbon Blocked (${activeEmaGuard.flag})`
+          : 'Ribbon Mixed / Unaligned',
+      detail: `EMA20 ${formatTechnicalNumber(ema20)} • EMA50 ${formatTechnicalNumber(ema50)} • EMA200 ${formatTechnicalNumber(ema200)} • Stretch ${activeEmaGuard.ema20StretchPct.toFixed(2)}% (≤${EMA_RIBBON_MAX_STRETCH_PCT}%) • Z=${activeEmaGuard.zScore >= 0 ? '+' : ''}${activeEmaGuard.zScore.toFixed(2)}σ (±${EMA_RIBBON_MAX_ZSCORE}) • Gap ${activeEmaGuard.ribbonGapPct.toFixed(2)}% (≥${EMA_RIBBON_MIN_GAP_PCT}%)`,
     },
     {
       id: 2,
@@ -3958,7 +4211,9 @@ export function evaluatePureTechnicalConfluence(params: {
   ];
 
   const emaSummaryText =
-    emaAlignment === 'BULLISH' || emaAlignment === 'BEARISH'
+    activeEmaGuard.flag !== 'NONE'
+      ? `EMA 20/50/200 ${activeEmaGuard.flag}`
+      : emaAlignment === 'BULLISH' || emaAlignment === 'BEARISH'
       ? 'EMA 20/50/200 Aligned'
       : 'EMA 20/50/200 Mixed';
   const trendStructureLine = `${emaSummaryText} • ${structure.label}`;
@@ -3989,6 +4244,12 @@ export function evaluatePureTechnicalConfluence(params: {
     ema50,
     ema200,
     emaAlignment,
+    ema20StretchPct: activeEmaGuard.ema20StretchPct,
+    emaRibbonGapPct: activeEmaGuard.ribbonGapPct,
+    emaZScore20: activeEmaGuard.zScore,
+    emaRibbonAllowed: activeEmaGuard.isAllowed,
+    emaRibbonFlag: activeEmaGuard.flag,
+    emaRibbonFlags: activeEmaGuard.flags,
     structureBias: structure.bias,
     structureLabel: structure.label,
     structureConfirmed: structure.confirmed,

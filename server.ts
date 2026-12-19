@@ -213,6 +213,15 @@ Rules:
       const botToken = String(req.body?.botToken || '').trim();
       const chatId = String(req.body?.chatId || '').trim();
       const message = String(req.body?.message || '');
+      const replyMarkup =
+        req.body?.reply_markup && typeof req.body.reply_markup === 'object'
+          ? req.body.reply_markup
+          : undefined;
+      const rawReplyToId = Number(req.body?.reply_to_message_id);
+      const replyToMessageId =
+        Number.isInteger(rawReplyToId) && rawReplyToId > 0 ? rawReplyToId : undefined;
+      const disablePreview = req.body?.disable_web_page_preview !== false;
+
       if (!botToken || !chatId || !message) {
         return res.status(400).json({ success: false, error: 'Missing botToken, chatId, or message' });
       }
@@ -220,10 +229,21 @@ Rules:
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 10000);
         try {
+          const tgBody: Record<string, unknown> = {
+            chat_id: chatId,
+            text: textPayload,
+            parse_mode: 'HTML',
+            disable_web_page_preview: disablePreview,
+          };
+          if (replyMarkup) tgBody.reply_markup = replyMarkup;
+          if (replyToMessageId) {
+            tgBody.reply_to_message_id = replyToMessageId;
+            tgBody.allow_sending_without_reply = true;
+          }
           const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chat_id: chatId, text: textPayload, parse_mode: 'HTML' }),
+            body: JSON.stringify(tgBody),
             signal: controller.signal,
           });
           clearTimeout(timer);

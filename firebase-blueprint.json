@@ -205,6 +205,30 @@
           "enum": ["SENDING", "SENT", "FAILED", "PENDING", "REJECTED"],
           "description": "Telegram dispatch status."
         },
+        "telegramMessageId": {
+          "type": "number",
+          "description": "Original Telegram message_id returned when the New Signal alert was posted, used for reply_to_message_id threading."
+        },
+        "newAlertSent": {
+          "type": "boolean",
+          "description": "True once the New Signal Telegram alert has been sent."
+        },
+        "tp1AlertSent": {
+          "type": "boolean",
+          "description": "True once the TP1 Hit Telegram alert has been sent."
+        },
+        "tp2AlertSent": {
+          "type": "boolean",
+          "description": "True once the TP2 Hit Telegram alert has been sent."
+        },
+        "beAlertSent": {
+          "type": "boolean",
+          "description": "True once the Breakeven SL Activated Telegram alert has been sent."
+        },
+        "slAlertSent": {
+          "type": "boolean",
+          "description": "True once the SL Hit Telegram alert has been sent."
+        },
         "source": {
           "type": "string",
           "enum": [

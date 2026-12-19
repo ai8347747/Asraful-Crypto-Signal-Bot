@@ -43,6 +43,8 @@ export interface PortfolioSignalsChartPanelProps {
   onOpenSlFailureAnalysis?: (sig: CentralSignalRecord) => void;
   onOpenTpWinAnalysis?: (sig: CentralSignalRecord) => void;
   getRelativeTime: (ts: number) => string;
+  highlightedSignalId?: string | null;
+  autoOpenChartSignalId?: string | null;
 }
 
 interface MiniCandlePoint {
@@ -284,6 +286,8 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   onOpenAnalyticsTab,
   onOpenSlFailureAnalysis,
   onOpenTpWinAnalysis,
+  highlightedSignalId,
+  autoOpenChartSignalId,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [wsConnected, setWsConnected] = useState<boolean>(false);
@@ -292,7 +296,13 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   const [extremesMap, setExtremesMap] = useState<Record<string, { high: number; low: number }>>({});
   const [signalExtremesMap, setSignalExtremesMap] = useState<Record<string, { high: number; low: number }>>({});
   const [entryHitMap, setEntryHitMap] = useState<Record<string, EntryHitRecord>>(() => readStoredEntryHits());
-  const [chartSignalId, setChartSignalId] = useState<string | null>(null);
+  const [chartSignalId, setChartSignalId] = useState<string | null>(autoOpenChartSignalId || null);
+
+  useEffect(() => {
+    if (autoOpenChartSignalId) {
+      setChartSignalId(autoOpenChartSignalId);
+    }
+  }, [autoOpenChartSignalId]);
   const [chartSeries, setChartSeries] = useState<MiniCandlePoint[]>([]);
   const [chartLoading, setChartLoading] = useState<boolean>(false);
   const [localFilter, setLocalFilter] = useState<PortfolioFilterMode>('all');
@@ -1045,10 +1055,16 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const isChartOpen = chartSignalId === sig.id;
             const isPositive = roiPct >= 0;
 
+            const isHighlighted = Boolean(highlightedSignalId && highlightedSignalId === sig.id);
             return (
               <article
                 key={sig.id}
-                className="rounded-[24px] bg-[#0B111E] border border-slate-800/90 p-4 sm:p-5 space-y-3.5 shadow-xl"
+                data-signal-id={sig.id}
+                className={`rounded-[24px] bg-[#0B111E] border p-4 sm:p-5 space-y-3.5 shadow-xl transition-all ${
+                  isHighlighted
+                    ? 'border-cyan-400 ring-2 ring-cyan-400/70 shadow-cyan-500/25'
+                    : 'border-slate-800/90'
+                }`}
               >
                 {/* Card Header: Pair + Direction/Leverage + TF + Status Pill */}
                 <div className="flex items-center justify-between gap-2">

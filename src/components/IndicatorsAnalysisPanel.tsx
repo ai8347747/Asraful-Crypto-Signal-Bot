@@ -421,14 +421,18 @@ export const IndicatorsAnalysisPanel: React.FC<IndicatorsAnalysisPanelProps> = (
                   </div>
                   <span
                     className={`text-[10.5px] font-bold shrink-0 ${
-                      report.emaAlignment === 'BULLISH'
+                      report.emaRibbonFlag && report.emaRibbonFlag !== 'NONE'
+                        ? 'text-amber-300'
+                        : report.emaAlignment === 'BULLISH'
                         ? 'text-emerald-400'
                         : report.emaAlignment === 'BEARISH'
                         ? 'text-rose-400'
                         : 'text-amber-300'
                     }`}
                   >
-                    {report.emaAlignment}
+                    {report.emaRibbonFlag && report.emaRibbonFlag !== 'NONE'
+                      ? report.emaRibbonFlag
+                      : report.emaAlignment}
                   </span>
                 </div>
 

@@ -612,11 +612,57 @@ function analyzeCandles(candles) {
   const lowerWickRatio = (Math.min(last.open, last.close) - last.low) / candleRange;
   const distFromEma20Atr = Math.abs(last.close - ema20) / Math.max(1e-9, atr14);
 
+  // EMA Ribbon (20/50/200) Post-Mortem Audit Guards
+  const slice20 = closes.slice(-20);
+  const sma20 = slice20.reduce((s, v) => s + v, 0) / Math.max(1, slice20.length);
+  const var20 = slice20.reduce((s, v) => s + (v - sma20) ** 2, 0) / Math.max(1, slice20.length);
+  const stdDev20 = Math.sqrt(Math.max(0, var20));
+  const zScore = stdDev20 > 0 ? (last.close - sma20) / stdDev20 : 0;
+  const ema20StretchPct = ema20 > 0 ? (Math.abs(last.close - ema20) / ema20) * 100 : 0;
+  const ribbonGapPct = ema50 > 0 ? (Math.abs(ema20 - ema50) / ema50) * 100 : 0;
+  const ribbonTangled = ribbonGapPct < 0.15;
+
+  const evalRibbonGuardForDir = (dir) => {
+    const rawAligned =
+      dir === 'LONG'
+        ? last.close > ema20 && ema20 > ema50 && last.close > ema200
+        : last.close < ema20 && ema20 < ema50 && last.close < ema200;
+    const dirStretchBlocked =
+      (dir === 'LONG' && last.close > ema20 && ema20StretchPct > 1.2) ||
+      (dir === 'SHORT' && last.close < ema20 && ema20StretchPct > 1.2);
+    const anyStretchExceeded = ema20StretchPct > 1.2;
+    const dirZBlocked = (dir === 'LONG' && zScore > 1.5) || (dir === 'SHORT' && zScore < -1.5);
+    const anyZExceeded = Math.abs(zScore) > 1.5;
+    const lowAdxBlocked = adx14 < 22;
+    const flags = [];
+    if (dirStretchBlocked) flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
+    if (dirZBlocked) flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
+    if (ribbonTangled) flags.push('NEUTRAL_TANGLED');
+    if (anyStretchExceeded && !flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
+      flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
+    }
+    if (anyZExceeded && !flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {
+      flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
+    }
+    if (lowAdxBlocked) flags.push('LOW_ADX_BLOCKED');
+    const isAllowed =
+      rawAligned && !ribbonTangled && !anyStretchExceeded && !anyZExceeded && !lowAdxBlocked;
+    return {
+      isAllowed,
+      flag: flags[0] || 'NONE',
+      flags,
+      rawAligned,
+    };
+  };
+
+  const emaGuardLong = evalRibbonGuardForDir('LONG');
+  const emaGuardShort = evalRibbonGuardForDir('SHORT');
+
   const bullCandleConfirmed = last.close > last.open && bodyRatio >= 0.35 && upperWickRatio <= 0.42;
   const bearCandleConfirmed = last.close < last.open && bodyRatio >= 0.35 && lowerWickRatio <= 0.42;
 
   const bullPillars = [
-    last.close > ema20 && ema20 > ema50 && last.close > ema200,
+    emaGuardLong.isAllowed,
     rsi14 >= 48 && rsi14 <= 64 && rsi14 >= prevRsi14 - 0.5,
     macdCur > macdSig && macdHist >= prevMacdHist,
     adx14 >= 22 && adx14 <= 52 && plusDi > minusDi + 2,
@@ -625,7 +671,7 @@ function analyzeCandles(candles) {
   ];
 
   const bearPillars = [
-    last.close < ema20 && ema20 < ema50 && last.close < ema200,
+    emaGuardShort.isAllowed,
     rsi14 >= 36 && rsi14 <= 52 && rsi14 <= prevRsi14 + 0.5,
     macdCur < macdSig && macdHist <= prevMacdHist,
     adx14 >= 22 && adx14 <= 52 && minusDi > plusDi + 2,
@@ -637,6 +683,14 @@ function analyzeCandles(candles) {
   const bearCount = bearPillars.filter(Boolean).length;
   const direction = bullCount >= bearCount ? 'LONG' : 'SHORT';
   const passedCount = direction === 'LONG' ? bullCount : bearCount;
+  const activeEmaGuard = direction === 'LONG' ? emaGuardLong : emaGuardShort;
+  const emaAlignment = ribbonTangled
+    ? 'NEUTRAL_TANGLED'
+    : emaGuardLong.rawAligned
+    ? 'BULLISH'
+    : emaGuardShort.rawAligned
+    ? 'BEARISH'
+    : 'MIXED';
 
   let score = Math.round((passedCount / 6) * 74);
   if (adx14 >= 24 && adx14 <= 48) score += 7;
@@ -647,16 +701,14 @@ function analyzeCandles(candles) {
   if ((direction === 'LONG' && last.close > ema200 && ema50 >= ema200) || (direction === 'SHORT' && last.close < ema200 && ema50 <= ema200)) score += 4;
   score = Math.min(96, Math.max(0, score));
 
-  const notOverextended = distFromEma20Atr <= 1.6;
+  const notOverextended =
+    distFromEma20Atr <= 1.6 && ema20StretchPct <= 1.2 && Math.abs(zScore) <= 1.5;
   const candleQualityOk = direction === 'LONG' ? bullCandleConfirmed : bearCandleConfirmed;
   const rsiHealthy =
     direction === 'LONG'
       ? rsi14 >= 48 && rsi14 <= 64
       : rsi14 >= 36 && rsi14 <= 52;
-  const htfTrendAligned =
-    direction === 'LONG'
-      ? last.close > ema20 && ema20 > ema50 && last.close > ema200
-      : last.close < ema20 && ema20 < ema50 && last.close < ema200;
+  const htfTrendAligned = activeEmaGuard.isAllowed;
 
   return {
     direction,
@@ -669,9 +721,23 @@ function analyzeCandles(candles) {
     volumeRatio,
     emaCrossBull,
     emaCrossBear,
+    emaAlignment,
+    emaRibbonAllowed: activeEmaGuard.isAllowed,
+    emaRibbonFlag: activeEmaGuard.flag,
+    emaRibbonFlags: activeEmaGuard.flags,
+    ema20StretchPct,
+    ribbonGapPct,
+    zScore,
     aboveVwap: last.close >= vwap,
     htfTrendAligned,
-    entryQualityPassed: notOverextended && candleQualityOk && rsiHealthy && htfTrendAligned && adx14 >= 22 && adx14 <= 52,
+    entryQualityPassed:
+      activeEmaGuard.isAllowed &&
+      notOverextended &&
+      candleQualityOk &&
+      rsiHealthy &&
+      htfTrendAligned &&
+      adx14 >= 22 &&
+      adx14 <= 52,
   };
 }
 
@@ -777,41 +843,77 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }
   };
 }
 
+const APP_BASE_URL = (
+  process.env.APP_BASE_URL ||
+  process.env.APP_URL ||
+  'https://ais-pre-mrstditbqaa54p4fnxsum4-348626124040.asia-east1.run.app'
+).replace(/\/+$/, '');
+
+function formatDisplaySignalId(rawId) {
+  const cleaned = String(rawId || '').trim();
+  const alreadyMatch = cleaned.match(/^#?SIG-([A-Za-z0-9]+)$/i);
+  if (alreadyMatch) return `#SIG-${alreadyMatch[1].toUpperCase()}`;
+  const digits = cleaned.match(/(\d{3,8})$/);
+  if (digits) return `#SIG-${digits[1]}`;
+  let hash = 0;
+  for (let i = 0; i < cleaned.length; i++) {
+    hash = (hash * 31 + cleaned.charCodeAt(i)) % 900000;
+  }
+  return `#SIG-${100000 + Math.abs(hash)}`;
+}
+
+function buildSignalDeepLink(signalId, tab = 'signals') {
+  return `${APP_BASE_URL}/?tab=${tab}&signalId=${encodeURIComponent(String(signalId || '').trim())}`;
+}
+
 function formatTelegramHtml(sig) {
   const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
   const tierLine = sig.tier === 'SNIPER' ? '⚡ SNIPER (MTF)' : '🎯 HIGH-PROB (66%+ Vol)';
   const dirIcon = sig.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
+  const signalUrl = buildSignalDeepLink(sig.id, 'signals');
+  const displayId = formatDisplaySignalId(sig.id);
 
   return (
-    `<b>Asraful Crypto Signal — 24/7 Cloud Scanner</b>\n` +
-    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${tierLine})\n` +
-    `${dirIcon} | Confidence : <b>${sig.confidence}%</b> (${sig.passedCount}/6 Pillars)\n` +
-    `⚡ Auto-Leverage : <b>Cross ${sig.leverage}x</b> (~6% ROI Risk)\n\n` +
-    `★ Entry : <code>$${formatPrice(sig.entryPrice)}</code>\n` +
-    `🎯 TP1 (+${sig.tp1RoiPct.toFixed(1)}% ROI) : <code>$${formatPrice(sig.tp1)}</code> (+${sig.tp1MovePct.toFixed(2)}%)\n` +
-    `📈 TP2 : <code>$${formatPrice(sig.tp2)}</code> | TP3 : <code>$${formatPrice(sig.tp3)}</code>\n` +
-    `🔥 Structural SL (1.4x ATR) : <code>$${formatPrice(sig.stopLoss)}</code> (-${sig.slDistancePct.toFixed(2)}% | ${sig.slRoiPct.toFixed(1)}% ROI)\n\n` +
+    `🤖 <b>Asraful Crypto Signal</b>\n` +
+    `📡 Source: <b>24/7 Server Bot</b> | Signal: <a href="${signalUrl}"><b>${displayId}</b></a>\n` +
+    `━━━━━━━━━━━━━━━━\n` +
+    `🚀 <b>NEW SIGNAL — ${pairLabel}</b> (${sig.timeframe} • ${sig.direction} ${sig.leverage}x)\n` +
+    `${dirIcon} | ${tierLine} | Confidence: <b>${sig.confidence}%</b> (${sig.passedCount}/6 Pillars)\n\n` +
+    `📍 Original Entry: <code>$${formatPrice(sig.entryPrice)}</code>\n` +
+    `🎯 TP1 (+${sig.tp1RoiPct.toFixed(1)}% ROI): <code>$${formatPrice(sig.tp1)}</code> (+${sig.tp1MovePct.toFixed(2)}%)\n` +
+    `📈 TP2: <code>$${formatPrice(sig.tp2)}</code> | TP3: <code>$${formatPrice(sig.tp3)}</code>\n` +
+    `🛡 Stop Loss (1.4x ATR): <code>$${formatPrice(sig.stopLoss)}</code> (-${sig.slDistancePct.toFixed(2)}% | ${sig.slRoiPct.toFixed(1)}% ROI)\n\n` +
     `📊 RSI(14): ${sig.rsi14.toFixed(1)} • ADX(14): ${sig.adx14.toFixed(1)} • Vol: ${sig.volumeRatio.toFixed(2)}x\n` +
-    `🕒 Time : ${sig.bstTime}\n` +
+    `🕒 Time: ${sig.bstTime}\n` +
     `🔗 <a href="https://www.binance.com/en/futures/${sig.symbol}">Trade ${pairLabel} on Binance Futures</a>`
   );
 }
 
-async function sendTelegramAlert(htmlMessage) {
+async function sendTelegramAlert(htmlMessage, options = {}) {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
     console.warn('Skipping Telegram broadcast: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set.');
     return { sent: false, reason: 'MISSING_ENV' };
   }
   const url = `https://api.telegram.org/bot${encodeURIComponent(TELEGRAM_BOT_TOKEN)}/sendMessage`;
+  const payload = {
+    chat_id: TELEGRAM_CHAT_ID,
+    text: htmlMessage,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  };
+  if (options.signalUrl) {
+    payload.reply_markup = {
+      inline_keyboard: [[{ text: '📊 Open Signal in App', url: options.signalUrl }]],
+    };
+  }
+  if (Number.isInteger(options.replyToMessageId) && options.replyToMessageId > 0) {
+    payload.reply_to_message_id = options.replyToMessageId;
+    payload.allow_sending_without_reply = true;
+  }
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: TELEGRAM_CHAT_ID,
-      text: htmlMessage,
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    }),
+    body: JSON.stringify(payload),
   });
   const data = await res.json();
   if (!res.ok || !data?.ok) {
@@ -820,7 +922,7 @@ async function sendTelegramAlert(htmlMessage) {
   return { sent: true, messageId: data.result?.message_id };
 }
 
-async function saveSignalToFirestore(db, sig, telegramStatus) {
+async function saveSignalToFirestore(db, sig, telegramStatus, meta = {}) {
   if (!db) return { saved: false, skipped: true };
 
   const docRef = db.collection('signals').doc(sig.id);
@@ -862,6 +964,14 @@ async function saveSignalToFirestore(db, sig, telegramStatus) {
     signalTier: sig.tier,
     signalStatus: 'ACTIVE',
     telegramStatus,
+    ...(Number.isInteger(meta.telegramMessageId) && meta.telegramMessageId > 0
+      ? { telegramMessageId: meta.telegramMessageId }
+      : {}),
+    newAlertSent: Boolean(meta.newAlertSent),
+    tp1AlertSent: false,
+    tp2AlertSent: false,
+    beAlertSent: false,
+    slAlertSent: false,
     source: 'CLOUD_SCANNER',
     smcReason: smcReason.slice(0, 250),
     formattedDhakaTime: sig.bstTime.slice(0, 90),
@@ -1624,27 +1734,51 @@ async function runCloudScan() {
 
   for (const sig of topSignals) {
     const html = formatTelegramHtml(sig);
+    const signalUrl = buildSignalDeepLink(sig.id, 'signals');
     console.log(
       `-> ${sig.symbol} [${sig.timeframe}] ${sig.direction} ${sig.confidence}% | Lev: ${sig.leverage}x | Entry: ${sig.entryPrice} | TP1: ${sig.tp1} (+10% ROI) | SL: ${sig.stopLoss}`
     );
 
-    // 1. Send Telegram Alert
-    let telegramStatus = 'PENDING';
-    try {
-      const outcome = await sendTelegramAlert(html);
-      if (outcome.sent) {
-        telegramStatus = 'SENT';
-        console.log(`   Telegram sent (Message ID #${outcome.messageId})`);
+    // Check Firestore first so duplicate New Signal alerts are never sent across scanner runs
+    let alreadyAlerted = false;
+    if (db) {
+      try {
+        const preSnap = await db.collection('signals').doc(sig.id).get();
+        if (preSnap.exists && preSnap.data()?.newAlertSent === true) {
+          alreadyAlerted = true;
+          console.log(`   Skipping duplicate Telegram alert for ${sig.id} (newAlertSent=true).`);
+        }
+      } catch {
+        // Proceed if pre-check fails transiently
       }
-    } catch (err) {
-      telegramStatus = 'FAILED';
-      console.error(`   Telegram send failed for ${sig.symbol}: ${err.message}`);
+    }
+
+    // 1. Send Telegram Alert with clickable deep link + inline button
+    let telegramStatus = alreadyAlerted ? 'SENT' : 'PENDING';
+    let telegramMessageId;
+    let newAlertSent = alreadyAlerted;
+    if (!alreadyAlerted) {
+      try {
+        const outcome = await sendTelegramAlert(html, { signalUrl });
+        if (outcome.sent) {
+          telegramStatus = 'SENT';
+          newAlertSent = true;
+          telegramMessageId = outcome.messageId;
+          console.log(`   Telegram sent (Message ID #${outcome.messageId})`);
+        }
+      } catch (err) {
+        telegramStatus = 'FAILED';
+        console.error(`   Telegram send failed for ${sig.symbol}: ${err.message}`);
+      }
     }
 
     // 2. Save Signal to Firestore (`signals` collection)
     let isDuplicate = false;
     try {
-      const fsRes = await saveSignalToFirestore(db, sig, telegramStatus);
+      const fsRes = await saveSignalToFirestore(db, sig, telegramStatus, {
+        telegramMessageId,
+        newAlertSent,
+      });
       if (fsRes.saved && !fsRes.alreadyExists) {
         console.log(`   Saved signal ${sig.id} to Firestore.`);
       } else if (fsRes.alreadyExists) {

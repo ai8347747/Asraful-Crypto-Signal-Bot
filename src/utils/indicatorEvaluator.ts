@@ -194,21 +194,35 @@ export function buildEvaluatedIndicatorItems(params: {
   const atrPct = Number.isFinite(report?.atrPct) ? report.atrPct : 0;
 
   // 1. Trend & Moving Averages
+  const emaFlag = report.emaRibbonFlag;
+  const emaBlocked =
+    emaFlag === 'EMA20_STRETCHED_WAIT_PULLBACK' ||
+    emaFlag === 'ZSCORE_ANTI_CHASE_BLOCKED' ||
+    emaFlag === 'NEUTRAL_TANGLED' ||
+    emaFlag === 'LOW_ADX_BLOCKED' ||
+    report.emaRibbonAllowed === false;
+  const emaBadge =
+    emaFlag && emaFlag !== 'NONE'
+      ? emaFlag
+      : report.emaAlignment;
   items.push({
     id: 'ema_ribbon',
     name: 'EMA Ribbon (20 / 50 / 200)',
     category: 'Trend & Moving Averages',
-    signal:
-      report.emaAlignment === 'BULLISH'
-        ? 'BULLISH'
-        : report.emaAlignment === 'BEARISH'
-        ? 'BEARISH'
-        : 'NEUTRAL',
-    badge: report.emaAlignment,
+    signal: emaBlocked
+      ? 'NEUTRAL'
+      : report.emaAlignment === 'BULLISH'
+      ? 'BULLISH'
+      : report.emaAlignment === 'BEARISH'
+      ? 'BEARISH'
+      : 'NEUTRAL',
+    badge: emaBadge,
     reading:
       emaPillar?.reading ||
       `EMA20 ${formatSignalPrice(report.ema20)} · EMA50 ${formatSignalPrice(report.ema50)} · EMA200 ${formatSignalPrice(report.ema200)}`,
-    detail: 'Trend alignment across short, medium, and macro exponential moving averages.',
+    detail:
+      emaPillar?.detail ||
+      'Trend alignment across short, medium, and macro EMAs with stretch (≤1.2%), Z-score (±1.5σ), gap (≥0.15%), and ADX (≥22) guards.',
   });
 
   items.push({

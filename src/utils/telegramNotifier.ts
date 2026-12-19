@@ -4,6 +4,12 @@ import {
   normalizeSignalRecord,
 } from './signalCenterStore';
 import { evaluateNewsMacroGate } from '../services/freeNewsEngine';
+import {
+  buildSignalDeepLink,
+  buildSignalTelegramHeader,
+  buildTelegramInlineKeyboard,
+  buildTelegramMessageLink,
+} from './telegramDeepLink';
 
 export const TELEGRAM_COOLDOWN_MS = 30 * 60 * 1000; // Strict 30-minute pair-wide anti-flip-flop lock (${symbol}_${timeframe})
 const COOLDOWN_STORAGE_KEY = 'asraful_tg_pair_lock_30m_v1';
@@ -309,8 +315,18 @@ export function formatTelegramMessage(rawSignal: CentralSignalRecord): string {
   const quickTradeBlock =
     tradeLinks.length > 0 ? `\n\n🔗 <b>Quick Trade:</b>\n${tradeLinks.join(' | ')}` : '';
 
+  const deepLinkUrl = buildSignalDeepLink(signal.id, { tab: 'signals' });
+  const headerBlock = buildSignalTelegramHeader({
+    signalId: signal.id,
+    signalUrl: deepLinkUrl,
+    sourceLabel:
+      signal.source === 'AUTO_SCANNER' || signal.source === 'CLOUD_SCANNER'
+        ? 'Source: 24/7 Server Bot'
+        : 'Source: 24/7 Live Scanner',
+  });
+
   return (
-    `<b>Asraful Crypto Signal</b>\n` +
+    `${headerBlock}\n` +
     `🪙 Coin : <code>${pairLabel}</code> (${signal.timeframe || '15m'} Closed Candle)\n` +
     `🏦 Exchanges : ${exBadges}\n` +
     `𝓓𝓲𝓻𝓮𝓬𝓽𝓲𝓸𝓷 : <b>${direction === 'LONG' ? 'LONG (Spot & Futures)' : 'SHORT (Futures)'}</b>\n` +
@@ -401,6 +417,18 @@ export async function sendTelegramAlert(
     };
   }
 
+  const signalUrl = buildSignalDeepLink(signal.id, { tab: 'signals' });
+  const replyMarkup = buildTelegramInlineKeyboard(signalUrl);
+  const replyToMessageId = signal.telegramMessageId ?? signal.messageId;
+
+  if (!options.forceManual && signal.newAlertSent) {
+    return {
+      success: true,
+      messageId: replyToMessageId,
+      formattedMessage,
+    };
+  }
+
   // 1. Primary path: server-side proxy (/api/telegram/send) executes real POST to
   //    https://api.telegram.org/bot<TOKEN>/sendMessage without browser CORS/ISP blocks.
   try {
@@ -411,6 +439,8 @@ export async function sendTelegramAlert(
         botToken,
         chatId,
         message: formattedMessage,
+        reply_markup: replyMarkup,
+        disable_web_page_preview: true,
       }),
     });
 
@@ -449,6 +479,8 @@ export async function sendTelegramAlert(
           chat_id: chatId,
           text: textPayload,
           parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: replyMarkup,
         }),
       });
       return { status: res.status, data: await res.json() };
@@ -498,8 +530,25 @@ export async function sendStaleTradeTelegramAlert(
   const pairLabel = signal.symbol.endsWith('USDT')
     ? signal.symbol.replace(/USDT$/, '/USDT')
     : signal.symbol;
+  const stored = getTelegramConfigFromStorage();
   const ageHrs = ((Date.now() - signal.createdAt) / 3600000).toFixed(1);
+  const signalUrl = buildSignalDeepLink(signal.id, { tab: 'portfolio' });
+  const replyToMessageId = signal.telegramMessageId ?? signal.messageId;
+  const telegramMsgUrl = buildTelegramMessageLink({
+    telegramMessageId: replyToMessageId,
+    chatId: stored.telegramChatId,
+  });
+  const replyMarkup = buildTelegramInlineKeyboard(
+    signalUrl,
+    '📊 Open Signal in App',
+    telegramMsgUrl
+  );
   const formattedMessage =
+    `${buildSignalTelegramHeader({
+      signalId: signal.id,
+      signalUrl: telegramMsgUrl || signalUrl,
+      linkLabel: telegramMsgUrl ? `#${signal.id.replace(/^#/, '')}` : undefined,
+    })}\n` +
     `⏳ <b>EARLY_EXIT / STALE_TRADE Alert</b>\n` +
     `🪙 Pair : <code>${pairLabel}</code> (${signal.timeframe || '15m'} · ${signal.direction})\n` +
     `⏱️ Age : <b>${ageHrs}h</b> (> 24 bars / 6h without TP1)\n` +
@@ -522,7 +571,6 @@ export async function sendStaleTradeTelegramAlert(
     // Ignore storage read errors
   }
 
-  const stored = getTelegramConfigFromStorage();
   if (!options.force && !stored.autoBroadcastEnabled) {
     return {
       success: false,
@@ -560,6 +608,9 @@ export async function sendStaleTradeTelegramAlert(
         botToken: stored.telegramBotToken,
         chatId: stored.telegramChatId,
         message: formattedMessage,
+        reply_markup: replyMarkup,
+        disable_web_page_preview: true,
+        ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
       }),
     });
     const contentType = proxyRes.headers.get('content-type') || '';
@@ -586,6 +637,9 @@ export async function sendStaleTradeTelegramAlert(
         chat_id: stored.telegramChatId,
         text: formattedMessage,
         parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: replyMarkup,
+        ...(replyToMessageId ? { reply_to_message_id: replyToMessageId, allow_sending_without_reply: true } : {}),
       }),
     });
     const data = await res.json();

@@ -10,10 +10,12 @@ import {
 import { formatPlainVipSignal } from '../utils/telegramNotifier';
 import { evaluateNewsMacroGate } from '../services/freeNewsEngine';
 import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
+import { formatDisplaySignalId } from '../utils/telegramDeepLink';
 
 interface VipSignalCardProps {
   signal: CentralSignalRecord;
   isLatest?: boolean;
+  isHighlighted?: boolean;
   orderflowAlert?: ActiveTradeOrderflowAlert;
   onSelect?: (signal: CentralSignalRecord) => void;
   onResendTelegram?: (signal: CentralSignalRecord) => void;
@@ -24,6 +26,7 @@ interface VipSignalCardProps {
 export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   signal: rawSignal,
   isLatest = false,
+  isHighlighted = false,
   orderflowAlert,
   onSelect,
   onResendTelegram,
@@ -92,9 +95,12 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
 
   return (
     <article
+      data-signal-id={sig.id}
       onClick={() => onSelect?.(sig)}
       className={`bg-[#151A23] border ${
-        isLatest
+        isHighlighted
+          ? 'border-cyan-400 ring-2 ring-cyan-400/70 shadow-2xl shadow-cyan-500/25'
+          : isLatest
           ? 'border-emerald-500 shadow-2xl shadow-emerald-500/15'
           : 'border-slate-800 hover:border-emerald-500/50'
       } rounded-2xl p-4 sm:p-5 font-mono text-xs flex flex-col justify-between gap-3.5 transition-all relative ${
@@ -104,9 +110,12 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
       {/* Top Header: Asraful Crypto Signal + Asia/Dhaka Date & Time + LATEST #1 + TG Status */}
       <div className="space-y-2 pb-3 border-b border-slate-800">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[11px] font-extrabold tracking-wider text-amber-300">
               Asraful Crypto Signal
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[9px] font-bold text-cyan-300">
+              {formatDisplaySignalId(sig.id)}
             </span>
             {isLatest && (
               <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 text-[9px] font-extrabold uppercase tracking-wider shadow">

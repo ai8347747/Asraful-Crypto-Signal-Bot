@@ -51,6 +51,12 @@ export interface CentralSignalRecord {
   telegramStatus: 'SENDING' | 'SENT' | 'FAILED' | 'PENDING' | 'REJECTED';
   telegramError?: string;
   messageId?: number;
+  telegramMessageId?: number;
+  newAlertSent?: boolean;
+  tp1AlertSent?: boolean;
+  tp2AlertSent?: boolean;
+  beAlertSent?: boolean;
+  slAlertSent?: boolean;
   signalStatus: 'GENERATED' | 'QUALIFIED' | 'REJECTED' | 'ACTIVE' | 'COMPLETED' | 'TP HIT' | 'SL HIT' | 'EXPIRED';
   rejectionReason?: string;
   smcReason?: string;

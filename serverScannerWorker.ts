@@ -17,6 +17,14 @@ import {
   checkFunnelEarlyExitTrigger,
   evaluateThreeTierFunnel,
 } from './src/utils/threeTierFunnelEngine.ts';
+import {
+  calcSmaAndStdDev,
+  evaluateEmaRibbonGuard,
+} from './src/utils/technicalEngine.ts';
+import {
+  formatServerBotTelegramMessage,
+  type TelegramInlineKeyboardMarkup,
+} from './src/utils/telegramDeepLink.ts';
 
 export interface ServerDiscoveredSignal {
   id: string;
@@ -56,6 +64,12 @@ export interface ServerDiscoveredSignal {
   lastCheckedAt?: number;
   lastLivePrice?: number;
   tpLevelsHit?: number[];
+  telegramMessageId?: number;
+  newAlertSent?: boolean;
+  tp1AlertSent?: boolean;
+  tp2AlertSent?: boolean;
+  beAlertSent?: boolean;
+  slAlertSent?: boolean;
 }
 
 export interface ServerPostMortemRecord {
@@ -476,8 +490,31 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   const bullCandleConfirmed = last.close > last.open && bodyRatio >= 0.25 && upperWickRatio <= 0.52;
   const bearCandleConfirmed = last.close < last.open && bodyRatio >= 0.25 && lowerWickRatio <= 0.52;
 
+  // EMA Ribbon (20/50/200) Post-Mortem Audit Guards (Stretch <=1.2%, Z ±1.5σ, Gap >=0.15%, ADX >=22)
+  const { sma: sma20Val, stdDev: stdDev20Val } = calcSmaAndStdDev(closes, 20);
+  const emaGuardLong = evaluateEmaRibbonGuard({
+    close: last.close,
+    ema20: e20,
+    ema50: e50,
+    ema200: e200,
+    sma20: sma20Val,
+    stdDev20: stdDev20Val,
+    adx14,
+    direction: 'LONG',
+  });
+  const emaGuardShort = evaluateEmaRibbonGuard({
+    close: last.close,
+    ema20: e20,
+    ema50: e50,
+    ema200: e200,
+    sma20: sma20Val,
+    stdDev20: stdDev20Val,
+    adx14,
+    direction: 'SHORT',
+  });
+
   const bullPillars = [
-    last.close > e20 && e20 > e50 && (last.close > e200 || e50 >= e200),
+    emaGuardLong.isAllowed,
     rsi14 >= 45 && rsi14 <= 72 && rsi14 >= prevRsi14 - 1.5,
     macdCur > macdSig || macdHist >= prevHist,
     adx14 >= 18 && adx14 <= 56 && plusDi > minusDi,
@@ -486,7 +523,7 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   ];
 
   const bearPillars = [
-    last.close < e20 && e20 < e50 && (last.close < e200 || e50 <= e200),
+    emaGuardShort.isAllowed,
     rsi14 >= 28 && rsi14 <= 55 && rsi14 <= prevRsi14 + 1.5,
     macdCur < macdSig || macdHist <= prevHist,
     adx14 >= 18 && adx14 <= 56 && minusDi > plusDi,
@@ -498,6 +535,7 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   const bearCount = bearPillars.filter(Boolean).length;
   const direction: 'LONG' | 'SHORT' = bullCount >= bearCount ? 'LONG' : 'SHORT';
   const passedCount = direction === 'LONG' ? bullCount : bearCount;
+  const activeEmaGuard = direction === 'LONG' ? emaGuardLong : emaGuardShort;
 
   const atrPct = last.close > 0 ? (atr14 / last.close) * 100 : 0;
   const isHighBeta = isHighBetaServerSymbol(symbol) || atrPct > 1.2;
@@ -641,26 +679,35 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   const notChoppy = choppiness14 < 61.5 && ker10 >= 0.16;
   const isZPumpExhaustion = zScore20 > 2.0 && volumeRatio > 5.0;
   const isZDumpExhaustion = zScore20 < -2.0 && volumeRatio > 5.0;
-  const notZChase = Math.abs(zScore20) < 2.55 && !isZPumpExhaustion && !isZDumpExhaustion;
-  const notOverextended = distFromEma20Atr <= 2.2 && notZChase;
+  const notZChase =
+    Math.abs(zScore20) <= 1.5 && !isZPumpExhaustion && !isZDumpExhaustion;
+  const notOverextended =
+    distFromEma20Atr <= 2.2 &&
+    activeEmaGuard.ema20StretchPct <= 1.2 &&
+    notZChase;
   const candleQualityOk = direction === 'LONG' ? bullCandleConfirmed : bearCandleConfirmed;
   const rsiHealthy =
     direction === 'LONG'
       ? rsi14 >= 44 && rsi14 <= 72
       : rsi14 >= 28 && rsi14 <= 56;
   const macroTrendOk =
-    direction === 'LONG'
+    !activeEmaGuard.isTangled &&
+    (direction === 'LONG'
       ? (last.close > e50 && e20 > e50) || last.close > e200
-      : (last.close < e50 && e20 < e50) || last.close < e200;
+      : (last.close < e50 && e20 < e50) || last.close < e200);
 
-  // Rule 1 TS Active Indicator Warnings (blocks entry if Supertrend warns OR >= 3 indicators warn)
+  // Rule 1 TS Active Indicator Warnings (blocks entry if Supertrend warns, EMA Ribbon guard blocks, OR >= 3 indicators warn)
   const tsWarnings: string[] = [];
   if (!supertrendAligned) tsWarnings.push('Supertrend');
   if (ker10 < 0.16) tsWarnings.push('Kaufman Efficiency Ratio');
-  if (adx14 < 18) tsWarnings.push('ADX Chop');
+  if (adx14 < 22) tsWarnings.push('ADX Chop (<22)');
   if (choppiness14 >= 61.5) tsWarnings.push('Choppiness Index');
   if (!hmaSlopeAligned) tsWarnings.push('HMA(21)');
-  if (!notZChase) tsWarnings.push('Z-Score Overextension');
+  if (!notZChase) tsWarnings.push('ZSCORE_ANTI_CHASE_BLOCKED');
+  if (activeEmaGuard.flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
+    tsWarnings.push('EMA20_STRETCHED_WAIT_PULLBACK');
+  }
+  if (activeEmaGuard.isTangled) tsWarnings.push('NEUTRAL_TANGLED');
   if (climaxExhaustionBlocked) tsWarnings.push('Climax Exhaustion');
   if (direction === 'LONG' ? stochRsiK > 88 && stochRsiK < stochRsiD : stochRsiK < 12 && stochRsiK > stochRsiD) {
     tsWarnings.push('StochRSI Exhaustion');
@@ -668,7 +715,10 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
   if (direction === 'LONG' ? macdCur < macdSig && macdHist < prevHist : macdCur > macdSig && macdHist > prevHist) {
     tsWarnings.push('MACD Momentum');
   }
-  const warningVetoBlocked = !supertrendAligned || tsWarnings.length >= 3;
+  const warningVetoBlocked =
+    !supertrendAligned ||
+    !activeEmaGuard.isAllowed ||
+    tsWarnings.length >= 3;
 
   return {
     direction,
@@ -684,19 +734,23 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
     volumeRatio,
     choppiness14,
     zScore20,
+    emaAlignment: activeEmaGuard.alignment,
+    emaRibbonAllowed: activeEmaGuard.isAllowed,
+    emaRibbonFlag: activeEmaGuard.flag,
+    emaRibbonFlags: activeEmaGuard.flags,
+    ema20StretchPct: activeEmaGuard.ema20StretchPct,
+    ribbonGapPct: activeEmaGuard.ribbonGapPct,
     supertrendDir,
     supertrendAligned,
     climaxExhaustionBlocked,
     climaxFlags,
     tsWarnings,
     warningVetoBlocked,
-    htfTrendAligned:
-      direction === 'LONG'
-        ? last.close > e20 && e20 > e50
-        : last.close < e20 && e20 < e50,
+    htfTrendAligned: activeEmaGuard.isAllowed,
     entryQualityPassed:
       !warningVetoBlocked &&
       !climaxExhaustionBlocked &&
+      activeEmaGuard.isAllowed &&
       supertrendAligned &&
       notChoppy &&
       notOverextended &&
@@ -704,7 +758,7 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
       candleQualityOk &&
       rsiHealthy &&
       macroTrendOk &&
-      adx14 >= 18 &&
+      adx14 >= 22 &&
       adx14 <= 56,
   };
 }
@@ -1226,10 +1280,39 @@ const MONITOR_INTERVAL_MS = 10_000;
 const WS_STALE_MS = 35_000;
 const BINANCE_FUTURES_WS_MINITICKER = 'wss://fstream.binance.com/ws/!miniTicker@arr';
 
-async function sendServerTelegramHtml(html: string): Promise<'SENT' | 'PENDING' | 'FAILED'> {
+interface ServerTelegramSendResult {
+  status: 'SENT' | 'PENDING' | 'FAILED';
+  messageId?: number;
+}
+
+async function sendServerTelegramHtml(
+  html: string,
+  options?: {
+    replyMarkup?: TelegramInlineKeyboardMarkup;
+    replyToMessageId?: number;
+  }
+): Promise<ServerTelegramSendResult> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
-  if (!botToken || !chatId) return 'PENDING';
+  if (!botToken || !chatId) return { status: 'PENDING' };
+
+  const body: Record<string, unknown> = {
+    chat_id: chatId,
+    text: html,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+  };
+  if (options?.replyMarkup) {
+    body.reply_markup = options.replyMarkup;
+  }
+  if (
+    typeof options?.replyToMessageId === 'number' &&
+    Number.isInteger(options.replyToMessageId) &&
+    options.replyToMessageId > 0
+  ) {
+    body.reply_to_message_id = options.replyToMessageId;
+    body.allow_sending_without_reply = true;
+  }
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
@@ -1237,18 +1320,20 @@ async function sendServerTelegramHtml(html: string): Promise<'SENT' | 'PENDING' 
     const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: html,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
+      body: JSON.stringify(body),
       signal: ctrl.signal,
     });
     const data: any = await res.json().catch(() => null);
-    return res.ok && data?.ok ? 'SENT' : 'FAILED';
+    if (res.ok && data?.ok) {
+      const msgId = Number(data?.result?.message_id);
+      return {
+        status: 'SENT',
+        messageId: Number.isInteger(msgId) && msgId > 0 ? msgId : undefined,
+      };
+    }
+    return { status: 'FAILED' };
   } catch {
-    return 'FAILED';
+    return { status: 'FAILED' };
   } finally {
     clearTimeout(timer);
   }
@@ -1288,78 +1373,160 @@ async function fetchFreeBinanceFlowGuard(symbol: string): Promise<{
   return { fundingRatePct, takerBuySellRatio, basisPct };
 }
 
-async function broadcastTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<'SENT' | 'PENDING' | 'FAILED'> {
-  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
-  const dirIcon = sig.direction === 'LONG' ? '🟢 LONG' : '🔴 SHORT';
-  const html =
-    `<b>Asraful Crypto Signal — 24/7 Server Bot</b>\n` +
-    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.signalTier === 'SNIPER' ? '⚡ SNIPER' : '🎯 HIGH-PROB'})\n` +
-    `${dirIcon} | Confidence : <b>${sig.confidence}%</b>\n` +
-    `⚡ Auto-Leverage : <b>Cross ${sig.recommendedLeverage}x</b>\n\n` +
-    `★ Entry : <code>$${formatPrice(sig.entryPrice)}</code>\n` +
-    `🎯 TP1 (+${sig.tp1RoiPct.toFixed(1)}% ROI) : <code>$${formatPrice(sig.tp1)}</code>\n` +
-    `🔥 Structural SL (1.4x ATR) : <code>$${formatPrice(sig.stopLoss)}</code>\n` +
-    `🕒 Time : ${sig.formattedDhakaTime} (BST)`;
-
-  return sendServerTelegramHtml(html);
+async function broadcastTelegramIfConfigured(
+  sig: ServerDiscoveredSignal
+): Promise<ServerTelegramSendResult> {
+  if (sig.newAlertSent) {
+    return { status: 'SENT', messageId: sig.telegramMessageId };
+  }
+  const tpl = formatServerBotTelegramMessage({
+    event: 'NEW_SIGNAL',
+    id: sig.id,
+    symbol: sig.symbol,
+    timeframe: sig.timeframe,
+    direction: sig.direction,
+    leverage: sig.recommendedLeverage,
+    entryPrice: sig.entryPrice,
+    stopLoss: sig.stopLoss,
+    originalStopLoss: sig.originalStopLoss,
+    tp1: sig.tp1,
+    tp2: sig.tp2,
+    tp3: sig.tp3,
+    tp1RoiPct: sig.tp1RoiPct,
+    confidence: sig.confidence,
+    signalTier: sig.signalTier,
+    formattedDhakaTime: sig.formattedDhakaTime,
+    deepLinkTab: 'signals',
+  });
+  return sendServerTelegramHtml(tpl.html, {
+    replyMarkup: tpl.replyMarkup,
+  });
 }
 
-async function broadcastBreakevenTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<void> {
-  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
-  const html =
-    `🛡️ <b>Breakeven SL Activated — 24/7 Server Bot</b>\n` +
-    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction})\n` +
-    `✅ Status : <b>SL (BE ✓) · 0.0% Risk Locked</b>\n` +
-    `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → Active SL : <code>$${formatPrice(sig.stopLoss)}</code>\n` +
-    `📈 Peak MFE : <b>+${(sig.maxFavorableExcursionPct ?? 0).toFixed(2)}%</b>`;
-
-  await sendServerTelegramHtml(html);
+async function broadcastBreakevenTelegramIfConfigured(
+  sig: ServerDiscoveredSignal
+): Promise<ServerTelegramSendResult> {
+  if (sig.beAlertSent) {
+    return { status: 'SENT' };
+  }
+  const tpl = formatServerBotTelegramMessage({
+    event: 'BE_ACTIVATED',
+    id: sig.id,
+    symbol: sig.symbol,
+    timeframe: sig.timeframe,
+    direction: sig.direction,
+    leverage: sig.recommendedLeverage,
+    entryPrice: sig.entryPrice,
+    stopLoss: sig.stopLoss,
+    originalStopLoss: sig.originalStopLoss,
+    slTrailedToBreakeven: true,
+    maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
+    deepLinkTab: 'signals',
+    telegramMessageId: sig.telegramMessageId,
+    chatId: process.env.TELEGRAM_CHAT_ID,
+    channelUsername: process.env.TELEGRAM_CHANNEL_USERNAME,
+  });
+  return sendServerTelegramHtml(tpl.html, {
+    replyMarkup: tpl.replyMarkup,
+    replyToMessageId: sig.telegramMessageId,
+  });
 }
 
 async function broadcastTpHitTelegramIfConfigured(
   sig: ServerDiscoveredSignal,
   tpLevel: number,
   hitPrice?: number
-): Promise<void> {
-  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+): Promise<ServerTelegramSendResult> {
+  if (tpLevel === 1 && sig.tp1AlertSent) return { status: 'SENT' };
+  if (tpLevel === 2 && sig.tp2AlertSent) return { status: 'SENT' };
   const px = hitPrice || (tpLevel === 1 ? sig.tp1 : tpLevel === 2 ? sig.tp2 : sig.tp3);
   const roiPct = Math.abs(((px - sig.entryPrice) / Math.max(1e-9, sig.entryPrice)) * 100 * sig.recommendedLeverage);
-  const html =
-    `🎯 <b>TP${tpLevel} HIT! — 24/7 Server Bot</b>\n` +
-    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction} ${sig.recommendedLeverage}x)\n` +
-    `💰 Target Price : <code>$${formatPrice(px)}</code> (<b>+${roiPct.toFixed(1)}% ROI</b>)\n` +
-    `🛡️ Stop Loss : <code>$${formatPrice(sig.stopLoss)}</code> (SL Moved to BE ✓)`;
-
-  await sendServerTelegramHtml(html);
+  const event = tpLevel === 1 ? 'TP1_HIT' : tpLevel === 2 ? 'TP2_HIT' : 'TP3_HIT';
+  const tpl = formatServerBotTelegramMessage({
+    event,
+    id: sig.id,
+    symbol: sig.symbol,
+    timeframe: sig.timeframe,
+    direction: sig.direction,
+    leverage: sig.recommendedLeverage,
+    entryPrice: sig.entryPrice,
+    stopLoss: sig.stopLoss,
+    originalStopLoss: sig.originalStopLoss,
+    targetPrice: px,
+    tp1: sig.tp1,
+    tp2: sig.tp2,
+    tp3: sig.tp3,
+    roiPct,
+    slTrailedToBreakeven: sig.slTrailedToBreakeven,
+    deepLinkTab: 'signals',
+    telegramMessageId: sig.telegramMessageId,
+    chatId: process.env.TELEGRAM_CHAT_ID,
+    channelUsername: process.env.TELEGRAM_CHANNEL_USERNAME,
+  });
+  return sendServerTelegramHtml(tpl.html, {
+    replyMarkup: tpl.replyMarkup,
+    replyToMessageId: sig.telegramMessageId,
+  });
 }
 
-async function broadcastSlHitTelegramIfConfigured(sig: ServerDiscoveredSignal): Promise<void> {
-  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+async function broadcastSlHitTelegramIfConfigured(
+  sig: ServerDiscoveredSignal
+): Promise<ServerTelegramSendResult> {
+  if (sig.slAlertSent) return { status: 'SENT' };
   const px = sig.slHitPrice || sig.stopLoss;
   const roiLoss = -Math.abs(((px - sig.entryPrice) / Math.max(1e-9, sig.entryPrice)) * 100 * sig.recommendedLeverage);
-  const html =
-    `🛑 <b>SL HIT — Post-Mortem Queued (24/7 Server Bot)</b>\n` +
-    `🪙 Coin : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction} ${sig.recommendedLeverage}x)\n` +
-    `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → SL Hit : <code>$${formatPrice(px)}</code> (<b>${roiLoss.toFixed(1)}% ROI</b>)\n` +
-    `📊 Peak MFE : +${(sig.maxFavorableExcursionPct ?? 0).toFixed(2)}% • Audit recorded on server.`;
-
-  await sendServerTelegramHtml(html);
+  const tpl = formatServerBotTelegramMessage({
+    event: 'SL_HIT',
+    id: sig.id,
+    symbol: sig.symbol,
+    timeframe: sig.timeframe,
+    direction: sig.direction,
+    leverage: sig.recommendedLeverage,
+    entryPrice: sig.entryPrice,
+    stopLoss: sig.stopLoss,
+    originalStopLoss: sig.originalStopLoss,
+    targetPrice: px,
+    roiPct: roiLoss,
+    slTrailedToBreakeven: sig.slTrailedToBreakeven,
+    maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
+    deepLinkTab: 'portfolio',
+    telegramMessageId: sig.telegramMessageId,
+    chatId: process.env.TELEGRAM_CHAT_ID,
+    channelUsername: process.env.TELEGRAM_CHANNEL_USERNAME,
+  });
+  return sendServerTelegramHtml(tpl.html, {
+    replyMarkup: tpl.replyMarkup,
+    replyToMessageId: sig.telegramMessageId,
+  });
 }
 
 async function broadcastStaleTradeTelegramIfConfigured(
   sig: ServerDiscoveredSignal,
   reason: string
-): Promise<void> {
-  const pairLabel = sig.symbol.replace(/USDT$/, '/USDT');
+): Promise<ServerTelegramSendResult> {
   const ageHrs = ((Date.now() - sig.createdAt) / 3600000).toFixed(1);
-  const html =
-    `⏳ <b>EARLY_EXIT / STALE_TRADE Alert — 24/7 Server Bot</b>\n` +
-    `🪙 Pair : <code>${pairLabel}</code> (${sig.timeframe} · ${sig.direction})\n` +
-    `⏱️ Open Time : <b>${ageHrs}h</b> (> 24 bars / 6h without TP1)\n` +
-    `🛡️ Action : <code>${reason}</code>\n` +
-    `📌 Entry : <code>$${formatPrice(sig.entryPrice)}</code> → Tightened SL : <code>$${formatPrice(sig.stopLoss)}</code>`;
-
-  await sendServerTelegramHtml(html);
+  const tpl = formatServerBotTelegramMessage({
+    event: 'STALE_TRADE',
+    id: sig.id,
+    symbol: sig.symbol,
+    timeframe: sig.timeframe,
+    direction: sig.direction,
+    leverage: sig.recommendedLeverage,
+    entryPrice: sig.entryPrice,
+    stopLoss: sig.stopLoss,
+    originalStopLoss: sig.originalStopLoss,
+    ageHours: ageHrs,
+    reason,
+    slTrailedToBreakeven: sig.slTrailedToBreakeven,
+    deepLinkTab: 'portfolio',
+    telegramMessageId: sig.telegramMessageId,
+    chatId: process.env.TELEGRAM_CHAT_ID,
+    channelUsername: process.env.TELEGRAM_CHANNEL_USERNAME,
+  });
+  return sendServerTelegramHtml(tpl.html, {
+    replyMarkup: tpl.replyMarkup,
+    replyToMessageId: sig.telegramMessageId,
+  });
 }
 
 const ADMIN_APP_NAME = 'asraful-server-worker-admin';
@@ -1698,6 +1865,15 @@ export class Server247ScannerWorker {
           tpLevelsHit: Array.isArray(d.tpLevelsHit)
             ? d.tpLevelsHit.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n) && n >= 1)
             : undefined,
+          telegramMessageId:
+            typeof d.telegramMessageId === 'number' && Number.isInteger(d.telegramMessageId) && d.telegramMessageId > 0
+              ? d.telegramMessageId
+              : existingLocal?.telegramMessageId,
+          newAlertSent: Boolean(d.newAlertSent || existingLocal?.newAlertSent),
+          tp1AlertSent: Boolean(d.tp1AlertSent || existingLocal?.tp1AlertSent),
+          tp2AlertSent: Boolean(d.tp2AlertSent || existingLocal?.tp2AlertSent),
+          beAlertSent: Boolean(d.beAlertSent || existingLocal?.beAlertSent),
+          slAlertSent: Boolean(d.slAlertSent || existingLocal?.slAlertSent),
         });
         hydratedCount += 1;
       });
@@ -1780,6 +1956,19 @@ export class Server247ScannerWorker {
           if (sig.timeStopAlertAt) patch.timeStopAlertAt = sig.timeStopAlertAt;
           if (sig.earlyExitReason) patch.earlyExitReason = sig.earlyExitReason.slice(0, 160);
         }
+        const msgId =
+          (typeof sig.telegramMessageId === 'number' && sig.telegramMessageId > 0
+            ? sig.telegramMessageId
+            : undefined) ??
+          (typeof existingData.telegramMessageId === 'number' && existingData.telegramMessageId > 0
+            ? existingData.telegramMessageId
+            : undefined);
+        if (msgId) patch.telegramMessageId = msgId;
+        patch.newAlertSent = Boolean(sig.newAlertSent || existingData.newAlertSent);
+        patch.tp1AlertSent = Boolean(sig.tp1AlertSent || existingData.tp1AlertSent);
+        patch.tp2AlertSent = Boolean(sig.tp2AlertSent || existingData.tp2AlertSent);
+        patch.beAlertSent = Boolean(sig.beAlertSent || existingData.beAlertSent);
+        patch.slAlertSent = Boolean(sig.slAlertSent || existingData.slAlertSent);
         await docRef.set(patch, { merge: true });
         return;
       }
@@ -1824,6 +2013,14 @@ export class Server247ScannerWorker {
       if (sig.tp1HitAt) createDoc.tp1HitAt = sig.tp1HitAt;
       if (sig.slHitAt) createDoc.slHitAt = sig.slHitAt;
       if (typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0) createDoc.slHitPrice = sig.slHitPrice;
+      if (typeof sig.telegramMessageId === 'number' && sig.telegramMessageId > 0) {
+        createDoc.telegramMessageId = sig.telegramMessageId;
+      }
+      createDoc.newAlertSent = Boolean(sig.newAlertSent);
+      createDoc.tp1AlertSent = Boolean(sig.tp1AlertSent);
+      createDoc.tp2AlertSent = Boolean(sig.tp2AlertSent);
+      createDoc.beAlertSent = Boolean(sig.beAlertSent);
+      createDoc.slAlertSent = Boolean(sig.slAlertSent);
 
       await docRef.set(createDoc);
     } catch (err) {
@@ -2279,6 +2476,12 @@ export class Server247ScannerWorker {
           timeStopTriggered: existing.timeStopTriggered || Boolean(raw.timeStopTriggered),
           earlyExitReason: existing.earlyExitReason || raw.earlyExitReason,
           slBasisLabel: existing.slBasisLabel || raw.slBasisLabel,
+          telegramMessageId: existing.telegramMessageId ?? (typeof raw.telegramMessageId === 'number' ? raw.telegramMessageId : undefined),
+          newAlertSent: Boolean(existing.newAlertSent || raw.newAlertSent),
+          tp1AlertSent: Boolean(existing.tp1AlertSent || raw.tp1AlertSent),
+          tp2AlertSent: Boolean(existing.tp2AlertSent || raw.tp2AlertSent),
+          beAlertSent: Boolean(existing.beAlertSent || raw.beAlertSent),
+          slAlertSent: Boolean(existing.slAlertSent || raw.slAlertSent),
           updatedAt: now,
         }
       : {
@@ -2395,9 +2598,18 @@ export class Server247ScannerWorker {
               sig.updatedAt = Date.now();
               updatedCount += 1;
               const beKey = `${sig.id}:BE`;
-              if (!this.sentAlertKeys.has(beKey)) {
+              if (!sig.beAlertSent && !this.sentAlertKeys.has(beKey)) {
                 this.sentAlertKeys.add(beKey);
-                void broadcastBreakevenTelegramIfConfigured(sig);
+                void broadcastBreakevenTelegramIfConfigured(sig).then((res) => {
+                  if (res.status === 'SENT') {
+                    sig.beAlertSent = true;
+                    sig.updatedAt = Date.now();
+                    this.persistState();
+                    void this.persistSignalToFirestore(sig);
+                  } else {
+                    this.sentAlertKeys.delete(beKey);
+                  }
+                });
               }
             } else if (evalRes.updatedStopLoss && evalRes.updatedStopLoss !== sig.stopLoss && evalRes.signalStatus === 'ACTIVE') {
               sig.originalStopLoss = sig.originalStopLoss ?? sig.stopLoss;
@@ -2437,10 +2649,23 @@ export class Server247ScannerWorker {
                 sig.tpLevelsHit = Array.from(new Set([...prevHits, ...newLevels])).sort((a, b) => a - b);
                 updatedCount += 1;
                 for (const lvl of newLevels) {
+                  const alreadySent =
+                    (lvl === 1 && Boolean(sig.tp1AlertSent)) ||
+                    (lvl === 2 && Boolean(sig.tp2AlertSent));
                   const tpKey = `${sig.id}:TP${lvl}`;
-                  if (!this.sentAlertKeys.has(tpKey)) {
+                  if (!alreadySent && !this.sentAlertKeys.has(tpKey)) {
                     this.sentAlertKeys.add(tpKey);
-                    void broadcastTpHitTelegramIfConfigured(sig, lvl, evalRes.hitPrice);
+                    void broadcastTpHitTelegramIfConfigured(sig, lvl, evalRes.hitPrice).then((res) => {
+                      if (res.status === 'SENT') {
+                        if (lvl === 1) sig.tp1AlertSent = true;
+                        if (lvl === 2) sig.tp2AlertSent = true;
+                        sig.updatedAt = Date.now();
+                        this.persistState();
+                        void this.persistSignalToFirestore(sig);
+                      } else {
+                        this.sentAlertKeys.delete(tpKey);
+                      }
+                    });
                   }
                 }
               }
@@ -2459,9 +2684,18 @@ export class Server247ScannerWorker {
               sig.updatedAt = Date.now();
               updatedCount += 1;
               const slKey = `${sig.id}:SL`;
-              if (!this.sentAlertKeys.has(slKey)) {
+              if (!sig.slAlertSent && !this.sentAlertKeys.has(slKey)) {
                 this.sentAlertKeys.add(slKey);
-                void broadcastSlHitTelegramIfConfigured(sig);
+                void broadcastSlHitTelegramIfConfigured(sig).then((res) => {
+                  if (res.status === 'SENT') {
+                    sig.slAlertSent = true;
+                    sig.updatedAt = Date.now();
+                    this.persistState();
+                    void this.persistSignalToFirestore(sig);
+                  } else {
+                    this.sentAlertKeys.delete(slKey);
+                  }
+                });
               }
               void this.triggerBackgroundPythonPostMortem(sig, 'SL', sig.slHitAt, sig.slHitPrice);
             }
@@ -2947,6 +3181,11 @@ export class Server247ScannerWorker {
                 signalTier: tier,
                 signalStatus: 'ACTIVE',
                 telegramStatus: 'PENDING',
+                newAlertSent: false,
+                tp1AlertSent: false,
+                tp2AlertSent: false,
+                beAlertSent: false,
+                slAlertSent: false,
                 source: 'AUTO_SCANNER',
                 timeframe: item.tf,
                 slBasisLabel: `Structural OB/Swing - 0.5*ATR14`,
@@ -2989,12 +3228,14 @@ export class Server247ScannerWorker {
         .slice(0, MAX_NEW_SIGNALS_PER_CYCLE);
 
       for (const { sig } of topNew) {
-        const tgStatus = await broadcastTelegramIfConfigured(sig);
-        sig.telegramStatus = tgStatus;
-        if (tgStatus === 'SENT') {
+        const tgRes = await broadcastTelegramIfConfigured(sig);
+        sig.telegramStatus = tgRes.status;
+        if (tgRes.status === 'SENT') {
+          sig.newAlertSent = true;
+          if (tgRes.messageId) sig.telegramMessageId = tgRes.messageId;
           this.successfulBroadcasts += 1;
           this.lastBroadcastTimestamp = Date.now();
-        } else if (tgStatus === 'FAILED') {
+        } else if (tgRes.status === 'FAILED') {
           this.failedBroadcasts += 1;
         }
         this.signals.set(sig.id, sig);

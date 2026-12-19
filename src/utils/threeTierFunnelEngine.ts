@@ -1312,7 +1312,7 @@ export function evaluateThreeTierFunnel(
     // -------------------------------------------------------------------------
     // GROUP A: Trend & Moving Averages (Max 30 pts — 5 indicators x 6 pts)
     // -------------------------------------------------------------------------
-    // 1. EMA Ribbon (20/50/200)
+    // 1. EMA Ribbon (20/50/200) — Post-Mortem Audit Guards (Stretch <=1.2%, Z ±1.5σ, Gap >=0.15%, ADX >=22)
     let emaAligned5 = 0;
     for (let i = Math.max(0, n - 5); i < n; i++) {
       const ok = isLong
@@ -1322,22 +1322,42 @@ export function evaluateThreeTierFunnel(
     }
     const ema20Slope5 = ema20[n - 1] - ema20[Math.max(0, n - 6)];
     const ema20StretchPct = (Math.abs(lastClose - ema20[n - 1]) / Math.max(1e-9, ema20[n - 1])) * 100;
+    const ribbonGapPct = (Math.abs(ema20[n - 1] - ema50[n - 1]) / Math.max(1e-9, ema50[n - 1])) * 100;
+    const curAdxForEma = adx14Ser[n - 1] ?? 0;
+    const ribbonTangled = ribbonGapPct < 0.15;
+    const emaStretchBlocked =
+      (isLong ? lastClose > ema20[n - 1] : lastClose < ema20[n - 1]) && ema20StretchPct > 1.2;
+    const emaZBlocked = isLong ? curZ > 1.5 : curZ < -1.5;
+    const emaAnyNonBypass = curAdxForEma < 22 || ema20StretchPct > 1.2 || Math.abs(curZ) > 1.5;
+    const emaBlockedFlags: string[] = [];
+    if (emaStretchBlocked || ema20StretchPct > 1.2) emaBlockedFlags.push('EMA20_STRETCHED_WAIT_PULLBACK');
+    if (emaZBlocked || Math.abs(curZ) > 1.5) emaBlockedFlags.push('ZSCORE_ANTI_CHASE_BLOCKED');
+    if (ribbonTangled) emaBlockedFlags.push('NEUTRAL_TANGLED');
+    if (curAdxForEma < 22) emaBlockedFlags.push(`ADX_LT_22(${curAdxForEma.toFixed(1)})`);
+
+    const ind1Blocked = ribbonTangled || emaStretchBlocked || emaZBlocked || emaAnyNonBypass;
     const ind1Pass =
+      !ind1Blocked &&
       emaAligned5 >= 4 &&
-      (isLong ? ema20Slope5 > 0 : ema20Slope5 < 0) &&
-      ema20StretchPct <= 2.0;
-    const ind1Pts = ind1Pass ? 6 : emaAligned5 >= 3 && ema20StretchPct <= 2.2 ? 3 : 0;
+      (isLong ? ema20Slope5 > 0 : ema20Slope5 < 0);
+    const ind1Pts = ind1Pass ? 6 : !ind1Blocked && emaAligned5 >= 3 ? 3 : 0;
     groupAPts += ind1Pts;
+    if (emaStretchBlocked) {
+      blockReasons.push(`ema_ribbon: EMA20_STRETCHED_WAIT_PULLBACK (${ema20StretchPct.toFixed(2)}% > 1.2%)`);
+    }
+    if (emaZBlocked) {
+      blockReasons.push(`ema_ribbon: ZSCORE_ANTI_CHASE_BLOCKED (Z=${curZ >= 0 ? '+' : ''}${curZ.toFixed(2)}σ)`);
+    }
     indicators.push({
       index: 1,
       id: 'ema_ribbon',
       name: 'EMA Ribbon (20/50/200)',
       group: 'A',
-      status: ind1Pass ? 'PASS' : ema20StretchPct > 2.0 ? 'BLOCK' : 'NEUTRAL',
+      status: ind1Pass ? 'PASS' : emaStretchBlocked || emaZBlocked || ema20StretchPct > 1.2 || Math.abs(curZ) > 1.5 ? 'BLOCK' : 'NEUTRAL',
       pointsAwarded: ind1Pts,
       maxPoints: 6,
-      multiBarConfirmed: emaAligned5 >= 4,
-      reason: `${emaAligned5}/5 bars aligned, EMA20 slope ${ema20Slope5 >= 0 ? '+' : ''}${ema20Slope5.toFixed(5)}, stretch ${ema20StretchPct.toFixed(2)}% (<=2.0%)`,
+      multiBarConfirmed: emaAligned5 >= 4 && !ribbonTangled,
+      reason: `${emaAligned5}/5 bars aligned, gap ${ribbonGapPct.toFixed(2)}% (>=0.15%), stretch ${ema20StretchPct.toFixed(2)}% (<=1.2%), Z=${curZ >= 0 ? '+' : ''}${curZ.toFixed(2)}σ (±1.5σ), ADX ${curAdxForEma.toFixed(1)} (>=22)${emaBlockedFlags.length > 0 ? ` [${emaBlockedFlags.join(', ')}]` : ''}`,
     });
 
     // 2. Supertrend (10, 2.5 or 2.0 high-vol)
