@@ -267,9 +267,7 @@ import {
 } from './services/firebaseClient';
 import {
   GlobalPortfolioSummaryDoc,
-  computeCanonicalPortfolioSummary,
   subscribeGlobalPortfolioSummary,
-  syncAllDailySummariesToFirestore,
 } from './services/globalPortfolioSync';
 import { fetchSharedIndicatorWeightsFromFirestore } from './services/firestoreWeightsSync';
 import {
@@ -281,16 +279,9 @@ import {
 } from './services/pushNotificationService';
 import {
   clearPendingSyncStore,
-  clearSignalsInFirestore,
-  deleteSignalFromFirestore,
   fetchFirestoreSignalsOnce,
   FirestoreSyncFailure,
-  flushPendingSignalSyncs,
-  getPendingDeletedIds,
-  getPendingSignalIds,
-  getPendingSignalSyncCount,
   subscribeFirestoreSignals,
-  syncSignalToFirestore,
 } from './services/firestoreSignalsSync';
 
 const EMPTY_EQUITY_CURVE: { index: number; equity: number }[] = [];
@@ -666,22 +657,18 @@ export default function App() {
   const timeframeRef = useRef<Timeframe>(selectedTimeframe);
   const sniperModeRef = useRef<boolean>(sniperMode);
 
-  // Firebase Auth, 24/7 Mobile Push (FCM), and Cloud Firestore Signal Sync
+  // Firebase Auth, 24/7 Mobile Push (FCM), and Server-First Read-Only Firestore Feed
   const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
-  const [firebaseSignedIn, setFirebaseSignedIn] = useState<boolean>(false);
   const [firebaseUserEmail, setFirebaseUserEmail] = useState<string | null>(null);
   const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean>(false);
   const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
   const [firestoreSyncError, setFirestoreSyncError] = useState<FirestoreSyncFailure | null>(null);
-  const [queueSyncError, setQueueSyncError] = useState<{ code: string; message: string; path: string } | null>(null);
-  const [isFlushingQueue, setIsFlushingQueue] = useState<boolean>(false);
   const [pushEnabled, setPushEnabled] = useState<boolean>(() => getSavedPushPreferences().enabled);
   const [pushLoading, setPushLoading] = useState<boolean>(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
   const [pushNeedsVapidKey, setPushNeedsVapidKey] = useState<boolean>(false);
   const [pushTokenPreview, setPushTokenPreview] = useState<string>(() => getSavedPushPreferences().token);
   const [pushVapidKey, setPushVapidKey] = useState<string>(() => getSavedPushPreferences().vapidKey);
-  const [pendingCloudSyncCount, setPendingCloudSyncCount] = useState<number>(() => getPendingSignalSyncCount());
   const firestoreSyncedOnceRef = useRef<boolean>(false);
 
   // System Monitoring & Admin State
@@ -1296,30 +1283,20 @@ export default function App() {
     });
   }, []);
 
-  const pushSignalToCloud = useCallback((record: CentralSignalRecord) => {
-    if (record.source === 'TEST_SIGNAL' || record.source === 'HISTORICAL') return;
-    void syncSignalToFirestore(record)
-      .then(() => {
-        setPendingCloudSyncCount(getPendingSignalSyncCount());
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error('[Cloud Signal Sync Error]', msg);
-        setPendingCloudSyncCount(getPendingSignalSyncCount());
-        setFirestoreSyncError((prev) =>
-          prev ?? {
-            code: /permission/i.test(msg) ? 'permission-denied' : 'write-error',
-            message: msg,
-            path: `signals/${record.id}`,
-          }
-        );
-      });
+  // Server-First (Read-Only from Firestore): browser updates React state locally for live UI ticks
+  // while the 24/7 server/Termux scanner backend is the sole writer to Firestore.
+  const pushSignalToCloud = useCallback((_record: CentralSignalRecord) => {
+    // Intentionally read-only: signals are persisted server-side in Firestore.
+  }, []);
+
+  useEffect(() => {
+    // Purge any legacy queued browser writes left over in localStorage from older versions.
+    clearPendingSyncStore();
   }, []);
 
   useEffect(() => {
     const unsubscribe = subscribeFirebaseAuth(({ authReady, user }) => {
       setFirebaseAuthReady(authReady);
-      setFirebaseSignedIn(Boolean(user));
       setFirebaseUserEmail(user?.email || null);
       setFirebaseEmailVerified(Boolean(user?.emailVerified));
       if (user && !user.emailVerified) {
@@ -1327,42 +1304,9 @@ export default function App() {
           if (user.emailVerified) setFirebaseEmailVerified(true);
         }).catch(() => {});
       }
-      if (user) {
-        setQueueSyncError(null);
-      }
     });
     return unsubscribe;
   }, []);
-
-  const handleClearStuckQueue = useCallback(() => {
-    clearPendingSyncStore();
-    setPendingCloudSyncCount(0);
-    setQueueSyncError(null);
-  }, []);
-
-  const handleRetryPendingQueue = useCallback(async () => {
-    if (isFlushingQueue) return;
-    setIsFlushingQueue(true);
-    setQueueSyncError(null);
-    try {
-      const res = await flushPendingSignalSyncs();
-      setPendingCloudSyncCount(getPendingSignalSyncCount());
-      if (res.lastError && res.failed > 0) {
-        setQueueSyncError(res.lastError);
-      } else {
-        setQueueSyncError(null);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setQueueSyncError({
-        code: /permission/i.test(msg) ? 'permission-denied' : 'sync-error',
-        message: msg,
-        path: 'signals',
-      });
-    } finally {
-      setIsFlushingQueue(false);
-    }
-  }, [isFlushingQueue]);
 
   useEffect(() => {
     if (!firebaseAuthReady) return;
@@ -1397,33 +1341,6 @@ export default function App() {
 
     void hydrateSharedWeights();
 
-    if (firebaseEmailVerified) {
-      setIsFlushingQueue(true);
-      void flushPendingSignalSyncs()
-        .then((res) => {
-          if (!active) return;
-          setPendingCloudSyncCount(getPendingSignalSyncCount());
-          if (res.lastError && res.failed > 0) {
-            setQueueSyncError(res.lastError);
-          } else {
-            setQueueSyncError(null);
-          }
-        })
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn('Pending signal flush skipped:', msg);
-          if (active) {
-            setQueueSyncError({
-              code: /permission/i.test(msg) ? 'permission-denied' : 'sync-error',
-              message: msg,
-              path: 'signals',
-            });
-          }
-        })
-        .finally(() => {
-          if (active) setIsFlushingQueue(false);
-        });
-    }
     return () => {
       active = false;
     };
@@ -1431,8 +1348,6 @@ export default function App() {
 
   const applyCloudSignalsSnapshot = useCallback(
     (cloudSignals: CentralSignalRecord[], fromCache: boolean) => {
-      const pendingDeletedIds = getPendingDeletedIds();
-      const pendingUpsertIds = getPendingSignalIds();
       if (!fromCache || cloudSignals.length > 0) {
         firestoreSyncedOnceRef.current = true;
       }
@@ -1443,7 +1358,6 @@ export default function App() {
         const nextRecords: CentralSignalRecord[] = [];
 
         for (const cloudSig of cloudSignals) {
-          if (pendingDeletedIds.has(cloudSig.id)) continue;
           cloudIdSet.add(cloudSig.id);
           const existing = prevMap.get(cloudSig.id);
           const mergedTpTargets =
@@ -1510,11 +1424,10 @@ export default function App() {
           nextRecords.push(normalized);
         }
 
-        // Preserve only unsynced pending local writes or live server-discovered signals not yet mirrored to Firestore
+        // Preserve only live server-discovered signals not yet mirrored to Firestore
         for (const localSig of prev) {
-          if (cloudIdSet.has(localSig.id) || pendingDeletedIds.has(localSig.id)) continue;
+          if (cloudIdSet.has(localSig.id)) continue;
           if (
-            pendingUpsertIds.has(localSig.id) ||
             localSig.id.startsWith('srv_') ||
             localSig.source === 'AUTO_SCANNER' ||
             localSig.source === 'LIVE_SCANNER'
@@ -1741,50 +1654,8 @@ export default function App() {
     return unsubscribe;
   }, [firebaseAuthReady]);
 
-  // 3. Debounced publisher: permanently saves `/global_portfolio/summary` (Today) AND
-  //    `/global_portfolio/{YYYY-MM-DD}` (per-day historical daily summaries) in Firestore.
-  const lastPortfolioSyncSigRef = useRef<string>('');
-  useEffect(() => {
-    if (!firebaseAuthReady || !firebaseEmailVerified || !firestoreSyncedOnceRef.current) return;
-
-    const discoveredPriceMap: Record<string, number> = {};
-    for (const p of discoveredPairs) {
-      const liveMark =
-        p.markPrice || p.prices?.binance || p.prices?.bybit || p.prices?.okx || p.prices?.bitget || 0;
-      if (Number.isFinite(liveMark) && liveMark > 0) {
-        discoveredPriceMap[p.symbol.toUpperCase()] = liveMark;
-      }
-    }
-
-    const metrics = computeCanonicalPortfolioSummary(
-      signalCenterRecords,
-      rtStats.livePrices,
-      discoveredPriceMap
-    );
-    const sigKey = `${metrics.dateKey}|${metrics.totalCoins}|${metrics.gainers10Count}|${metrics.lossCount}|${metrics.totalSignalsAllTime}|${metrics.activeSignalsCount}|${metrics.tpHitCount}|${metrics.slHitCount}|${metrics.winRatePct}`;
-    if (sigKey === lastPortfolioSyncSigRef.current) return;
-
-    const timer = window.setTimeout(() => {
-      lastPortfolioSyncSigRef.current = sigKey;
-      void syncAllDailySummariesToFirestore(signalCenterRecords, {
-        livePrices: rtStats.livePrices,
-        discoveredPriceMap,
-      }).catch((err) => {
-        console.error(
-          '[Global Portfolio Daily Summary Sync Error]',
-          err instanceof Error ? err.message : err
-        );
-      });
-    }, 1500);
-
-    return () => clearTimeout(timer);
-  }, [
-    firebaseAuthReady,
-    firebaseEmailVerified,
-    signalCenterRecords,
-    rtStats.livePrices,
-    discoveredPairs,
-  ]);
+  // 3. Server-First (Read-Only from Firestore): `/global_portfolio/summary` and daily docs
+  //    are published exclusively by the 24/7 server/Termux scanner backend.
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -2561,12 +2432,11 @@ export default function App() {
         const serverSignals: any[] = Array.isArray(payload?.signals) ? payload.signals : [];
         if (serverSignals.length === 0 || !active) return;
 
-        const pendingDeletedIds = getPendingDeletedIds();
         const normalizedIncoming: CentralSignalRecord[] = [];
 
         for (const raw of serverSignals) {
           const id = String(raw?.id || '').trim();
-          if (!id || pendingDeletedIds.has(id)) continue;
+          if (!id) continue;
 
           const entryVal = Number(raw.entryPrice) || 0;
           if (!Number.isFinite(entryVal) || entryVal <= 0) continue;
@@ -4511,9 +4381,6 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id }),
     }).catch(() => {});
-    void deleteSignalFromFirestore(id)
-      .then(() => setPendingCloudSyncCount(getPendingSignalSyncCount()))
-      .catch(() => {});
   }, []);
 
   const handleExportHistory = useCallback(() => {
@@ -4549,7 +4416,7 @@ export default function App() {
         res.merged.forEach((sig) => pushSignalToCloud(sig));
         setHistoryImportMessage({
           type: 'success',
-          text: `Restored ${res.importedCount} signals from backup and synced to Firestore (${res.merged.length} total saved).`,
+          text: `Restored ${res.importedCount} signals into local view (${res.merged.length} total; Server-First feed is read-only from Firestore).`,
         });
       } catch (err: any) {
         setHistoryImportMessage({
@@ -4562,18 +4429,15 @@ export default function App() {
   );
 
   const handleConfirmClearHistory = useCallback(() => {
-    const idsToDelete = signalCenterRecords.map((s) => s.id);
     clearPersistedSignals();
+    clearPendingSyncStore();
     setSignalCenterRecords([]);
     setConfirmClearHistory(false);
     setHistoryImportMessage({
       type: 'success',
-      text: 'Cleared all persisted signal history from cloud & local cache.',
+      text: 'Cleared local signal cache. The live server feed remains read-only from Firestore.',
     });
-    void clearSignalsInFirestore(idsToDelete)
-      .then(() => setPendingCloudSyncCount(getPendingSignalSyncCount()))
-      .catch(() => {});
-  }, [signalCenterRecords]);
+  }, []);
 
   const tpWins = signalCenterRecords.filter((s) => s.signalStatus === 'TP HIT' || Boolean(s.tpTargets?.[0]?.hit)).length;
   const slLosses = signalCenterRecords.filter((s) => s.signalStatus === 'SL HIT' && !s.slTrailedToBreakeven && !s.tpTargets?.[0]?.hit).length;
@@ -5883,15 +5747,6 @@ export default function App() {
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {firestoreSyncError.code === 'permission-denied' && !firebaseSignedIn && (
-              <button
-                type="button"
-                onClick={() => void signInWithGoogleForSync()}
-                className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
-              >
-                Sign in with Google
-              </button>
-            )}
             <button
               type="button"
               onClick={() => void refreshFirestoreSignalsNow()}
@@ -5906,57 +5761,6 @@ export default function App() {
               className="px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-bold text-[11px] cursor-pointer"
             >
               ✕
-            </button>
-          </div>
-        </div>
-      )}
-
-      {pendingCloudSyncCount > 0 && (
-        <div
-          className={`border-b px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
-            firebaseSignedIn && queueSyncError
-              ? 'bg-amber-950/50 border-amber-500/35'
-              : 'bg-cyan-950/50 border-cyan-500/30'
-          }`}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <span className={firebaseSignedIn && queueSyncError ? 'text-amber-200 font-medium' : 'text-cyan-200 font-medium'}>
-              {pendingCloudSyncCount} browser signal{pendingCloudSyncCount === 1 ? '' : 's'} queued for Cloud Sync across Preview, Web App &amp; APK.
-            </span>
-            {firebaseSignedIn && queueSyncError && (
-              <span
-                className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-400/40 text-rose-200 text-[10px] font-mono font-bold"
-                title={queueSyncError.message}
-              >
-                {queueSyncError.code}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {!firebaseSignedIn ? (
-              <button
-                type="button"
-                onClick={() => void signInWithGoogleForSync()}
-                className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
-              >
-                Sign in with Google to Sync Now
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={isFlushingQueue}
-                onClick={() => void handleRetryPendingQueue()}
-                className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-[11px] transition-colors cursor-pointer"
-              >
-                {isFlushingQueue ? 'Syncing...' : 'Retry Sync'}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={handleClearStuckQueue}
-              className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600/70 text-slate-200 font-bold text-[11px] transition-colors cursor-pointer"
-            >
-              Clear Stuck Queue
             </button>
           </div>
         </div>
@@ -8563,8 +8367,8 @@ export default function App() {
                   <div className="text-white font-bold mt-1">{p10Wins} TP / {p10Losses} SL</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                  <div className="text-slate-400 text-[10px]">CLOUD SYNC QUEUE</div>
-                  <div className="text-cyan-400 font-bold mt-1">{pendingCloudSyncCount} Pending</div>
+                  <div className="text-slate-400 text-[10px]">CLOUD FEED MODE</div>
+                  <div className="text-emerald-400 font-bold mt-1">Read-Only (Server-First)</div>
                 </div>
               </div>
             </div>
@@ -9300,8 +9104,8 @@ export default function App() {
                 </div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                <div className="text-slate-400 text-[10px]">PENDING CLOUD SYNC</div>
-                <div className="text-cyan-400 font-bold mt-1">{pendingCloudSyncCount} Pending</div>
+                <div className="text-slate-400 text-[10px]">CLOUD FEED MODE</div>
+                <div className="text-emerald-400 font-bold mt-1">Read-Only (Server-First)</div>
               </div>
             </div>
 
@@ -9391,8 +9195,8 @@ export default function App() {
               </div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
-              <div className="text-slate-400 text-[10px]">CLOUD SYNC QUEUE</div>
-              <div className="text-cyan-400 font-bold mt-1">{pendingCloudSyncCount} PENDING</div>
+              <div className="text-slate-400 text-[10px]">CLOUD FEED MODE</div>
+              <div className="text-emerald-400 font-bold mt-1">READ-ONLY (SERVER-FIRST)</div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
               <div className="text-slate-400 text-[10px]">SUCCESSFUL BROADCASTS</div>
