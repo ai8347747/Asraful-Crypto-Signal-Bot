@@ -2603,26 +2603,57 @@ export default function App() {
                   newlyResolved.push(incoming);
                 }
               } else {
-                const incomingResolved =
-                  incoming.signalStatus === 'TP HIT' ||
-                  incoming.signalStatus === 'SL HIT' ||
+                const isClosedStatus = (st: CentralSignalRecord['signalStatus']) =>
+                  st === 'CLOSED_BE_TP1' ||
+                  st === 'TP1_SECURED' ||
+                  st === 'SL HIT' ||
+                  st === 'SL_HIT' ||
+                  st === 'EXPIRED' ||
+                  st === 'REJECTED';
+                const incomingFinalClosed =
+                  isClosedStatus(incoming.signalStatus) ||
                   (incoming.signalStatus === 'COMPLETED' && !incoming.slTrailedToBreakeven);
+                const incomingResolved =
+                  incomingFinalClosed || incoming.signalStatus === 'TP HIT';
                 const existingBeCompleted =
                   existing.signalStatus === 'COMPLETED' && Boolean(existing.slTrailedToBreakeven);
-                const existingResolved =
-                  existing.signalStatus === 'TP HIT' ||
-                  existing.signalStatus === 'SL HIT' ||
+                const existingFinalClosed =
+                  isClosedStatus(existing.signalStatus) ||
                   (existing.signalStatus === 'COMPLETED' && !existing.slTrailedToBreakeven);
-                if (incomingResolved && !existingResolved) {
+                const existingResolved =
+                  existingFinalClosed || existing.signalStatus === 'TP HIT';
+
+                const mergedHighSince = Math.max(
+                  existing.highSinceSignal ?? existing.entryPrice ?? 0,
+                  incoming.highSinceSignal ?? incoming.entryPrice ?? 0
+                );
+                const lowCandidates = [
+                  existing.lowSinceSignal ?? existing.entryPrice ?? 0,
+                  incoming.lowSinceSignal ?? incoming.entryPrice ?? 0,
+                ].filter((n) => n > 0);
+                const mergedLowSince = lowCandidates.length > 0 ? Math.min(...lowCandidates) : undefined;
+
+                if ((incomingFinalClosed && !existingFinalClosed) || (incomingResolved && !existingResolved)) {
+                  const isBeClosed =
+                    incoming.signalStatus === 'CLOSED_BE_TP1' ||
+                    incoming.signalStatus === 'TP1_SECURED';
                   const merged: CentralSignalRecord = {
                     ...existing,
                     signalStatus: incoming.signalStatus,
+                    tp1Hit: Boolean(existing.tp1Hit || incoming.tp1Hit || isBeClosed || incoming.signalStatus === 'TP HIT'),
                     slTrailedToBreakeven:
                       existing.slTrailedToBreakeven || incoming.slTrailedToBreakeven,
                     stopLoss: incoming.slTrailedToBreakeven ? incoming.stopLoss : existing.stopLoss,
                     slBasisLabel: incoming.slBasisLabel ?? existing.slBasisLabel,
                     slHitAt: incoming.slHitAt ?? existing.slHitAt,
                     slHitPrice: incoming.slHitPrice ?? existing.slHitPrice,
+                    closedAt: incoming.closedAt ?? existing.closedAt,
+                    closedPrice: incoming.closedPrice ?? existing.closedPrice,
+                    closeReason: incoming.closeReason ?? existing.closeReason,
+                    finalRoiPct: incoming.finalRoiPct ?? existing.finalRoiPct,
+                    roiPct: incoming.finalRoiPct ?? incoming.roiPct ?? existing.roiPct,
+                    highSinceSignal: mergedHighSince > 0 ? mergedHighSince : undefined,
+                    lowSinceSignal: mergedLowSince,
                     maxFavorableExcursionPct: Math.max(
                       existing.maxFavorableExcursionPct ?? 0,
                       incoming.maxFavorableExcursionPct ?? 0
@@ -2631,7 +2662,7 @@ export default function App() {
                     timeStopAlertAt: incoming.timeStopAlertAt ?? existing.timeStopAlertAt,
                     earlyExitReason: incoming.earlyExitReason ?? existing.earlyExitReason,
                     tpTargets:
-                      incoming.signalStatus === 'TP HIT' && existing.tpTargets?.length
+                      (incoming.signalStatus === 'TP HIT' || isBeClosed) && existing.tpTargets?.length
                         ? existing.tpTargets.map((t, idx) =>
                             idx === 0 && !t.hit ? { ...t, hit: true, hitTimestamp: Date.now() } : t
                           )
@@ -2640,7 +2671,7 @@ export default function App() {
                   map.set(incoming.id, merged);
                   newlyResolved.push(merged);
                   changed = true;
-                } else if (!existingResolved && !incomingResolved) {
+                } else if (!existingFinalClosed && !incomingFinalClosed) {
                   const beUpdated = Boolean(incoming.slTrailedToBreakeven && !existing.slTrailedToBreakeven);
                   const tsUpdated = Boolean(incoming.timeStopTriggered && !existing.timeStopTriggered);
                   const nextMfe = Math.max(
@@ -2648,7 +2679,11 @@ export default function App() {
                     incoming.maxFavorableExcursionPct ?? 0
                   );
                   const mfeUpdated = nextMfe > (existing.maxFavorableExcursionPct ?? 0);
-                  if (beUpdated || tsUpdated || mfeUpdated || existingBeCompleted) {
+                  const extremesUpdated =
+                    (mergedHighSince > 0 && mergedHighSince > (existing.highSinceSignal ?? 0)) ||
+                    (mergedLowSince !== undefined &&
+                      (existing.lowSinceSignal === undefined || mergedLowSince < existing.lowSinceSignal));
+                  if (beUpdated || tsUpdated || mfeUpdated || extremesUpdated || existingBeCompleted) {
                     map.set(incoming.id, {
                       ...existing,
                       signalStatus: existingBeCompleted ? 'ACTIVE' : existing.signalStatus,
@@ -2660,6 +2695,8 @@ export default function App() {
                           ? incoming.stopLoss
                           : existing.stopLoss,
                       slBasisLabel: incoming.slBasisLabel ?? existing.slBasisLabel,
+                      highSinceSignal: mergedHighSince > 0 ? mergedHighSince : existing.highSinceSignal,
+                      lowSinceSignal: mergedLowSince ?? existing.lowSinceSignal,
                       maxFavorableExcursionPct: nextMfe,
                       timeStopTriggered: Boolean(existing.timeStopTriggered || incoming.timeStopTriggered),
                       timeStopAlertAt: incoming.timeStopAlertAt ?? existing.timeStopAlertAt,
@@ -2702,7 +2739,9 @@ export default function App() {
     const reconcileActiveSignalsAgainstExchange = async () => {
       try {
         const currentSignals = signalCenterRecordsRef.current;
-        const activeSignals = currentSignals.filter((s) => s.signalStatus === 'ACTIVE').slice(0, 40);
+        const activeSignals = currentSignals
+          .filter((s) => s.signalStatus === 'ACTIVE' || s.signalStatus === 'TP HIT')
+          .slice(0, 60);
         if (activeSignals.length === 0 || !active) return;
 
         // Ensure every active signal is registered with the 24/7 server worker so monitoring persists after browser close
@@ -2724,6 +2763,10 @@ export default function App() {
                 stopLoss: sig.stopLoss,
                 originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
                 slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+                tp1Hit: Boolean(sig.tp1Hit),
+                tp1HitAt: sig.tp1HitAt,
+                highSinceSignal: sig.highSinceSignal,
+                lowSinceSignal: sig.lowSinceSignal,
                 tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
                 tp2: sig.tpTargets?.[1]?.price ?? sig.tp2,
                 tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
@@ -2755,11 +2798,17 @@ export default function App() {
               timeframe: sig.timeframe,
               entryPrice: sig.entryPrice || sig.entry,
               stopLoss: sig.stopLoss,
+              originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
               tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
               tp2: sig.tpTargets?.[1]?.price ?? sig.tp2,
               tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
               recommendedLeverage: sig.recommendedLeverage || 10,
               slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+              tp1Hit: Boolean(sig.tp1Hit),
+              tp1HitAt: sig.tp1HitAt,
+              signalStatus: sig.signalStatus,
+              highSinceSignal: sig.highSinceSignal,
+              lowSinceSignal: sig.lowSinceSignal,
               maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
               timeStopTriggered: Boolean(sig.timeStopTriggered),
               createdAt: sig.createdAt,
@@ -2781,10 +2830,55 @@ export default function App() {
           let anyChanged = false;
           const next = prev.map((sig) => {
             const evalRes = resultMap.get(sig.id);
-            if (!evalRes || sig.signalStatus !== 'ACTIVE') return sig;
+            if (!evalRes || (sig.signalStatus !== 'ACTIVE' && sig.signalStatus !== 'TP HIT')) return sig;
 
             const entry = sig.entryPrice || sig.entry || 0;
             const hitLevels: number[] = Array.isArray(evalRes.tpLevelsHit) ? evalRes.tpLevelsHit : [];
+
+            if (evalRes.signalStatus === 'CLOSED_BE_TP1' || evalRes.signalStatus === 'TP1_SECURED') {
+              anyChanged = true;
+              const tp1At = sig.tp1HitAt || evalRes.hitAt || now;
+              const updatedTargets = (sig.tpTargets || []).map((tp) => {
+                if (tp.hit) return tp;
+                if (hitLevels.includes(tp.level) || tp.level === 1) {
+                  return { ...tp, hit: true, hitTimestamp: tp1At };
+                }
+                return tp;
+              });
+              const lev = sig.recommendedLeverage || 10;
+              const nextMfe = Math.max(
+                sig.maxFavorableExcursionPct ?? 0,
+                Number(evalRes.maxFavorableExcursionPct) || 0
+              );
+              const tp1Price = updatedTargets[0]?.price ?? sig.tp1 ?? entry;
+              const tp1Roi = entry > 0 ? Math.max(10, (Math.abs(tp1Price - entry) / entry) * lev * 100) : 10;
+              const lockedFinal =
+                typeof evalRes.finalRoiPct === 'number' && Number.isFinite(evalRes.finalRoiPct)
+                  ? evalRes.finalRoiPct
+                  : Number(Math.max(10, tp1Roi).toFixed(1));
+              const updatedSig: CentralSignalRecord = {
+                ...sig,
+                signalStatus: 'CLOSED_BE_TP1',
+                tp1Hit: true,
+                tp1HitAt: tp1At,
+                tpTargets: updatedTargets,
+                slTrailedToBreakeven: true,
+                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
+                stopLoss: roundCalcPrice(evalRes.updatedStopLoss ?? sig.stopLoss ?? entry),
+                slBasisLabel: evalRes.slBasisLabel || 'Closed @ BE ✓ (TP1 Secured)',
+                closedAt: evalRes.closedAt || evalRes.hitAt || now,
+                closedPrice: evalRes.closedPrice || evalRes.hitPrice || sig.stopLoss || entry,
+                closeReason: evalRes.closeReason || 'BE_SL_HIT_AFTER_TP1',
+                finalRoiPct: lockedFinal,
+                roiPct: lockedFinal,
+                peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev, lockedFinal).toFixed(1)),
+                maxFavorableExcursionPct: nextMfe,
+                highSinceSignal: Math.max(sig.highSinceSignal ?? entry, Number(evalRes.highSinceSignal) || entry),
+                lowSinceSignal: Math.min(sig.lowSinceSignal ?? entry, Number(evalRes.lowSinceSignal) > 0 ? Number(evalRes.lowSinceSignal) : entry),
+              };
+              changedSignals.push(updatedSig);
+              return updatedSig;
+            }
 
             if (evalRes.signalStatus === 'TP HIT') {
               anyChanged = true;
@@ -2811,6 +2905,7 @@ export default function App() {
               const updatedSig: CentralSignalRecord = {
                 ...sig,
                 signalStatus: 'TP HIT',
+                tp1Hit: true,
                 tp1HitAt: tp1At,
                 tpTargets: updatedTargets,
                 slTrailedToBreakeven: true,
@@ -2823,6 +2918,8 @@ export default function App() {
                 roiPct: Number(Math.max(liveRoi, 10).toFixed(1)),
                 peakRoiPct: Number(peakRoi.toFixed(1)),
                 maxFavorableExcursionPct: nextMfe,
+                highSinceSignal: Math.max(sig.highSinceSignal ?? entry, Number(evalRes.highSinceSignal) || entry),
+                lowSinceSignal: Math.min(sig.lowSinceSignal ?? entry, Number(evalRes.lowSinceSignal) > 0 ? Number(evalRes.lowSinceSignal) : entry),
               };
               changedSignals.push(updatedSig);
               return updatedSig;
@@ -2858,13 +2955,15 @@ export default function App() {
             if (evalRes.signalStatus === 'SL HIT') {
               anyChanged = true;
               const lev = sig.recommendedLeverage || 10;
-              const slPx = evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
+              const slPx = evalRes.closedPrice || evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
               const nextMfe = Math.max(
                 sig.maxFavorableExcursionPct ?? 0,
                 Number(evalRes.maxFavorableExcursionPct) || 0
               );
               const slRoi =
-                entry > 0
+                typeof evalRes.finalRoiPct === 'number' && Number.isFinite(evalRes.finalRoiPct)
+                  ? evalRes.finalRoiPct
+                  : entry > 0
                   ? ((sig.direction === 'LONG' ? slPx - entry : entry - slPx) / entry) * lev * 100
                   : 0;
               const updatedSig: CentralSignalRecord = {
@@ -2872,9 +2971,15 @@ export default function App() {
                 signalStatus: 'SL HIT',
                 slHitAt: evalRes.hitAt || now,
                 slHitPrice: slPx,
+                closedAt: evalRes.closedAt || evalRes.hitAt || now,
+                closedPrice: slPx,
+                closeReason: evalRes.closeReason || (sig.slTrailedToBreakeven ? 'BE_SL_HIT' : 'SL_HIT'),
+                finalRoiPct: Number(slRoi.toFixed(1)),
                 roiPct: Number(slRoi.toFixed(1)),
                 peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev).toFixed(1)),
                 maxFavorableExcursionPct: nextMfe,
+                highSinceSignal: Math.max(sig.highSinceSignal ?? entry, Number(evalRes.highSinceSignal) || entry),
+                lowSinceSignal: Math.min(sig.lowSinceSignal ?? entry, Number(evalRes.lowSinceSignal) > 0 ? Number(evalRes.lowSinceSignal) : entry),
               };
               changedSignals.push(updatedSig);
               return updatedSig;
@@ -3028,8 +3133,9 @@ export default function App() {
     rtEngineRef.current?.forceEvaluateAll();
   }, [selectedTimeframe, sniperMode]);
 
-  // Real-Time Automatic TP1–TP8 & Stop-Loss Status Tracker (100% live WebSocket prices)
+  // Real-Time Automatic TP1–TP8, Global BE/SL Closure & High/Low Tracker (100% live WebSocket prices)
   const lastTpSlSweepAtRef = useRef<number>(0);
+  const lastExtremeCloudSyncRef = useRef<Record<string, number>>({});
   useEffect(() => {
     const now = Date.now();
     if (now - lastTpSlSweepAtRef.current < 1200) return;
@@ -3061,8 +3167,18 @@ export default function App() {
 
         const isLong = sig.direction === 'LONG';
         const sigLev = sig.recommendedLeverage || 10;
+        const signedLiveRoi = ((isLong ? livePx - entry : entry - livePx) / entry) * sigLev * 100;
         const spotFavPct = Math.max(0, ((isLong ? livePx - entry : entry - livePx) / entry) * 100);
         const liveRoiPct = spotFavPct * sigLev;
+
+        const prevHigh = sig.highSinceSignal && sig.highSinceSignal > 0 ? sig.highSinceSignal : entry;
+        const prevLow = sig.lowSinceSignal && sig.lowSinceSignal > 0 ? sig.lowSinceSignal : entry;
+        const nextHighSinceSignal = Math.max(prevHigh, entry, livePx);
+        const nextLowSinceSignal = Math.min(prevLow, entry, livePx);
+        const extremeChanged = isLong
+          ? nextHighSinceSignal > prevHigh
+          : nextLowSinceSignal < prevLow;
+
         const prevMfe = sig.maxFavorableExcursionPct ?? 0;
         const nextMfe = Math.max(prevMfe, Number(spotFavPct.toFixed(2)));
         const is15m = String(sig.timeframe || '15m').toUpperCase() === '15M';
@@ -3078,8 +3194,15 @@ export default function App() {
           return tp;
         });
 
-        const tp1JustOrAlreadyHit = Boolean(updatedTargets[0]?.hit) || liveRoiPct >= 10;
-        const anyTpHit = updatedTargets.some((t) => Boolean(t.hit));
+        const tp1AlreadyHit =
+          Boolean(sig.tp1Hit) ||
+          Boolean(sig.tp1HitAt) ||
+          sig.signalStatus === 'TP HIT' ||
+          Boolean(sig.tpTargets?.[0]?.hit);
+        const tp1JustHitNow = !tp1AlreadyHit && (Boolean(updatedTargets[0]?.hit) || liveRoiPct >= 10);
+        const tp1Hit = tp1AlreadyHit || tp1JustHitNow;
+        const anyTpHit = updatedTargets.some((t) => Boolean(t.hit)) || tp1Hit;
+
         let nextStatus: CentralSignalRecord['signalStatus'] =
           sig.signalStatus === 'COMPLETED' && Boolean(sig.slTrailedToBreakeven)
             ? 'ACTIVE'
@@ -3094,16 +3217,20 @@ export default function App() {
 
         let nextSlHitAt = sig.slHitAt;
         let nextSlHitPrice = sig.slHitPrice;
+        let nextClosedAt = sig.closedAt;
+        let nextClosedPrice = sig.closedPrice;
+        let nextCloseReason = sig.closeReason;
+        let nextFinalRoiPct = sig.finalRoiPct;
         let nextTimeStopTriggered = Boolean(sig.timeStopTriggered);
         let nextTimeStopAlertAt = sig.timeStopAlertAt;
         let nextEarlyExitReason = sig.earlyExitReason;
 
-        if (tp1JustOrAlreadyHit) {
-          if (sig.signalStatus === 'ACTIVE') {
+        if (tp1Hit) {
+          if (sig.signalStatus === 'ACTIVE' || isRecoverableBe) {
             nextStatus = 'TP HIT';
           }
           // Automatically trail Stop-Loss to breakeven once TP1 (10% ROI) locks Win status
-          if (!slTrailedToBreakeven) {
+          if (!slTrailedToBreakeven || (isLong ? nextStopLoss < entry : nextStopLoss > entry)) {
             slTrailedToBreakeven = true;
             nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
             nextStopLoss = roundCalcPrice(entry);
@@ -3160,20 +3287,42 @@ export default function App() {
               }
             }
           }
+        }
 
-          // Check exit against real Stop-Loss only when NOT on Breakeven (BE stays ACTIVE until TP1 or real SL)
-          const realTargetSl = sig.originalStopLoss ?? nextStopLoss;
-          if (
-            !anyTpHit &&
-            !slTrailedToBreakeven &&
-            nextStatus === 'ACTIVE' &&
-            Number.isFinite(realTargetSl) &&
-            realTargetSl > 0 &&
-            (isLong ? livePx <= realTargetSl : livePx >= realTargetSl)
-          ) {
+        // GLOBAL ACTIVE SL / BREAK-EVEN CLOSURE (NEVER skipped when tp1Hit === true or slTrailedToBreakeven === true!)
+        const activeSlPrice =
+          Number.isFinite(nextStopLoss) && nextStopLoss > 0
+            ? nextStopLoss
+            : Number(nextOriginalSl ?? sig.originalStopLoss ?? 0);
+        const slOrBeBreached =
+          !tp1JustHitNow &&
+          Number.isFinite(activeSlPrice) &&
+          activeSlPrice > 0 &&
+          (isLong ? livePx <= activeSlPrice : livePx >= activeSlPrice);
+
+        if (slOrBeBreached) {
+          if (tp1Hit) {
+            const tp1TargetPx = updatedTargets[0]?.price ?? sig.tp1 ?? entry;
+            const tp1TargetRoi =
+              entry > 0 ? Math.max(10, (Math.abs(tp1TargetPx - entry) / entry) * sigLev * 100) : 10;
+            const realizedBeRoi =
+              entry > 0
+                ? ((isLong ? activeSlPrice - entry : entry - activeSlPrice) / entry) * sigLev * 100
+                : 0;
+            nextStatus = 'CLOSED_BE_TP1';
+            nextSlBasisLabel = 'Closed @ BE ✓ (TP1 Secured)';
+            nextClosedAt = now;
+            nextClosedPrice = activeSlPrice;
+            nextCloseReason = 'BE_SL_HIT_AFTER_TP1';
+            nextFinalRoiPct = Number(Math.max(10, tp1TargetRoi, realizedBeRoi).toFixed(1));
+          } else {
             nextStatus = 'SL HIT';
             nextSlHitAt = sig.slHitAt || now;
-            nextSlHitPrice = sig.slHitPrice || livePx;
+            nextSlHitPrice = livePx;
+            nextClosedAt = now;
+            nextClosedPrice = livePx;
+            nextCloseReason = slTrailedToBreakeven ? 'BE_SL_HIT' : 'SL_HIT';
+            nextFinalRoiPct = Number(signedLiveRoi.toFixed(1));
           }
         }
 
@@ -3182,25 +3331,27 @@ export default function App() {
           nextStopLoss !== sig.stopLoss;
         const mfeChanged = nextMfe > prevMfe;
         const timeStopChanged = nextTimeStopTriggered !== Boolean(sig.timeStopTriggered);
-        if (!targetsChanged && !slChanged && !mfeChanged && !timeStopChanged && nextStatus === sig.signalStatus) {
+        const statusChanged = nextStatus !== sig.signalStatus;
+        if (!targetsChanged && !slChanged && !mfeChanged && !extremeChanged && !timeStopChanged && !statusChanged) {
           return sig;
         }
         anyChanged = true;
-        const signedLiveRoi =
-          entry > 0
-            ? ((isLong ? livePx - entry : entry - livePx) / entry) * sigLev * 100
-            : 0;
+
         const nextTp1HitAt =
           sig.tp1HitAt ??
           updatedTargets.find((t) => t.level === 1 && t.hit)?.hitTimestamp ??
-          (nextStatus === 'TP HIT' ? now : undefined);
+          (tp1Hit ? now : undefined);
         const nextPeakRoiPct = Number(
-          Math.max(sig.peakRoiPct ?? 0, nextMfe * sigLev, signedLiveRoi).toFixed(1)
+          Math.max(sig.peakRoiPct ?? 0, nextMfe * sigLev, nextFinalRoiPct ?? signedLiveRoi).toFixed(1)
         );
+        const lockedOrLiveRoi =
+          nextFinalRoiPct !== undefined ? nextFinalRoiPct : Number(signedLiveRoi.toFixed(1));
+
         const updatedSig: CentralSignalRecord = {
           ...sig,
           tpTargets: updatedTargets,
           signalStatus: nextStatus,
+          tp1Hit,
           tp1HitAt: nextTp1HitAt,
           slTrailedToBreakeven,
           originalStopLoss: nextOriginalSl,
@@ -3211,14 +3362,24 @@ export default function App() {
           slRoiPercent: nextSlRoiPercent,
           slHitAt: nextSlHitAt,
           slHitPrice: nextSlHitPrice,
-          roiPct: Number(signedLiveRoi.toFixed(1)),
+          closedAt: nextClosedAt,
+          closedPrice: nextClosedPrice,
+          closeReason: nextCloseReason,
+          finalRoiPct: nextFinalRoiPct,
+          roiPct: lockedOrLiveRoi,
           peakRoiPct: nextPeakRoiPct,
+          highSinceSignal: nextHighSinceSignal,
+          lowSinceSignal: nextLowSinceSignal,
           maxFavorableExcursionPct: nextMfe,
           timeStopTriggered: nextTimeStopTriggered,
           timeStopAlertAt: nextTimeStopAlertAt,
           earlyExitReason: nextEarlyExitReason,
         };
-        if (targetsChanged || slChanged || timeStopChanged || nextStatus !== sig.signalStatus) {
+
+        const lastExtSync = lastExtremeCloudSyncRef.current[sig.id] || 0;
+        const shouldSyncExtreme = extremeChanged && now - lastExtSync >= 30_000;
+        if (targetsChanged || slChanged || timeStopChanged || statusChanged || shouldSyncExtreme) {
+          if (shouldSyncExtreme) lastExtremeCloudSyncRef.current[sig.id] = now;
           changedForCloudSync.push(updatedSig);
         }
         if (timeStopChanged && nextTimeStopTriggered) {
@@ -3233,13 +3394,18 @@ export default function App() {
           queueMicrotask(() => {
             changedForCloudSync.forEach((changedSig) => {
               pushSignalToCloud(changedSig);
-              if (changedSig.signalStatus === 'TP HIT' || changedSig.signalStatus === 'SL HIT') {
+              if (
+                changedSig.signalStatus === 'TP HIT' ||
+                changedSig.signalStatus === 'CLOSED_BE_TP1' ||
+                changedSig.signalStatus === 'TP1_SECURED' ||
+                changedSig.signalStatus === 'SL HIT'
+              ) {
                 const updatedAcc = recordSignalOutcomeForIndicators(
                   changedSig,
-                  changedSig.signalStatus === 'TP HIT' ? 'TP' : 'SL',
+                  changedSig.signalStatus === 'SL HIT' ? 'SL' : 'TP',
                   changedSig.signalStatus === 'SL HIT'
                     ? changedSig.slHitAt || now
-                    : changedSig.tpTargets?.find((t) => t.hit)?.hitTimestamp || now,
+                    : changedSig.closedAt || changedSig.tpTargets?.find((t) => t.hit)?.hitTimestamp || now,
                   enabledIndicatorsMapRef.current
                 );
                 setIndicatorAccuracyState(updatedAcc);
@@ -10940,11 +11106,53 @@ export default function App() {
               </button>
             </div>
 
+            {(selectedSignalDetail.signalStatus === 'CLOSED_BE_TP1' ||
+              selectedSignalDetail.signalStatus === 'TP1_SECURED' ||
+              selectedSignalDetail.signalStatus === 'SL HIT' ||
+              selectedSignalDetail.signalStatus === 'SL_HIT') && (
+              <div
+                className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                  selectedSignalDetail.signalStatus === 'SL HIT' ||
+                  selectedSignalDetail.signalStatus === 'SL_HIT'
+                    ? 'bg-rose-950/40 border-rose-500/45 text-rose-200'
+                    : 'bg-emerald-950/40 border-emerald-500/45 text-emerald-200'
+                }`}
+              >
+                <div className="font-bold uppercase tracking-wide">
+                  {selectedSignalDetail.signalStatus === 'CLOSED_BE_TP1'
+                    ? 'CLOSED @ BE (TP1 SECURED)'
+                    : selectedSignalDetail.signalStatus === 'TP1_SECURED'
+                    ? 'TP1 SECURED'
+                    : 'SL HIT (CLOSED)'}
+                  {selectedSignalDetail.closedPrice
+                    ? ` @ ${formatSignalPrice(selectedSignalDetail.closedPrice)}`
+                    : ''}
+                </div>
+                <div className="font-extrabold tabular-nums">
+                  Final ROI:{' '}
+                  {(() => {
+                    const locked =
+                      typeof selectedSignalDetail.finalRoiPct === 'number' &&
+                      Number.isFinite(selectedSignalDetail.finalRoiPct)
+                        ? selectedSignalDetail.finalRoiPct
+                        : selectedSignalDetail.roiPct ?? 0;
+                    return `${locked >= 0 ? '+' : ''}${locked.toFixed(1)}%`;
+                  })()}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3">
               <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl space-y-1">
-                <div className="text-slate-400 text-[10px]">⏱️ LIVE PRICE AT SIGNAL</div>
+                <div className="text-slate-400 text-[10px]">
+                  {selectedSignalDetail.closedPrice ? '🔒 CLOSED EXIT PRICE' : '⏱️ LIVE PRICE AT SIGNAL'}
+                </div>
                 <div className="text-cyan-300 font-bold">
-                  {formatSignalPrice(selectedSignalDetail.livePriceAtSignal ?? selectedSignalDetail.entryPrice)}
+                  {formatSignalPrice(
+                    selectedSignalDetail.closedPrice ??
+                      selectedSignalDetail.livePriceAtSignal ??
+                      selectedSignalDetail.entryPrice
+                  )}
                 </div>
               </div>
               <div className="p-3 bg-[#12161F] border border-slate-800 rounded-xl space-y-1">
@@ -11128,6 +11336,8 @@ export default function App() {
                 <Send className="w-3.5 h-3.5" /> Broadcast Exact VIP Signal to Telegram
               </button>
               {(selectedSignalDetail.signalStatus === 'TP HIT' ||
+                selectedSignalDetail.signalStatus === 'CLOSED_BE_TP1' ||
+                selectedSignalDetail.signalStatus === 'TP1_SECURED' ||
                 (selectedSignalDetail.tpTargets || []).some((t) => Boolean(t.hit))) && (
                 <button
                   type="button"
@@ -11142,7 +11352,8 @@ export default function App() {
                   <span>TP Win Analysis</span>
                 </button>
               )}
-              {selectedSignalDetail.signalStatus === 'SL HIT' && (
+              {(selectedSignalDetail.signalStatus === 'SL HIT' ||
+                selectedSignalDetail.signalStatus === 'SL_HIT') && (
                 <button
                   type="button"
                   onClick={() => {

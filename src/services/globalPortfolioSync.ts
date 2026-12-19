@@ -277,10 +277,18 @@ export function classifyTodayPortfolioSignal(
     Boolean(sig.slTrailedToBreakeven) ||
     /breakeven|BE\s*✓/i.test(String(sig.slBasisLabel || ''));
 
+  const isClosedBeTp1 = status === 'CLOSED BE TP1' || status === 'TP1 SECURED';
   const isExplicitSlStatus =
     status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
-  const isExplicitTpHit = status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON';
+  const isExplicitTpHit =
+    isClosedBeTp1 ||
+    status === 'TP HIT' ||
+    status === 'TP1' ||
+    status === 'WIN' ||
+    status === 'WON' ||
+    Boolean(sig.tp1Hit);
   const isExplicitClosedStatus =
+    isClosedBeTp1 ||
     status === 'CLOSED' ||
     status === 'COMPLETED' ||
     status === 'EXPIRED' ||
@@ -303,7 +311,11 @@ export function classifyTodayPortfolioSignal(
   const validExplicitSlHit = isExplicitSlStatus && !isBreakevenActive && slHitCrossedRealSl;
 
   const evalPrice =
-    validExplicitSlHit && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
+    isClosedBeTp1 && typeof sig.closedPrice === 'number' && sig.closedPrice > 0
+      ? sig.closedPrice
+      : validExplicitSlHit && typeof sig.closedPrice === 'number' && sig.closedPrice > 0
+      ? sig.closedPrice
+      : validExplicitSlHit && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
       ? sig.slHitPrice
       : validExplicitSlHit && realStopLoss > 0
       ? realStopLoss
@@ -311,9 +323,16 @@ export function classifyTodayPortfolioSignal(
       ? sig.slHitPrice
       : livePrice;
 
+  const lockedFinalRoi =
+    typeof sig.finalRoiPct === 'number' && Number.isFinite(sig.finalRoiPct)
+      ? sig.finalRoiPct
+      : null;
+
   const spotDeltaRatio =
     entry > 0 ? (isLong ? (evalPrice - entry) / entry : (entry - evalPrice) / entry) : 0;
-  const roiPct = spotDeltaRatio * leverage * 100;
+  const roiPct = lockedFinalRoi !== null && (isClosedBeTp1 || validExplicitSlHit)
+    ? lockedFinalRoi
+    : spotDeltaRatio * leverage * 100;
 
   const liveSpotDeltaRatio =
     entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
@@ -382,26 +401,33 @@ export function classifyTodayPortfolioSignal(
   const reached10Pct = tp10Hit || peakRoiPct >= 10;
 
   if (reached10Pct) {
-    const winDisplayRoiPct = tp10Hit
+    const winDisplayRoiPct = isClosedBeTp1
+      ? lockedFinalRoi !== null
+        ? lockedFinalRoi
+        : Math.max(highestHitTpRoiPct, storedPeakRoiPct, 10)
+      : tp10Hit
       ? Math.max(liveRoiPct, highestHitTpRoiPct, 10)
       : Math.max(liveRoiPct, peakRoiPct);
-    const outcomeLabel =
-      highestTpLevel > 0
-        ? `TP${highestTpLevel} HIT (Win)`
-        : tp10Hit
-        ? 'TP HIT (Win)'
-        : '10%+ ROI (Win)';
+    const outcomeLabel = isClosedBeTp1
+      ? status === 'TP1 SECURED'
+        ? 'TP1 SECURED (BE)'
+        : 'CLOSED BE (TP1)'
+      : highestTpLevel > 0
+      ? `TP${highestTpLevel} HIT (Win)`
+      : tp10Hit
+      ? 'TP HIT (Win)'
+      : '10%+ ROI (Win)';
 
     return {
       bucket: 'WIN_10',
-      roiPct: liveRoiPct,
+      roiPct: isClosedBeTp1 ? winDisplayRoiPct : liveRoiPct,
       displayRoiPct: Number(winDisplayRoiPct.toFixed(1)),
       peakRoiPct,
       tp10Hit,
       slHit: false,
       isClosedLoss: false,
-      isBreakeven: isBreakevenActive,
-      highestTpLevel,
+      isBreakeven: isBreakevenActive || isClosedBeTp1,
+      highestTpLevel: Math.max(highestTpLevel, tp10Hit ? 1 : 0),
       outcomeLabel,
       sparklinePath: 'M 0 26 L 20 20 L 40 15 L 60 9 L 80 4',
       livePrice,
@@ -420,10 +446,11 @@ export function classifyTodayPortfolioSignal(
     liveRoiPct <= 0;
 
   if (slHit || closedWithRealNegativeLoss) {
+    const lockedLossRoi = lockedFinalRoi !== null ? lockedFinalRoi : roiPct;
     return {
       bucket: 'LOSS',
-      roiPct,
-      displayRoiPct: Number(roiPct.toFixed(1)),
+      roiPct: lockedLossRoi,
+      displayRoiPct: Number(lockedLossRoi.toFixed(1)),
       peakRoiPct,
       tp10Hit: false,
       slHit,

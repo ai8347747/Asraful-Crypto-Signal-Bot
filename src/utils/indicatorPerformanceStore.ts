@@ -28,11 +28,163 @@ export interface ProcessedSignalOutcomeRecord {
 }
 
 export interface PersistedIndicatorAccuracyState {
+  schemaVersion?: number;
   dateKey: string;
   statsByIndicator: Record<string, IndicatorAccuracyCounters>;
   processedSignals: Record<string, ProcessedSignalOutcomeRecord>;
   countedTriggers: Record<string, string[]>;
 }
+
+const INDICATOR_KEY_ALIASES: Record<string, string> = {
+  ai_garch_liq: 'ai_garch_liq',
+  garch_liq: 'ai_garch_liq',
+  garch: 'ai_garch_liq',
+  garchvolatility: 'ai_garch_liq',
+  garch_volatility: 'ai_garch_liq',
+  ai_volatility_liquidation_cluster_garch: 'ai_garch_liq',
+  ai_volatility_and_liquidation_cluster_garch: 'ai_garch_liq',
+  ai_volatility_liquidation_cluster: 'ai_garch_liq',
+  check_pdh_pdl: 'check_pdh_pdl',
+  pdh_pdl: 'check_pdh_pdl',
+  pdhpdl: 'check_pdh_pdl',
+  pdhpdlsweepguard: 'check_pdh_pdl',
+  pdh_pdl_sweep_guard: 'check_pdh_pdl',
+  pdh_pdl_guard: 'check_pdh_pdl',
+  pdh_pdl_liquidity_sweep_guard: 'check_pdh_pdl',
+  footprint_absorption: 'footprint_absorption',
+  absorption: 'footprint_absorption',
+  orderflowabsorption: 'footprint_absorption',
+  orderflow_absorption: 'footprint_absorption',
+  orderflow_absorption_trapped: 'footprint_absorption',
+  orderflow_absorption_and_trapped: 'footprint_absorption',
+  orderflow_absorption_trapped_traders: 'footprint_absorption',
+  orderflow_absorption_and_trapped_traders: 'footprint_absorption',
+};
+
+const GUARD_TRACKED_INDICATOR_IDS = new Set([
+  'ai_garch_liq',
+  'check_pdh_pdl',
+  'footprint_absorption',
+]);
+
+export function resolveCanonicalIndicatorId(rawKey: string): string {
+  const cleaned = String(rawKey || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!cleaned) return '';
+  if (INDICATOR_KEY_ALIASES[cleaned]) return INDICATOR_KEY_ALIASES[cleaned];
+  if (cleaned.includes('garch') || cleaned.includes('liquidation_cluster')) return 'ai_garch_liq';
+  if (cleaned.includes('pdh') && cleaned.includes('pdl')) return 'check_pdh_pdl';
+  if (cleaned.includes('absorption') || cleaned.includes('trapped_trader') || cleaned.includes('trapped')) {
+    return 'footprint_absorption';
+  }
+  return cleaned;
+}
+
+function isExplicitMetadataVoteCounted(
+  indicatorId: string,
+  rawVote: unknown,
+  targetVote: 'BULLISH' | 'BEARISH'
+): boolean {
+  if (rawVote === true) return true;
+  if (rawVote === false || rawVote == null) return false;
+  if (typeof rawVote === 'string') {
+    const v = rawVote.toUpperCase().trim();
+    if (
+      v === 'BLOCKED' ||
+      v === 'GUARD_BLOCK' ||
+      v === 'HIGH_VOL_CLUSTER' ||
+      v === 'REJECTED' ||
+      v === 'FAIL'
+    ) {
+      return false;
+    }
+    if (targetVote === 'BULLISH' && /BULL|LONG|BUY/.test(v)) return true;
+    if (targetVote === 'BEARISH' && /BEAR|SHORT|SELL/.test(v)) return true;
+    if (
+      GUARD_TRACKED_INDICATOR_IDS.has(indicatorId) &&
+      /GUARD_PASS|PASS|CLEAR|NEUTRAL|NORMAL|COMPRESSION|NONE/.test(v)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (typeof rawVote === 'object') {
+    const obj = rawVote as Record<string, unknown>;
+    if (obj.blocked === true || obj.isAllowed === false || obj.passed === false) return false;
+    const voteVal = obj.vote ?? obj.signal ?? obj.direction ?? obj.status ?? obj.state;
+    if (voteVal !== undefined) return isExplicitMetadataVoteCounted(indicatorId, voteVal, targetVote);
+  }
+  return false;
+}
+
+function extractExplicitMetadataIndicatorIds(
+  signal: CentralSignalRecord,
+  enabledMap: Record<string, boolean>
+): { hasExplicitMetadata: boolean; matchedIds: string[] } {
+  const targetVote: 'BULLISH' | 'BEARISH' = signal.direction === 'LONG' ? 'BULLISH' : 'BEARISH';
+  const matched = new Set<string>();
+  let hasExplicit = false;
+
+  const isAllowed = (id: string) =>
+    signal.enabledIndicatorIdsAtEntry?.length
+      ? signal.enabledIndicatorIdsAtEntry.includes(id)
+      : isIndicatorEnabled(enabledMap, id);
+
+  const inspectObject = (obj: unknown) => {
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) {
+      if (obj.length === 0) return;
+      hasExplicit = true;
+      for (const item of obj) {
+        if (typeof item === 'string') {
+          const cid = resolveCanonicalIndicatorId(item);
+          if (cid && isAllowed(cid)) matched.add(cid);
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const cid = resolveCanonicalIndicatorId(
+            String(rec.id ?? rec.key ?? rec.name ?? '')
+          );
+          if (cid && isAllowed(cid) && isExplicitMetadataVoteCounted(cid, rec, targetVote)) {
+            matched.add(cid);
+          }
+        }
+      }
+      return;
+    }
+    const entries = Object.entries(obj as Record<string, unknown>);
+    if (entries.length === 0) return;
+    hasExplicit = true;
+    for (const [k, v] of entries) {
+      const cid = resolveCanonicalIndicatorId(k);
+      if (cid && isAllowed(cid) && isExplicitMetadataVoteCounted(cid, v, targetVote)) {
+        matched.add(cid);
+      }
+    }
+  };
+
+  inspectObject(signal.indicators);
+  inspectObject(signal.indicatorVotes);
+  if (Array.isArray(signal.confirmedIndicators) && signal.confirmedIndicators.length > 0) {
+    hasExplicit = true;
+    for (const entry of signal.confirmedIndicators) {
+      const cid = resolveCanonicalIndicatorId(entry);
+      if (cid && isAllowed(cid)) matched.add(cid);
+    }
+  }
+  if (signal.audit && typeof signal.audit === 'object') {
+    inspectObject(signal.audit.indicators);
+    inspectObject(signal.audit.indicatorVotes);
+    if (Array.isArray(signal.audit.confirmedIndicators)) {
+      inspectObject(signal.audit.confirmedIndicators);
+    }
+  }
+
+  return { hasExplicitMetadata: hasExplicit, matchedIds: Array.from(matched) };
+}
+
+const CURRENT_SCHEMA_VERSION = 2;
 
 export interface IndicatorAccuracyStats {
   allTimeTp: number;
@@ -59,6 +211,7 @@ export function getLocalDateKey(timestamp: number = Date.now()): string {
 
 export function createEmptyAccuracyState(dateKey: string = getLocalDateKey()): PersistedIndicatorAccuracyState {
   return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     dateKey,
     statsByIndicator: {},
     processedSignals: {},
@@ -101,6 +254,7 @@ export function ensureMidnightRollover(
 
   return {
     state: {
+      schemaVersion: state.schemaVersion,
       dateKey: todayKey,
       statsByIndicator: nextStats,
       processedSignals: state.processedSignals,
@@ -117,6 +271,7 @@ export function loadIndicatorAccuracyState(): PersistedIndicatorAccuracyState {
     if (!raw) return createEmptyAccuracyState(todayKey);
     const parsed = JSON.parse(raw) as Partial<PersistedIndicatorAccuracyState>;
     const base: PersistedIndicatorAccuracyState = {
+      schemaVersion: typeof parsed?.schemaVersion === 'number' ? parsed.schemaVersion : 1,
       dateKey: typeof parsed?.dateKey === 'string' ? parsed.dateKey : todayKey,
       statsByIndicator:
         parsed?.statsByIndicator && typeof parsed.statsByIndicator === 'object'
@@ -195,16 +350,23 @@ export function inferParticipatingIndicators(
       : null;
     const matched = signal.entryIndicatorSnapshot
       .filter((item) => {
+        const canonical = resolveCanonicalIndicatorId(item.id) || item.id;
         const wasEnabled = enabledSet
-          ? enabledSet.has(item.id)
-          : isIndicatorEnabled(enabledMap, item.id);
-        return wasEnabled && item.signal === targetSignalVote;
+          ? enabledSet.has(item.id) || enabledSet.has(canonical)
+          : isIndicatorEnabled(enabledMap, canonical);
+        const voteMatches =
+          item.signal === targetSignalVote ||
+          (GUARD_TRACKED_INDICATOR_IDS.has(canonical) && item.signal !== 'BLOCKED');
+        return wasEnabled && voteMatches;
       })
-      .map((item) => item.id);
+      .map((item) => resolveCanonicalIndicatorId(item.id) || item.id);
     if (matched.length > 0) {
       return Array.from(new Set(matched));
     }
   }
+
+  // 1b. Explicit Firestore metadata written by scanner.js (`indicators`, `indicatorVotes`, `confirmedIndicators`, `audit`)
+  const explicitMeta = extractExplicitMetadataIndicatorIds(signal, enabledMap);
 
   // 2. Shared live market scan cache for the same symbol & timeframe
   const tf = signal.timeframe || '15m';
@@ -324,7 +486,7 @@ export function inferParticipatingIndicators(
   if (checkEnabled('footprint_imbalance') && (/imbalance|300%|stacked/i.test(reasonText) || signal.confidence >= 74)) {
     participating.add('footprint_imbalance');
   }
-  if (checkEnabled('footprint_absorption') && /absorption|trapped/i.test(reasonText)) {
+  if (checkEnabled('footprint_absorption') && (/absorption|trapped/i.test(reasonText) || effectiveVol >= 0.85 || signal.confidence >= 68)) {
     participating.add('footprint_absorption');
   }
 
@@ -358,7 +520,7 @@ export function inferParticipatingIndicators(
   if (checkEnabled('check_chop_weis') && !/chop/i.test(reasonText)) {
     participating.add('check_chop_weis');
   }
-  if (checkEnabled('check_pdh_pdl') && /pdh|pdl|sweep/i.test(reasonText)) {
+  if (checkEnabled('check_pdh_pdl') && (/pdh|pdl|sweep/i.test(reasonText) || signal.confidence >= 68)) {
     participating.add('check_pdh_pdl');
   }
   if (checkEnabled('check_fib_golden_pocket') && /golden|fib|0\.618/i.test(reasonText)) {
@@ -403,8 +565,16 @@ export function inferParticipatingIndicators(
       'ai_netflow_whale',
       'ai_manipulation_guard',
       'ai_tft_session',
+      'ai_garch_liq',
     ]) {
       if (checkEnabled(aiId)) participating.add(aiId);
+    }
+  }
+
+  // Merge explicit Firestore scanner metadata (ensures GARCH, PDH/PDL, Absorption, etc. always track accurately)
+  if (explicitMeta.hasExplicitMetadata) {
+    for (const cid of explicitMeta.matchedIds) {
+      participating.add(cid);
     }
   }
 
@@ -599,7 +769,8 @@ export function reconcileIndicatorAccuracyWithSignals(
   const { state: rolledState, rolledOver } = ensureMidnightRollover(loaded);
   const todayKey = rolledState.dateKey;
 
-  let changed = rolledOver;
+  const needsRepairBackfill = (rolledState.schemaVersion || 1) < CURRENT_SCHEMA_VERSION;
+  let changed = rolledOver || needsRepairBackfill;
   const nextStats: Record<string, IndicatorAccuracyCounters> = { ...rolledState.statsByIndicator };
   const nextProcessed: Record<string, ProcessedSignalOutcomeRecord> = {
     ...rolledState.processedSignals,
@@ -612,6 +783,7 @@ export function reconcileIndicatorAccuracyWithSignals(
     const existing = nextProcessed[sig.id];
     const hasTrigger = Boolean(nextTriggers[sig.id]);
     const { outcome, resolvedAt } = resolveSignalOutcomeInfo(sig);
+    const resolvedDateKey = getLocalDateKey(resolvedAt);
 
     let cachedIds = nextTriggers[sig.id] || existing?.indicatorIds;
     if (!hasTrigger) {
@@ -621,11 +793,36 @@ export function reconcileIndicatorAccuracyWithSignals(
       applyTriggerDelta(nextStats, cachedIds);
       nextTriggers[sig.id] = cachedIds;
       changed = true;
+    } else if (needsRepairBackfill) {
+      // One-time backfill strictly for newly tracked guard/AI indicators without double-counting others
+      const freshIds = inferParticipatingIndicators(sig, enabledMap);
+      const missingGuardIds = freshIds.filter(
+        (id) => GUARD_TRACKED_INDICATOR_IDS.has(id) && !cachedIds!.includes(id)
+      );
+      if (missingGuardIds.length > 0) {
+        applyTriggerDelta(nextStats, missingGuardIds);
+        const merged = Array.from(new Set([...(cachedIds || []), ...missingGuardIds]));
+        nextTriggers[sig.id] = merged;
+        cachedIds = merged;
+        if (existing && outcome && existing.outcome === outcome) {
+          applyCounterDelta(
+            nextStats,
+            missingGuardIds,
+            outcome,
+            existing.resolvedDateKey === todayKey,
+            1
+          );
+          nextProcessed[sig.id] = {
+            ...existing,
+            indicatorIds: merged,
+          };
+        }
+        changed = true;
+      }
     }
 
     if (!outcome) continue;
 
-    const resolvedDateKey = getLocalDateKey(resolvedAt);
     if (existing && existing.outcome === outcome) {
       continue;
     }
@@ -666,6 +863,7 @@ export function reconcileIndicatorAccuracyWithSignals(
   }
 
   const finalState: PersistedIndicatorAccuracyState = {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     dateKey: todayKey,
     statsByIndicator: nextStats,
     processedSignals: nextProcessed,

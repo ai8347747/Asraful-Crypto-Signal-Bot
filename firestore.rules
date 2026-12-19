@@ -59,7 +59,9 @@ service cloud.firestore {
           'slBasisLabel', 'livePriceAtSignal',
           'tp1', 'tp2', 'tp3', 'tpLevelsHit', 'tp1HitAt',
           'slHitAt', 'slHitPrice', 'slHitReasonSummary',
-          'roiPct', 'peakRoiPct', 'maxFavorableExcursionPct',
+          'roiPct', 'peakRoiPct', 'finalRoiPct', 'maxFavorableExcursionPct',
+          'highSinceSignal', 'lowSinceSignal', 'tp1Hit',
+          'closedAt', 'closedPrice', 'closeReason',
           'slDistancePct', 'tp1RoiPct', 'riskRewardRatio',
           'signalTier', 'signalStatus', 'telegramStatus', 'source', 'smcReason',
           'telegramMessageId', 'newAlertSent', 'tp1AlertSent', 'tp2AlertSent', 'beAlertSent', 'slAlertSent',
@@ -90,12 +92,19 @@ service cloud.firestore {
         && (!('slHitReasonSummary' in data) || (data.slHitReasonSummary is string && data.slHitReasonSummary.size() <= 256))
         && (!('roiPct' in data) || (data.roiPct is number && data.roiPct >= -1000 && data.roiPct <= 5000))
         && (!('peakRoiPct' in data) || (data.peakRoiPct is number && data.peakRoiPct >= -1000 && data.peakRoiPct <= 5000))
+        && (!('finalRoiPct' in data) || (data.finalRoiPct is number && data.finalRoiPct >= -1000 && data.finalRoiPct <= 5000))
         && (!('maxFavorableExcursionPct' in data) || (data.maxFavorableExcursionPct is number && data.maxFavorableExcursionPct >= 0 && data.maxFavorableExcursionPct <= 500))
+        && (!('highSinceSignal' in data) || (data.highSinceSignal is number && data.highSinceSignal > 0))
+        && (!('lowSinceSignal' in data) || (data.lowSinceSignal is number && data.lowSinceSignal > 0))
+        && (!('tp1Hit' in data) || data.tp1Hit is bool)
+        && (!('closedAt' in data) || (data.closedAt is number && data.closedAt >= 0))
+        && (!('closedPrice' in data) || (data.closedPrice is number && data.closedPrice > 0))
+        && (!('closeReason' in data) || (data.closeReason is string && data.closeReason.size() <= 160))
         && (!('slDistancePct' in data) || (data.slDistancePct is number && data.slDistancePct >= 0 && data.slDistancePct <= 100))
         && (!('tp1RoiPct' in data) || (data.tp1RoiPct is number && data.tp1RoiPct >= 0 && data.tp1RoiPct <= 500))
         && (!('riskRewardRatio' in data) || (data.riskRewardRatio is string && data.riskRewardRatio.size() <= 32))
         && (!('signalTier' in data) || (data.signalTier is string && data.signalTier in ['SNIPER', 'HIGH_PROBABILITY']))
-        && data.signalStatus is string && data.signalStatus in ['GENERATED', 'QUALIFIED', 'REJECTED', 'ACTIVE', 'COMPLETED', 'TP HIT', 'SL HIT', 'EXPIRED']
+        && data.signalStatus is string && data.signalStatus in ['GENERATED', 'QUALIFIED', 'REJECTED', 'ACTIVE', 'COMPLETED', 'TP HIT', 'SL HIT', 'SL_HIT', 'CLOSED_BE_TP1', 'TP1_SECURED', 'EXPIRED']
         && (!('telegramStatus' in data) || (data.telegramStatus is string && data.telegramStatus in ['SENDING', 'SENT', 'FAILED', 'PENDING', 'REJECTED']))
         && (!('telegramMessageId' in data) || (data.telegramMessageId is number && data.telegramMessageId > 0))
         && (!('newAlertSent' in data) || data.newAlertSent is bool)
@@ -241,7 +250,9 @@ service cloud.firestore {
             'signalStatus', 'telegramStatus', 'stopLoss', 'originalStopLoss',
             'slTrailedToBreakeven', 'slBasisLabel', 'livePriceAtSignal',
             'tpLevelsHit', 'tp1HitAt', 'slHitAt', 'slHitPrice', 'slHitReasonSummary',
-            'roiPct', 'peakRoiPct', 'maxFavorableExcursionPct',
+            'roiPct', 'peakRoiPct', 'finalRoiPct', 'maxFavorableExcursionPct',
+            'highSinceSignal', 'lowSinceSignal', 'tp1Hit',
+            'closedAt', 'closedPrice', 'closeReason',
             'timeStopTriggered', 'timeStopAlertAt', 'earlyExitReason',
             'telegramMessageId', 'newAlertSent', 'tp1AlertSent', 'tp2AlertSent', 'beAlertSent', 'slAlertSent',
             'updatedAt'

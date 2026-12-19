@@ -101,12 +101,14 @@ function buildIndicatorMatchTokens(indicator: IndicatorDefinition): {
     cvd_obv: ['cvd', 'obv'],
     delta_river: ['delta river', 'net delta'],
     footprint_imbalance: ['footprint imbalance', 'stacked imbalance', '300%'],
-    footprint_absorption: ['absorption', 'trapped traders'],
+    footprint_absorption: ['orderflowabsorption', 'orderflow absorption', 'absorption', 'trapped', 'trapped traders'],
     smc_structure: ['bos', 'choch', 'market structure', 'smc structure'],
     smc_zones: ['order block', 'fair value gap', 'fvg', 'smc zones'],
     price_action_sweep: ['liquidity sweep', 'wick guard'],
     daily_weekly_pivots: ['pivots', 'institutional pivots'],
     rs_vs_btc: ['relative strength vs btc', 'rs vs btc'],
+    ai_garch_liq: ['garch', 'garch liq', 'garchvolatility', 'liquidation cluster', 'ai volatility'],
+    check_pdh_pdl: ['pdh pdl', 'pdh/pdl', 'pdhpdlsweepguard', 'liquidity sweep guard'],
   };
 
   for (const alias of aliasMap[indicator.id] || []) {
@@ -148,18 +150,29 @@ function isVoteAligned(voteRaw: unknown, targetVote: 'BULLISH' | 'BEARISH'): boo
   }
   if (typeof voteRaw === 'string') {
     const v = voteRaw.toUpperCase();
-    if (v === 'BLOCKED' || v === 'NEUTRAL' || v === 'NEUTRAL_TANGLED' || v === 'SKIP' || v === 'FAIL' || v === 'REJECTED') {
+    if (
+      v === 'BLOCKED' ||
+      v === 'GUARD_BLOCK' ||
+      v === 'HIGH_VOL_CLUSTER' ||
+      v === 'NEUTRAL_TANGLED' ||
+      v === 'SKIP' ||
+      v === 'FAIL' ||
+      v === 'REJECTED'
+    ) {
       return false;
     }
-    if (targetVote === 'BULLISH') {
-      return /BULL|LONG|BUY|CONFIRM|PASS|ALIGN|UP|TRUE/.test(v);
+    if (/GUARD_PASS|PASS|CLEAR|NEUTRAL|NORMAL|COMPRESSION|NONE/.test(v)) {
+      return true;
     }
-    return /BEAR|SHORT|SELL|CONFIRM|PASS|ALIGN|DOWN|TRUE/.test(v);
+    if (targetVote === 'BULLISH') {
+      return /BULL|LONG|BUY|CONFIRM|ALIGN|UP|TRUE/.test(v);
+    }
+    return /BEAR|SHORT|SELL|CONFIRM|ALIGN|DOWN|TRUE/.test(v);
   }
   if (typeof voteRaw === 'object') {
     const obj = voteRaw as Record<string, unknown>;
     if (obj.isAllowed === false || obj.blocked === true || obj.passed === false) return false;
-    const dir = obj.signal ?? obj.vote ?? obj.direction ?? obj.bias ?? obj.status ?? obj.classification;
+    const dir = obj.vote ?? obj.signal ?? obj.direction ?? obj.bias ?? obj.status ?? obj.classification ?? obj.state;
     if (dir !== undefined) return isVoteAligned(dir, targetVote);
     if (obj.confirmed === true || obj.passed === true || obj.aligned === true) return true;
   }
@@ -248,11 +261,17 @@ function doesSignalMatchIndicator(
   const targetVote: 'BULLISH' | 'BEARISH' = signal.direction === 'LONG' ? 'BULLISH' : 'BEARISH';
   const raw = signal as unknown as Record<string, unknown>;
 
-  let sawExplicitMetadata = false;
+  const isGuardIndicator =
+    indicator.id === 'ai_garch_liq' ||
+    indicator.id === 'check_pdh_pdl' ||
+    indicator.id === 'footprint_absorption';
+
+  let sawFullSnapshot = false;
+  let explicitlyPresentAndRejected = false;
 
   // 1. Canonical generation-time snapshot stored on CentralSignalRecord
   if (Array.isArray(signal.entryIndicatorSnapshot) && signal.entryIndicatorSnapshot.length > 0) {
-    sawExplicitMetadata = true;
+    sawFullSnapshot = true;
     const enabledSet = signal.enabledIndicatorIdsAtEntry?.length
       ? new Set(signal.enabledIndicatorIdsAtEntry)
       : null;
@@ -261,30 +280,32 @@ function doesSignalMatchIndicator(
         matchesIndicatorText(item.id, tokens) || matchesIndicatorText(item.name, tokens);
       if (keyHit) {
         const wasEnabled = enabledSet ? enabledSet.has(item.id) : true;
-        if (wasEnabled && item.signal === targetVote) {
+        if (wasEnabled && (item.signal === targetVote || (isGuardIndicator && item.signal !== 'BLOCKED'))) {
           return true;
         }
+        explicitlyPresentAndRejected = true;
       }
     }
   }
 
   // 2. Explicit `confirmedIndicators`, `indicators`, `indicatorVotes` fields (if present in Firestore doc)
   const confirmedCheck = checkMetadataCollection(raw.confirmedIndicators, tokens, targetVote, false);
-  if (confirmedCheck.hasData) {
-    sawExplicitMetadata = true;
-    if (confirmedCheck.matched) return true;
-  }
+  if (confirmedCheck.hasData && confirmedCheck.matched) return true;
 
   const indicatorsCheck = checkMetadataCollection(raw.indicators, tokens, targetVote, true);
   if (indicatorsCheck.hasData) {
-    sawExplicitMetadata = true;
     if (indicatorsCheck.matched) return true;
+    if (checkMetadataCollection(raw.indicators, tokens, targetVote, false).matched) {
+      explicitlyPresentAndRejected = true;
+    }
   }
 
   const votesCheck = checkMetadataCollection(raw.indicatorVotes, tokens, targetVote, true);
   if (votesCheck.hasData) {
-    sawExplicitMetadata = true;
     if (votesCheck.matched) return true;
+    if (checkMetadataCollection(raw.indicatorVotes, tokens, targetVote, false).matched) {
+      explicitlyPresentAndRejected = true;
+    }
   }
 
   // 3. Explicit `audit` object (e.g., post-mortem / entry audit metadata)
@@ -293,16 +314,13 @@ function doesSignalMatchIndicator(
     const auditConfirmed = checkMetadataCollection(audit.confirmedIndicators, tokens, targetVote, false);
     const auditIndicators = checkMetadataCollection(audit.indicators, tokens, targetVote, true);
     const auditVotes = checkMetadataCollection(audit.indicatorVotes, tokens, targetVote, true);
-    if (auditConfirmed.hasData || auditIndicators.hasData || auditVotes.hasData) {
-      sawExplicitMetadata = true;
-      if (auditConfirmed.matched || auditIndicators.matched || auditVotes.matched) {
-        return true;
-      }
+    if (auditConfirmed.matched || auditIndicators.matched || auditVotes.matched) {
+      return true;
     }
   }
 
-  // If explicit indicator metadata existed on the signal and didn't include this indicator, respect it.
-  if (sawExplicitMetadata) {
+  // Only short-circuit when a full entry snapshot existed or this specific indicator was explicitly recorded as blocked/non-aligned
+  if (sawFullSnapshot || explicitlyPresentAndRejected) {
     return false;
   }
 

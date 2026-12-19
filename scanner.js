@@ -550,7 +550,244 @@ function calcWilderAtrAndAdx(candles, period = 14) {
   return { atr14: atr, adx14, plusDi: lastPlusDi, minusDi: lastMinusDi };
 }
 
-function analyzeCandles(candles) {
+/**
+ * 1. AI Volatility & Liquidation Cluster (`garchVolatility`) — pure OHLCV GARCH(1,1) on log returns.
+ * var_t = 0.00001 + 0.1 * r_{t-1}^2 + 0.85 * var_{t-1}
+ * volRatio = sqrt(var_t) / avgStdDev20
+ */
+function evaluateGarchVolatility(closed, _biasLong = true) {
+  const n = Array.isArray(closed) ? closed.length : 0;
+  if (n < 22) {
+    return {
+      key: 'ai_garch_liq',
+      alias: 'garchVolatility',
+      name: 'AI Volatility & Liquidation Cluster',
+      state: 'NEUTRAL',
+      vote: 'NEUTRAL',
+      volRatio: 1,
+      garchVolPct: 0,
+      avgStdDev20Pct: 0,
+      reading: 'Insufficient bars — GARCH NEUTRAL',
+    };
+  }
+
+  // Compute log returns across closed candles
+  const logReturns = [];
+  for (let i = 1; i < n; i++) {
+    const prevClose = Number(closed[i - 1].close);
+    const curClose = Number(closed[i].close);
+    if (prevClose > 0 && curClose > 0) {
+      logReturns.push(Math.log(curClose / prevClose));
+    } else {
+      logReturns.push(0);
+    }
+  }
+
+  // 20-period rolling standard deviation of log returns
+  const retSlice20 = logReturns.slice(-20);
+  const meanRet20 = retSlice20.reduce((s, r) => s + r, 0) / Math.max(1, retSlice20.length);
+  const sampleVar20 =
+    retSlice20.reduce((s, r) => s + (r - meanRet20) * (r - meanRet20), 0) /
+    Math.max(1, retSlice20.length);
+  const avgStdDev20 = Math.sqrt(Math.max(1e-12, sampleVar20));
+
+  // Rolling GARCH(1,1) conditional variance: var_t = 0.00001 + 0.1 * r_{t-1}^2 + 0.85 * var_{t-1}
+  let garchVar = sampleVar20 > 0 ? sampleVar20 : 0.0001;
+  const garchStart = Math.max(1, logReturns.length - 40);
+  for (let i = garchStart; i < logReturns.length; i++) {
+    const rPrev = logReturns[i - 1];
+    garchVar = 0.00001 + 0.1 * (rPrev * rPrev) + 0.85 * garchVar;
+  }
+
+  const garchStd = Math.sqrt(Math.max(0, garchVar));
+  const volRatio = avgStdDev20 > 0 ? garchStd / avgStdDev20 : 1;
+
+  const last = closed[n - 1];
+  const body = Math.abs(last.close - last.open);
+  const upperWick = Math.max(0, last.high - Math.max(last.open, last.close));
+  const lowerWick = Math.max(0, Math.min(last.open, last.close) - last.low);
+  const maxWick = Math.max(upperWick, lowerWick);
+
+  // Recent swing high / low (previous 20 candles excluding current closed bar)
+  const swingSlice = closed.slice(-21, -1);
+  const swingHigh = swingSlice.length > 0 ? Math.max(...swingSlice.map((c) => c.high)) : last.high;
+  const swingLow = swingSlice.length > 0 ? Math.min(...swingSlice.map((c) => c.low)) : last.low;
+
+  let state = 'NEUTRAL';
+  let vote = 'NEUTRAL';
+  let reading = `GARCH volRatio ${volRatio.toFixed(2)}x (NEUTRAL)`;
+
+  if (volRatio > 1.8 && maxWick >= 1.5 * Math.max(body, 1e-9)) {
+    state = 'HIGH_VOL_CLUSTER';
+    vote = 'HIGH_VOL_CLUSTER';
+    reading = `volRatio ${volRatio.toFixed(2)}x > 1.8 with long rejection wick (HIGH_VOL_CLUSTER)`;
+  } else if (volRatio > 1.2 && last.low < swingLow && last.close > swingLow) {
+    state = 'BULLISH';
+    vote = 'BULLISH';
+    reading = `Low sweep ${roundPrice(swingLow)} reclaimed @ ${volRatio.toFixed(2)}x vol (BULLISH)`;
+  } else if (volRatio > 1.2 && last.high > swingHigh && last.close < swingHigh) {
+    state = 'BEARISH';
+    vote = 'BEARISH';
+    reading = `High sweep ${roundPrice(swingHigh)} rejected @ ${volRatio.toFixed(2)}x vol (BEARISH)`;
+  }
+
+  return {
+    key: 'ai_garch_liq',
+    alias: 'garchVolatility',
+    name: 'AI Volatility & Liquidation Cluster',
+    state,
+    vote,
+    volRatio: Number(volRatio.toFixed(2)),
+    garchVolPct: Number((garchStd * 100).toFixed(3)),
+    avgStdDev20Pct: Number((avgStdDev20 * 100).toFixed(3)),
+    reading,
+  };
+}
+
+/**
+ * 2. PDH / PDL Liquidity Sweep Guard (`pdhPdlSweepGuard`) — prior 24h / daily candle high & low.
+ */
+function evaluatePdhPdlGuard(closed, _atr14, direction, htfCandles = null) {
+  const n = Array.isArray(closed) ? closed.length : 0;
+  if (n < 10) {
+    return {
+      key: 'check_pdh_pdl',
+      alias: 'pdhPdlSweepGuard',
+      name: 'PDH / PDL Liquidity Sweep Guard',
+      state: 'CLEAR',
+      vote: 'CLEAR',
+      pdh: 0,
+      pdl: 0,
+      blocked: false,
+      reading: 'Insufficient bars — PDH/PDL CLEAR',
+    };
+  }
+
+  const last = closed[n - 1];
+
+  // Derive PDH and PDL from prior 24h candles (1h preferred: bars -48..-24, else 15m rolling fallback)
+  let prevDaySlice = [];
+  if (Array.isArray(htfCandles) && htfCandles.length >= 49) {
+    const closedHtf = htfCandles.slice(0, -1);
+    prevDaySlice = closedHtf.slice(-48, -24);
+  } else if (n >= 120) {
+    prevDaySlice = closed.slice(-192, -96);
+    if (prevDaySlice.length < 20) prevDaySlice = closed.slice(-96, -24);
+  } else {
+    const lookbackEnd = Math.max(10, n - 4);
+    const lookbackStart = Math.max(0, lookbackEnd - 24);
+    prevDaySlice = closed.slice(lookbackStart, lookbackEnd);
+  }
+
+  const pdh = prevDaySlice.length > 0 ? Math.max(...prevDaySlice.map((c) => c.high)) : last.high;
+  const pdl = prevDaySlice.length > 0 ? Math.min(...prevDaySlice.map((c) => c.low)) : last.low;
+
+  const isBullishSweep = last.low < pdl && last.close > pdl;
+  const isBearishSweep = last.high > pdh && last.close < pdh;
+  const distBelowPdhPct = pdh > 0 && last.close < pdh ? (pdh - last.close) / pdh : Infinity;
+  const distAbovePdlPct = pdl > 0 && last.close > pdl ? (last.close - pdl) / pdl : Infinity;
+
+  let state = 'CLEAR';
+  let vote = 'NEUTRAL';
+  let blocked = false;
+  let reading = `PDH ${roundPrice(pdh)} / PDL ${roundPrice(pdl)} (CLEAR)`;
+
+  if (isBullishSweep) {
+    state = 'BULLISH';
+    vote = 'BULLISH';
+    reading = `BULLISH Sweep below PDL ${roundPrice(pdl)} & close back above`;
+  } else if (isBearishSweep) {
+    state = 'BEARISH';
+    vote = 'BEARISH';
+    reading = `BEARISH Sweep above PDH ${roundPrice(pdh)} & close back below`;
+  } else if (direction === 'LONG' && distBelowPdhPct <= 0.003) {
+    state = 'GUARD_BLOCK';
+    vote = 'GUARD_BLOCK';
+    blocked = true;
+    reading = `Within ${(distBelowPdhPct * 100).toFixed(2)}% below PDH ${roundPrice(pdh)} (GUARD_BLOCK)`;
+  } else if (direction === 'SHORT' && distAbovePdlPct <= 0.003) {
+    state = 'GUARD_BLOCK';
+    vote = 'GUARD_BLOCK';
+    blocked = true;
+    reading = `Within ${(distAbovePdlPct * 100).toFixed(2)}% above PDL ${roundPrice(pdl)} (GUARD_BLOCK)`;
+  }
+
+  return {
+    key: 'check_pdh_pdl',
+    alias: 'pdhPdlSweepGuard',
+    name: 'PDH / PDL Liquidity Sweep Guard',
+    state,
+    vote,
+    pdh: roundPrice(pdh),
+    pdl: roundPrice(pdl),
+    blocked,
+    reading,
+  };
+}
+
+/**
+ * 3. Orderflow Absorption & Trapped Traders (`orderflowAbsorption`) — pure OHLCV wick + volume spike logic.
+ * volRatio = currentVolume / smaVolume20
+ * BULLISH: volRatio >= 1.5 && lowerWick >= 1.5 * body && close >= (high + low) / 2
+ * BEARISH: volRatio >= 1.5 && upperWick >= 1.5 * body && close <= (high + low) / 2
+ */
+function evaluateOrderflowAbsorption(closed, volumeRatio) {
+  const n = Array.isArray(closed) ? closed.length : 0;
+  if (n < 5) {
+    return {
+      key: 'footprint_absorption',
+      alias: 'orderflowAbsorption',
+      name: 'Orderflow Absorption & Trapped',
+      state: 'NEUTRAL',
+      vote: 'NEUTRAL',
+      volRatio: Number((volumeRatio || 1).toFixed(2)),
+      body: 0,
+      lowerWick: 0,
+      upperWick: 0,
+      reading: 'Insufficient bars — Absorption NEUTRAL',
+    };
+  }
+
+  const last = closed[n - 1];
+  const open = Number(last.open);
+  const high = Number(last.high);
+  const low = Number(last.low);
+  const close = Number(last.close);
+  const volRatio = Number(volumeRatio) || 1;
+  const body = Math.abs(close - open);
+  const lowerWick = Math.max(0, Math.min(open, close) - low);
+  const upperWick = Math.max(0, high - Math.max(open, close));
+  const midPrice = (high + low) / 2;
+
+  let state = 'NEUTRAL';
+  let vote = 'NEUTRAL';
+  let reading = `Vol ${volRatio.toFixed(2)}x | L-Wick/Body ${(lowerWick / Math.max(body, 1e-9)).toFixed(2)} | U-Wick/Body ${(upperWick / Math.max(body, 1e-9)).toFixed(2)}`;
+
+  if (volRatio >= 1.5 && lowerWick >= 1.5 * body && close >= midPrice) {
+    state = 'BULLISH';
+    vote = 'BULLISH';
+    reading = `BULLISH Absorption (Trapped Shorts) — Vol ${volRatio.toFixed(2)}x, lowerWick>=1.5x body`;
+  } else if (volRatio >= 1.5 && upperWick >= 1.5 * body && close <= midPrice) {
+    state = 'BEARISH';
+    vote = 'BEARISH';
+    reading = `BEARISH Absorption (Trapped Longs) — Vol ${volRatio.toFixed(2)}x, upperWick>=1.5x body`;
+  }
+
+  return {
+    key: 'footprint_absorption',
+    alias: 'orderflowAbsorption',
+    name: 'Orderflow Absorption & Trapped',
+    state,
+    vote,
+    volRatio: Number(volRatio.toFixed(2)),
+    body: roundPrice(body),
+    lowerWick: roundPrice(lowerWick),
+    upperWick: roundPrice(upperWick),
+    reading,
+  };
+}
+
+function analyzeCandles(candles, htfCandles = null) {
   if (!candles || candles.length < 65) return null;
   const closed = candles.slice(0, -1);
   const closes = closed.map((c) => c.close);
@@ -722,6 +959,12 @@ function analyzeCandles(candles) {
     ((direction === 'LONG' && rsi14 >= EXHAUSTION_RSI_LONG) ||
       (direction === 'SHORT' && rsi14 <= EXHAUSTION_RSI_SHORT));
 
+  // Execute the 3 audited OHLCV indicators on every scan cycle
+  const garch = evaluateGarchVolatility(closed, direction === 'LONG');
+  const pdhPdl = evaluatePdhPdlGuard(closed, atr14, direction, htfCandles);
+  const absorption = evaluateOrderflowAbsorption(closed, volumeRatio);
+  const diagnosticStatus = `GARCH=${garch.state}, PDH/PDL=${pdhPdl.state}, Absorption=${absorption.state}`;
+
   return {
     direction,
     passedCount,
@@ -749,6 +992,10 @@ function analyzeCandles(candles) {
     aboveVwap: last.close >= vwap,
     htfTrendAligned,
     adxThresholdUsed: MIN_ADX_TRENDING,
+    garch,
+    pdhPdl,
+    absorption,
+    diagnosticStatus,
     entryQualityPassed:
       activeEmaGuard.isAllowed &&
       notOverextended &&
@@ -973,6 +1220,48 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }
   const bucket60m = Math.floor(nowMs / (60 * 60 * 1000));
   const signalId = `cloud_${pair.symbol}_${evalPrimary.direction}_${bucket60m}`;
 
+  const targetVote = evalPrimary.direction === 'LONG' ? 'BULLISH' : 'BEARISH';
+  const garchMeta = evalPrimary.garch || evaluateGarchVolatility([], evalPrimary.direction === 'LONG');
+  const pdhPdlMeta = evalPrimary.pdhPdl || evaluatePdhPdlGuard([], evalPrimary.atr14 || 0, evalPrimary.direction);
+  const absorptionMeta = evalPrimary.absorption || evaluateOrderflowAbsorption([], evalPrimary.volumeRatio || 1);
+
+  const indicatorVotes = {
+    'AI Volatility & Liquidation Cluster': garchMeta.vote,
+    'PDH / PDL Liquidity Sweep Guard': pdhPdlMeta.vote,
+    'Orderflow Absorption & Trapped': absorptionMeta.vote,
+    garchVolatility: garchMeta.vote,
+    pdhPdlSweepGuard: pdhPdlMeta.vote,
+    orderflowAbsorption: absorptionMeta.vote,
+    ai_garch_liq: garchMeta.vote,
+    check_pdh_pdl: pdhPdlMeta.vote,
+    footprint_absorption: absorptionMeta.vote,
+    ema_ribbon: evalPrimary.emaRibbonAllowed ? targetVote : 'NEUTRAL',
+    adx_filter: dmiAlignedSafe(evalPrimary) ? targetVote : 'NEUTRAL',
+    rsi_14: evalPrimary.entryQualityPassed ? targetVote : 'NEUTRAL',
+    vwap_vol:
+      (evalPrimary.direction === 'LONG' && evalPrimary.aboveVwap) ||
+      (evalPrimary.direction === 'SHORT' && !evalPrimary.aboveVwap)
+        ? targetVote
+        : 'NEUTRAL',
+    atr_sizing: 'GUARD_PASS',
+  };
+
+  const indicators = {
+    'AI Volatility & Liquidation Cluster': garchMeta,
+    'PDH / PDL Liquidity Sweep Guard': pdhPdlMeta,
+    'Orderflow Absorption & Trapped': absorptionMeta,
+    garchVolatility: garchMeta,
+    pdhPdlSweepGuard: pdhPdlMeta,
+    orderflowAbsorption: absorptionMeta,
+    ai_garch_liq: garchMeta,
+    check_pdh_pdl: pdhPdlMeta,
+    footprint_absorption: absorptionMeta,
+  };
+
+  const confirmedIndicators = Object.entries(indicatorVotes)
+    .filter(([, v]) => v === targetVote || v === 'GUARD_PASS' || v === 'CLEAR' || v === 'NEUTRAL')
+    .map(([k]) => k);
+
   return {
     id: signalId,
     symbol: pair.symbol,
@@ -1005,9 +1294,19 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }
     stdDev20: evalPrimary.stdDev20,
     zScore: liveAntiChase.zScore,
     ema20StretchPct: liveAntiChase.ema20StretchPct,
+    indicators,
+    indicatorVotes,
+    confirmedIndicators,
+    diagnosticStatus:
+      evalPrimary.diagnosticStatus ||
+      `GARCH=${garchMeta.state}, PDH/PDL=${pdhPdlMeta.state}, Absorption=${absorptionMeta.state}`,
     createdAtMs: nowMs,
     bstTime: formatBangladeshTime(nowMs),
   };
+}
+
+function dmiAlignedSafe(ev) {
+  return ev.direction === 'LONG' ? ev.plusDi > ev.minusDi : ev.minusDi > ev.plusDi;
 }
 
 const APP_BASE_URL = (
@@ -1145,6 +1444,10 @@ async function saveSignalToFirestore(db, sig, telegramStatus, meta = {}) {
     entryPlusDI: Number((sig.entryPlusDI ?? 0).toFixed(2)),
     entryMinusDI: Number((sig.entryMinusDI ?? 0).toFixed(2)),
     entryRsi: Number((sig.entryRsi ?? sig.rsi14 ?? 0).toFixed(2)),
+    ...(sig.indicators ? { indicators: sig.indicators } : {}),
+    ...(sig.indicatorVotes ? { indicatorVotes: sig.indicatorVotes } : {}),
+    ...(Array.isArray(sig.confirmedIndicators) ? { confirmedIndicators: sig.confirmedIndicators } : {}),
+    ...(sig.diagnosticStatus ? { diagnosticStatus: sig.diagnosticStatus } : {}),
     smcReason: smcReason.slice(0, 250),
     formattedDhakaTime: sig.bstTime.slice(0, 90),
     ownerId: 'cloud_scanner_bot',
@@ -1354,8 +1657,255 @@ async function fetchLiveSymbolPrice(symbol) {
   return null;
 }
 
+function evaluateOpenSignalLifecycle(data, livePrice, recentCandles = [], now = Date.now(), tfMs = 300_000) {
+  const direction = data.direction === 'SHORT' ? 'SHORT' : 'LONG';
+  const isLong = direction === 'LONG';
+  const entryPrice = Number(data.entryPrice);
+  const tp1 = Number(data.tp1) || 0;
+  const tp2 = Number(data.tp2) || 0;
+  const tp3 = Number(data.tp3) || 0;
+  const rawStopLoss = Number(data.stopLoss) || 0;
+  const originalStopLoss = Number(data.originalStopLoss) || rawStopLoss;
+  const leverage = Math.max(1, Number(data.recommendedLeverage) || 10);
+
+  const createdAtMs =
+    typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
+      ? data.createdAtMs < 1e12
+        ? data.createdAtMs * 1000
+        : data.createdAtMs
+      : typeof data.createdAt?.toMillis === 'function'
+      ? data.createdAt.toMillis()
+      : now - 30 * 60_000;
+
+  const statusUpper = String(data.signalStatus || data.status || 'ACTIVE')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+
+  const hitLevels = new Set(
+    Array.isArray(data.tpLevelsHit)
+      ? data.tpLevelsHit.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 1)
+      : []
+  );
+
+  let slTrailed = Boolean(data.slTrailedToBreakeven);
+  let tp1Hit =
+    Boolean(data.tp1Hit) ||
+    Boolean(data.tp1HitAt) ||
+    statusUpper === 'TP HIT' ||
+    statusUpper === 'CLOSED BE TP1' ||
+    statusUpper === 'TP1 SECURED' ||
+    hitLevels.has(1);
+  let tp1HitAt = Number(data.tp1HitAt) || 0;
+  let activeSlPrice = rawStopLoss > 0 ? rawStopLoss : originalStopLoss;
+
+  // If TP1 was already hit and SL has not yet moved to at least BE/entry, enforce BE floor.
+  if (tp1Hit && (!Number.isFinite(activeSlPrice) || activeSlPrice <= 0 || (isLong ? activeSlPrice < entryPrice : activeSlPrice > entryPrice))) {
+    activeSlPrice = entryPrice;
+    slTrailed = true;
+  }
+
+  let highSinceSignal = Math.max(
+    Number(data.highSinceSignal) > 0 ? Number(data.highSinceSignal) : entryPrice,
+    entryPrice,
+    livePrice > 0 ? livePrice : entryPrice
+  );
+  let lowSinceSignal = Math.min(
+    Number(data.lowSinceSignal) > 0 ? Number(data.lowSinceSignal) : entryPrice,
+    entryPrice,
+    livePrice > 0 ? livePrice : entryPrice
+  );
+
+  let maxSpotFavPct = Math.max(0, Number(data.maxFavorableExcursionPct) || 0);
+  let outcome = 'OPEN'; // 'OPEN' | 'CLOSED_BE_TP1' | 'SL_HIT'
+  let closedAt = 0;
+  let closedPrice = 0;
+  let closeReason = '';
+
+  const tp1TargetRoi =
+    tp1 > 0 && entryPrice > 0
+      ? Math.max(10, (Math.abs(tp1 - entryPrice) / entryPrice) * leverage * 100)
+      : 10;
+
+  const sortedCandles = Array.isArray(recentCandles)
+    ? [...recentCandles].filter((b) => b && Number.isFinite(b.high) && Number.isFinite(b.low)).sort((a, b) => a.time - b.time)
+    : [];
+
+  // 1. Chronological candle high/low sweep since signal creation (backfills stuck signals & catches wicks)
+  for (const bar of sortedCandles) {
+    if (bar.time + tfMs < createdAtMs) continue;
+
+    if (bar.high > 0 && bar.high > highSinceSignal) highSinceSignal = bar.high;
+    if (bar.low > 0 && bar.low < lowSinceSignal) lowSinceSignal = bar.low;
+
+    const barFavPct = Math.max(
+      0,
+      ((isLong ? bar.high - entryPrice : entryPrice - bar.low) / entryPrice) * 100
+    );
+    if (barFavPct > maxSpotFavPct) maxSpotFavPct = barFavPct;
+
+    if (!tp1Hit) {
+      const barTp1 =
+        (tp1 > 0 && (isLong ? bar.high >= tp1 : bar.low <= tp1)) || barFavPct * leverage >= 10;
+      const barSl =
+        Number.isFinite(activeSlPrice) &&
+        activeSlPrice > 0 &&
+        (isLong ? bar.low <= activeSlPrice : bar.high >= activeSlPrice);
+
+      if (barTp1 && barSl) {
+        const distTp = Math.abs(bar.open - (tp1 || entryPrice));
+        const distSl = Math.abs(bar.open - activeSlPrice);
+        if (distTp <= distSl) {
+          tp1Hit = true;
+          tp1HitAt = tp1HitAt || bar.time;
+          hitLevels.add(1);
+          if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
+          if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
+          slTrailed = true;
+          activeSlPrice = entryPrice;
+        } else {
+          outcome = 'SL_HIT';
+          closedAt = bar.time;
+          closedPrice = activeSlPrice;
+          closeReason = slTrailed ? 'BE_SL_HIT' : 'SL_HIT';
+          break;
+        }
+      } else if (barTp1) {
+        tp1Hit = true;
+        tp1HitAt = tp1HitAt || bar.time;
+        hitLevels.add(1);
+        if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
+        if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
+        slTrailed = true;
+        activeSlPrice = entryPrice;
+      } else if (barSl) {
+        outcome = 'SL_HIT';
+        closedAt = bar.time;
+        closedPrice = activeSlPrice;
+        closeReason = slTrailed ? 'BE_SL_HIT' : 'SL_HIT';
+        break;
+      }
+    } else {
+      // TP1 already hit: update higher TP levels AND strictly check BE/trailing SL on subsequent bars
+      if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
+      if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
+
+      const isAfterTp1Bar = tp1HitAt > 0 ? bar.time > tp1HitAt : true;
+      if (
+        isAfterTp1Bar &&
+        Number.isFinite(activeSlPrice) &&
+        activeSlPrice > 0 &&
+        (isLong ? bar.low <= activeSlPrice : bar.high >= activeSlPrice)
+      ) {
+        outcome = 'CLOSED_BE_TP1';
+        closedAt = bar.time;
+        closedPrice = activeSlPrice;
+        closeReason = 'BE_SL_HIT_AFTER_TP1';
+        break;
+      }
+    }
+  }
+
+  // 2. Instant live ticker evaluation (never skips SL/BE check when tp1Hit === true!)
+  const liveSpotFavPct = Math.max(
+    0,
+    ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * 100
+  );
+  if (liveSpotFavPct > maxSpotFavPct) maxSpotFavPct = liveSpotFavPct;
+  const liveRoiPct =
+    ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * leverage * 100;
+
+  if (outcome === 'OPEN') {
+    const tp1WasHitBeforeLive = tp1Hit;
+    if (!tp1Hit) {
+      if ((tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) || liveRoiPct >= 10) {
+        tp1Hit = true;
+        tp1HitAt = tp1HitAt || now;
+        hitLevels.add(1);
+        if (tp2 > 0 && (isLong ? livePrice >= tp2 : livePrice <= tp2)) hitLevels.add(2);
+        if (tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3)) hitLevels.add(3);
+        slTrailed = true;
+        activeSlPrice = entryPrice;
+      }
+    } else {
+      if (tp2 > 0 && (isLong ? livePrice >= tp2 : livePrice <= tp2)) hitLevels.add(2);
+      if (tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3)) hitLevels.add(3);
+    }
+
+    // Check active SL/BE breach unconditionally for both LONG & SHORT
+    const liveBreachedSl =
+      Number.isFinite(activeSlPrice) &&
+      activeSlPrice > 0 &&
+      (isLong ? livePrice <= activeSlPrice : livePrice >= activeSlPrice);
+
+    if (liveBreachedSl && (tp1WasHitBeforeLive || !tp1Hit)) {
+      if (tp1Hit) {
+        outcome = 'CLOSED_BE_TP1';
+        closedAt = now;
+        closedPrice = activeSlPrice;
+        closeReason = 'BE_SL_HIT_AFTER_TP1';
+      } else {
+        outcome = 'SL_HIT';
+        closedAt = now;
+        closedPrice = livePrice;
+        closeReason = slTrailed ? 'BE_SL_HIT' : 'SL_HIT';
+      }
+    }
+  }
+
+  const clampedMfe = Number(Math.min(500, Math.max(0, maxSpotFavPct)).toFixed(2));
+  const peakRoiPct = Number(
+    Math.min(5000, Math.max(-1000, Number(data.peakRoiPct) || 0, clampedMfe * leverage, liveRoiPct)).toFixed(1)
+  );
+  const tpLevelsArray = Array.from(hitLevels).sort((a, b) => a - b);
+
+  let finalRoiPct;
+  if (outcome === 'CLOSED_BE_TP1') {
+    const realizedBeRoi =
+      entryPrice > 0
+        ? ((isLong ? closedPrice - entryPrice : entryPrice - closedPrice) / entryPrice) * leverage * 100
+        : 0;
+    finalRoiPct = Number(Math.min(5000, Math.max(10, tp1TargetRoi, realizedBeRoi)).toFixed(1));
+  } else if (outcome === 'SL_HIT') {
+    finalRoiPct = Number(
+      Math.min(
+        5000,
+        Math.max(
+          -1000,
+          ((isLong ? closedPrice - entryPrice : entryPrice - closedPrice) / entryPrice) * leverage * 100
+        )
+      ).toFixed(1)
+    );
+  }
+
+  const extremesChanged =
+    highSinceSignal > (Number(data.highSinceSignal) || 0) ||
+    (Number(data.lowSinceSignal) > 0 ? lowSinceSignal < Number(data.lowSinceSignal) : lowSinceSignal !== entryPrice) ||
+    clampedMfe > (Number(data.maxFavorableExcursionPct) || 0);
+
+  return {
+    outcome,
+    tp1Hit,
+    tp1HitAt,
+    tpLevelsArray,
+    slTrailed,
+    activeSlPrice,
+    originalStopLoss: originalStopLoss > 0 ? originalStopLoss : activeSlPrice,
+    highSinceSignal,
+    lowSinceSignal,
+    clampedMfe,
+    peakRoiPct,
+    liveRoiPct,
+    finalRoiPct,
+    closedAt,
+    closedPrice,
+    closeReason,
+    extremesChanged,
+  };
+}
+
 async function updateOpenFirestoreSignals(db, pairs) {
-  if (!db) return { checked: 0, tpHits: 0, slHits: 0 };
+  if (!db) return { checked: 0, tpHits: 0, beClosed: 0, slHits: 0, extremesUpdated: 0 };
   const priceBySymbol = new Map();
   for (const p of pairs) {
     if (p?.symbol && Number.isFinite(p.lastPrice) && p.lastPrice > 0) {
@@ -1365,27 +1915,38 @@ async function updateOpenFirestoreSignals(db, pairs) {
 
   let snap;
   try {
-    snap = await db.collection('signals').where('signalStatus', '==', 'ACTIVE').get();
+    snap = await db
+      .collection('signals')
+      .where('signalStatus', 'in', ['ACTIVE', 'TP HIT', 'COMPLETED'])
+      .get();
   } catch (err) {
-    console.warn(`Failed querying open ACTIVE Firestore signals: ${err.message}`);
-    return { checked: 0, tpHits: 0, slHits: 0 };
+    console.warn(`Failed querying open Firestore signals: ${err.message}`);
+    return { checked: 0, tpHits: 0, beClosed: 0, slHits: 0, extremesUpdated: 0 };
   }
 
-  if (!snap || snap.empty) return { checked: 0, tpHits: 0, slHits: 0 };
+  if (!snap || snap.empty) return { checked: 0, tpHits: 0, beClosed: 0, slHits: 0, extremesUpdated: 0 };
+
+  // Filter out truly finalized COMPLETED signals (keep COMPLETED only if BE-trailed/open recovery)
+  const openDocs = snap.docs.filter((docSnap) => {
+    const d = docSnap.data() || {};
+    const st = String(d.signalStatus || '').toUpperCase().trim();
+    if (st === 'COMPLETED' && !d.slTrailedToBreakeven) return false;
+    return true;
+  });
+
+  if (openDocs.length === 0) return { checked: 0, tpHits: 0, beClosed: 0, slHits: 0, extremesUpdated: 0 };
 
   let tpHits = 0;
+  let beClosed = 0;
   let slHits = 0;
+  let extremesUpdated = 0;
   const now = Date.now();
 
   await Promise.all(
-    snap.docs.map(async (docSnap) => {
+    openDocs.map(async (docSnap) => {
       const data = docSnap.data() || {};
       const symbol = String(data.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const direction = data.direction === 'SHORT' ? 'SHORT' : 'LONG';
       const entryPrice = Number(data.entryPrice);
-      const tp1 = Number(data.tp1);
-      const stopLoss = Number(data.stopLoss);
-
       if (!symbol || !Number.isFinite(entryPrice) || entryPrice <= 0) return;
 
       let livePrice = priceBySymbol.get(symbol);
@@ -1395,165 +1956,128 @@ async function updateOpenFirestoreSignals(db, pairs) {
       }
       if (!Number.isFinite(livePrice) || livePrice <= 0) return;
 
-      const isLong = direction === 'LONG';
       const createdAtMs =
         typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
-          ? data.createdAtMs
+          ? data.createdAtMs < 1e12
+            ? data.createdAtMs * 1000
+            : data.createdAtMs
           : typeof data.createdAt?.toMillis === 'function'
           ? data.createdAt.toMillis()
           : now - 30 * 60_000;
-      const leverage = Number(data.recommendedLeverage) || 10;
-      const slTrailed = Boolean(data.slTrailedToBreakeven);
-      const tp2 = Number(data.tp2) || 0;
-      const tp3 = Number(data.tp3) || 0;
 
-      let hitTp1 = false;
-      let hitSl = false;
-      let hitTimestamp = now;
-      let slHitPrice = livePrice;
-      let maxSpotFavPct = Math.max(0, Number(data.maxFavorableExcursionPct) || 0);
-      const hitLevels = new Set(
-        Array.isArray(data.tpLevelsHit)
-          ? data.tpLevelsHit.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 1)
-          : []
-      );
+      const ageMinutes = Math.max(1, (now - createdAtMs) / 60_000);
+      const tf = ageMinutes <= 180 ? '1m' : ageMinutes <= 750 ? '5m' : '15m';
+      const tfMs = tf === '1m' ? 60_000 : tf === '5m' ? 300_000 : 900_000;
 
-      // 1. Chronological candle high/low sweep since signal creation (catches wicks between 15m cron runs)
+      let recentCandles = [];
       try {
-        const ageMinutes = Math.max(1, (now - createdAtMs) / 60_000);
-        const tf = ageMinutes <= 750 ? '5m' : '15m';
-        const recentCandles = await fetchCandles(symbol, tf, 160);
-        for (const bar of recentCandles) {
-          if (!bar || bar.time + (tf === '5m' ? 300_000 : 900_000) < createdAtMs) continue;
-          const barFavPct = Math.max(
-            0,
-            ((isLong ? bar.high - entryPrice : entryPrice - bar.low) / entryPrice) * 100
-          );
-          if (barFavPct > maxSpotFavPct) maxSpotFavPct = barFavPct;
-
-          const barTp1 =
-            (Number.isFinite(tp1) && tp1 > 0 && (isLong ? bar.high >= tp1 : bar.low <= tp1)) ||
-            (barFavPct * leverage >= 10);
-          const barSl =
-            !slTrailed &&
-            Number.isFinite(stopLoss) &&
-            stopLoss > 0 &&
-            (isLong ? bar.low <= stopLoss : bar.high >= stopLoss);
-
-          if (barTp1 && barSl) {
-            // Conservative tie-breaker on same candle: check distance from candle open
-            const distTp = Math.abs(bar.open - (tp1 || entryPrice));
-            const distSl = Math.abs(bar.open - stopLoss);
-            if (distTp <= distSl) {
-              hitTp1 = true;
-              hitTimestamp = bar.time;
-              hitLevels.add(1);
-              if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
-              if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
-            } else {
-              hitSl = true;
-              hitTimestamp = bar.time;
-              slHitPrice = stopLoss;
-            }
-            break;
-          } else if (barTp1) {
-            hitTp1 = true;
-            hitTimestamp = bar.time;
-            hitLevels.add(1);
-            if (tp2 > 0 && (isLong ? bar.high >= tp2 : bar.low <= tp2)) hitLevels.add(2);
-            if (tp3 > 0 && (isLong ? bar.high >= tp3 : bar.low <= tp3)) hitLevels.add(3);
-            break;
-          } else if (barSl) {
-            hitSl = true;
-            hitTimestamp = bar.time;
-            slHitPrice = stopLoss;
-            break;
-          }
+        recentCandles = await fetchCandles(symbol, tf, 180);
+        if (!recentCandles.length && tf === '1m') {
+          recentCandles = await fetchCandles(symbol, '5m', 180);
         }
       } catch {
         // Continue to instant live price evaluation below
       }
 
-      const liveSpotFavPct = Math.max(
-        0,
-        ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * 100
-      );
-      if (liveSpotFavPct > maxSpotFavPct) maxSpotFavPct = liveSpotFavPct;
-      const liveRoiPct =
-        ((isLong ? livePrice - entryPrice : entryPrice - livePrice) / entryPrice) * leverage * 100;
+      const prevStatus = String(data.signalStatus || 'ACTIVE').toUpperCase().trim();
+      const res = evaluateOpenSignalLifecycle(data, livePrice, recentCandles, now, tfMs);
 
-      // 2. Instant live ticker evaluation
-      if (!hitTp1 && !hitSl) {
-        if ((Number.isFinite(tp1) && tp1 > 0 && (isLong ? livePrice >= tp1 : livePrice <= tp1)) || liveRoiPct >= 10) {
-          hitTp1 = true;
-          hitTimestamp = now;
-          hitLevels.add(1);
-          if (tp2 > 0 && (isLong ? livePrice >= tp2 : livePrice <= tp2)) hitLevels.add(2);
-          if (tp3 > 0 && (isLong ? livePrice >= tp3 : livePrice <= tp3)) hitLevels.add(3);
-        } else if (
-          !slTrailed &&
-          Number.isFinite(stopLoss) &&
-          stopLoss > 0 &&
-          (isLong ? livePrice <= stopLoss : livePrice >= stopLoss)
-        ) {
-          hitSl = true;
-          hitTimestamp = now;
-          slHitPrice = livePrice;
-        }
-      }
-
-      const clampedMfe = Number(Math.min(500, Math.max(0, maxSpotFavPct)).toFixed(2));
-      const peakRoiPct = Number(
-        Math.min(5000, Math.max(-1000, Number(data.peakRoiPct) || 0, clampedMfe * leverage, liveRoiPct)).toFixed(1)
-      );
-
-      if (hitTp1) {
-        tpHits += 1;
-        const tpLevelsArray = Array.from(hitLevels).sort((a, b) => a - b);
-        const realizedTpRoi = Number(Math.max(10, liveRoiPct, peakRoiPct).toFixed(1));
+      if (res.outcome === 'CLOSED_BE_TP1') {
+        beClosed += 1;
         const patch = {
-          signalStatus: 'TP HIT',
-          tp1HitAt: Number(data.tp1HitAt) || hitTimestamp,
-          tpLevelsHit: tpLevelsArray,
-          originalStopLoss: Number(data.originalStopLoss) || stopLoss,
-          stopLoss: entryPrice,
+          signalStatus: 'CLOSED_BE_TP1',
+          tp1Hit: true,
+          tp1HitAt: res.tp1HitAt || now,
+          tpLevelsHit: res.tpLevelsArray,
+          originalStopLoss: res.originalStopLoss,
+          stopLoss: res.activeSlPrice || entryPrice,
           slTrailedToBreakeven: true,
-          slBasisLabel: 'Breakeven ✓ (10% ROI TP1 Hit)',
-          roiPct: realizedTpRoi,
-          peakRoiPct: Math.max(peakRoiPct, realizedTpRoi),
-          maxFavorableExcursionPct: clampedMfe,
+          slBasisLabel: 'Closed @ BE ✓ (TP1 Secured)',
+          finalRoiPct: res.finalRoiPct,
+          roiPct: res.finalRoiPct,
+          peakRoiPct: Math.max(res.peakRoiPct, res.finalRoiPct),
+          maxFavorableExcursionPct: res.clampedMfe,
+          highSinceSignal: res.highSinceSignal,
+          lowSinceSignal: res.lowSinceSignal,
+          closedAt: res.closedAt || now,
+          closedPrice: res.closedPrice || res.activeSlPrice || entryPrice,
+          closeReason: res.closeReason || 'BE_SL_HIT_AFTER_TP1',
           updatedAt: FieldValue.serverTimestamp(),
         };
         await docSnap.ref.set(patch, { merge: true }).catch((e) => {
-          console.warn(`Failed updating TP HIT for ${docSnap.id}: ${e.message}`);
+          console.warn(`Failed closing BE TP1 for ${docSnap.id}: ${e.message}`);
         });
-      } else if (hitSl) {
+      } else if (res.outcome === 'SL_HIT') {
         slHits += 1;
-        const slRoiPct = Number(
-          (((isLong ? slHitPrice - entryPrice : entryPrice - slHitPrice) / entryPrice) * leverage * 100).toFixed(1)
-        );
-        await docSnap.ref
-          .set(
-            {
-              signalStatus: 'SL HIT',
-              originalStopLoss: Number(data.originalStopLoss) || stopLoss,
-              slHitAt: hitTimestamp,
-              slHitPrice,
-              roiPct: slRoiPct,
-              peakRoiPct: Number(Math.max(Number(data.peakRoiPct) || 0, clampedMfe * leverage).toFixed(1)),
-              maxFavorableExcursionPct: clampedMfe,
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          )
-          .catch((e) => {
-            console.warn(`Failed updating SL HIT for ${docSnap.id}: ${e.message}`);
+        const patch = {
+          signalStatus: 'SL HIT',
+          tp1Hit: false,
+          originalStopLoss: res.originalStopLoss,
+          slHitAt: res.closedAt || now,
+          slHitPrice: res.closedPrice,
+          closedAt: res.closedAt || now,
+          closedPrice: res.closedPrice,
+          closeReason: res.closeReason || 'SL_HIT',
+          finalRoiPct: res.finalRoiPct,
+          roiPct: res.finalRoiPct,
+          peakRoiPct: res.peakRoiPct,
+          maxFavorableExcursionPct: res.clampedMfe,
+          highSinceSignal: res.highSinceSignal,
+          lowSinceSignal: res.lowSinceSignal,
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+        await docSnap.ref.set(patch, { merge: true }).catch((e) => {
+          console.warn(`Failed updating SL HIT for ${docSnap.id}: ${e.message}`);
+        });
+      } else if (res.tp1Hit) {
+        const newlyHitTp1 = prevStatus !== 'TP HIT' || !data.tp1Hit;
+        if (newlyHitTp1) tpHits += 1;
+        const realizedTpRoi = Number(Math.max(10, res.liveRoiPct, res.peakRoiPct).toFixed(1));
+        const needsUpdate =
+          newlyHitTp1 ||
+          res.extremesChanged ||
+          res.tpLevelsArray.length > (Array.isArray(data.tpLevelsHit) ? data.tpLevelsHit.length : 0) ||
+          !data.slTrailedToBreakeven;
+        if (needsUpdate) {
+          if (res.extremesChanged) extremesUpdated += 1;
+          const patch = {
+            signalStatus: 'TP HIT',
+            tp1Hit: true,
+            tp1HitAt: res.tp1HitAt || now,
+            tpLevelsHit: res.tpLevelsArray,
+            originalStopLoss: res.originalStopLoss,
+            stopLoss: res.activeSlPrice || entryPrice,
+            slTrailedToBreakeven: true,
+            slBasisLabel: 'Breakeven ✓ (10% ROI TP1 Hit)',
+            roiPct: realizedTpRoi,
+            peakRoiPct: Math.max(res.peakRoiPct, realizedTpRoi),
+            maxFavorableExcursionPct: res.clampedMfe,
+            highSinceSignal: res.highSinceSignal,
+            lowSinceSignal: res.lowSinceSignal,
+            updatedAt: FieldValue.serverTimestamp(),
+          };
+          await docSnap.ref.set(patch, { merge: true }).catch((e) => {
+            console.warn(`Failed updating TP HIT for ${docSnap.id}: ${e.message}`);
           });
+        }
+      } else if (res.extremesChanged || prevStatus === 'COMPLETED') {
+        extremesUpdated += 1;
+        const patch = {
+          signalStatus: 'ACTIVE',
+          highSinceSignal: res.highSinceSignal,
+          lowSinceSignal: res.lowSinceSignal,
+          maxFavorableExcursionPct: res.clampedMfe,
+          peakRoiPct: res.peakRoiPct,
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+        await docSnap.ref.set(patch, { merge: true }).catch((e) => {
+          console.warn(`Failed updating extremes for ${docSnap.id}: ${e.message}`);
+        });
       }
     })
   );
 
-  return { checked: snap.size, tpHits, slHits };
+  return { checked: openDocs.length, tpHits, beClosed, slHits, extremesUpdated };
 }
 
 async function syncGlobalPortfolioSummary(db, pairs) {
@@ -1628,18 +2152,25 @@ async function syncGlobalPortfolioSummary(db, pairs) {
       const storedPeakRoiPct =
         typeof s.peakRoiPct === 'number' && Number.isFinite(s.peakRoiPct) ? s.peakRoiPct : 0;
 
+      const isClosedBeTp1 = status === 'CLOSED BE TP1' || status === 'TP1 SECURED';
       const tp0Hit = Array.isArray(s.tpTargets) && Boolean(s.tpTargets[0]?.hit);
       const anyTpHit =
+        isClosedBeTp1 ||
         status === 'TP HIT' ||
         status === 'TP1' ||
         status === 'WIN' ||
         status === 'WON' ||
         tp0Hit ||
+        Boolean(s.tp1Hit) ||
         Boolean(s.tp1HitAt);
       const isExplicitSlStatus =
         status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
       const isExplicitClosedStatus =
-        status === 'CLOSED' || status === 'COMPLETED' || status === 'EXPIRED' || status === 'REJECTED';
+        isClosedBeTp1 ||
+        status === 'CLOSED' ||
+        status === 'COMPLETED' ||
+        status === 'EXPIRED' ||
+        status === 'REJECTED';
 
       const stopLoss = Number(s.stopLoss) || 0;
       const originalStopLoss = Number(s.originalStopLoss) || 0;
@@ -1648,6 +2179,9 @@ async function syncGlobalPortfolioSummary(db, pairs) {
         : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
         ? originalStopLoss
         : 0;
+
+      const lockedFinalRoi =
+        typeof s.finalRoiPct === 'number' && Number.isFinite(s.finalRoiPct) ? s.finalRoiPct : null;
 
       const validExplicitSlHit = isExplicitSlStatus && !slTrailed;
       const liveSlBreached =
@@ -1692,14 +2226,24 @@ async function syncGlobalPortfolioSummary(db, pairs) {
       const bucket = getOrCreateBucket(dk);
 
       const slExitPrice =
-        typeof s.slHitPrice === 'number' && s.slHitPrice > 0 ? s.slHitPrice : realStopLoss || livePrice;
+        typeof s.closedPrice === 'number' && s.closedPrice > 0
+          ? s.closedPrice
+          : typeof s.slHitPrice === 'number' && s.slHitPrice > 0
+          ? s.slHitPrice
+          : realStopLoss || livePrice;
       const slExitRoi =
         entry > 0 ? ((isLong ? slExitPrice - entry : entry - slExitPrice) / entry) * leverage * 100 : 0;
       const displayRoiPct = Number(
-        (isWin10
+        (isClosedBeTp1
+          ? lockedFinalRoi !== null
+            ? lockedFinalRoi
+            : Math.max(storedPeakRoiPct, 10)
+          : isWin10
           ? Math.max(liveRoiPct, peakRoiPct, 10)
           : isLoss
-          ? slExitRoi
+          ? lockedFinalRoi !== null
+            ? lockedFinalRoi
+            : slExitRoi
           : liveRoiPct
         ).toFixed(1)
       );
@@ -1811,11 +2355,11 @@ async function runCloudScan() {
     `Discovered ${pairs.length} top liquid USDT futures pairs. Active mobile push devices: ${deviceTokens.length}.`
   );
 
-  // Track live TP1 (+10% ROI) / Structural SL hits on open ACTIVE Firestore signals 24/7
+  // Track live TP1 (+10% ROI) / BE Closure / Structural SL hits & High/Low extremes on all open Firestore signals 24/7
   const outcomeSummary = await updateOpenFirestoreSignals(db, pairs);
   if (outcomeSummary.checked > 0) {
     console.log(
-      `Evaluated ${outcomeSummary.checked} open Firestore signal(s): ${outcomeSummary.tpHits} TP1 hit(s), ${outcomeSummary.slHits} SL hit(s).`
+      `Evaluated ${outcomeSummary.checked} open Firestore signal(s): ${outcomeSummary.tpHits} TP1 hit(s), ${outcomeSummary.beClosed} BE TP1 closed, ${outcomeSummary.slHits} SL hit(s), ${outcomeSummary.extremesUpdated} high/low updated.`
     );
   }
 
@@ -1853,6 +2397,13 @@ async function runCloudScan() {
   }
 
   const qualified = [];
+  const diagStats = {
+    scanned: 0,
+    garchCounts: {},
+    pdhPdlCounts: {},
+    absorptionCounts: {},
+    sampleLine: '',
+  };
 
   const BATCH_SIZE = 6;
   for (let i = 0; i < pairs.length; i += BATCH_SIZE) {
@@ -1864,15 +2415,31 @@ async function runCloudScan() {
             fetchCandles(pair.symbol, '15m', 220),
             fetchCandles(pair.symbol, '1h', 220),
           ]);
-          const eval15m = analyzeCandles(candles15m);
-          const eval1h = analyzeCandles(candles1h);
+          const eval15m = analyzeCandles(candles15m, candles1h);
+          const eval1h = analyzeCandles(candles1h, candles1h);
+
+          const diagRef = eval15m || eval1h;
+          if (diagRef && diagRef.garch && diagRef.pdhPdl && diagRef.absorption) {
+            diagStats.scanned += 1;
+            diagStats.garchCounts[diagRef.garch.state] = (diagStats.garchCounts[diagRef.garch.state] || 0) + 1;
+            diagStats.pdhPdlCounts[diagRef.pdhPdl.state] = (diagStats.pdhPdlCounts[diagRef.pdhPdl.state] || 0) + 1;
+            diagStats.absorptionCounts[diagRef.absorption.state] = (diagStats.absorptionCounts[diagRef.absorption.state] || 0) + 1;
+            if (!diagStats.sampleLine || pair.symbol === 'BTCUSDT') {
+              diagStats.sampleLine = `${pair.symbol}: ${diagRef.diagnosticStatus}`;
+            }
+          }
 
           for (const tf of TIMEFRAMES) {
             const evalPrimary = tf === '15m' ? eval15m : eval1h;
             if (!evalPrimary) continue;
             const evalHtf = tf === '15m' ? eval1h : null;
             const pkg = buildSignalPackage({ pair, timeframe: tf, evalPrimary, evalHtf, btcRegime });
-            if (pkg) qualified.push(pkg);
+            if (pkg) {
+              console.log(
+                `Advanced: GARCH=${pkg.indicators?.garchVolatility?.state || 'NEUTRAL'}, PDH/PDL=${pkg.indicators?.pdhPdlSweepGuard?.state || 'CLEAR'}, Absorption=${pkg.indicators?.orderflowAbsorption?.state || 'NEUTRAL'} (${pair.symbol} ${tf.toUpperCase()})`
+              );
+              qualified.push(pkg);
+            }
           }
         } catch (err) {
           console.warn(`Failed scanning ${pair.symbol}: ${err.message}`);
@@ -1880,6 +2447,16 @@ async function runCloudScan() {
       })
     );
   }
+
+  const fmtCounts = (obj) =>
+    Object.entries(obj)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `${k}:${v}`)
+      .join('/') || 'NEUTRAL';
+  console.log(
+    `Advanced: GARCH=${fmtCounts(diagStats.garchCounts)}, PDH/PDL=${fmtCounts(diagStats.pdhPdlCounts)}, Absorption=${fmtCounts(diagStats.absorptionCounts)}` +
+      (diagStats.sampleLine ? ` | ${diagStats.sampleLine}` : '')
+  );
 
   const bestBySymbol = new Map();
   for (const sig of qualified) {

@@ -957,35 +957,44 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const trackedExtreme = signalExtremesMap[sig.id] ?? extremesMap[sym];
             const highSinceSignal = Math.max(
               entry,
+              Number(sig.highSinceSignal) || entry,
               Number(sig.livePriceAtSignal) || entry,
               livePrice,
               trackedExtreme?.high || livePrice
             );
             const lowSinceSignal = Math.min(
               entry,
-              Number(sig.livePriceAtSignal) || entry,
+              Number(sig.lowSinceSignal) > 0 ? Number(sig.lowSinceSignal) : entry,
+              Number(sig.livePriceAtSignal) > 0 ? Number(sig.livePriceAtSignal) : entry,
               livePrice,
-              trackedExtreme?.low || livePrice
+              trackedExtreme?.low > 0 ? trackedExtreme.low : livePrice
             );
 
-            // Exact ROI & PnL Math
-            const spotDeltaRatio =
-              entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-            const roiPct = spotDeltaRatio * leverage * 100;
-            const marginUsd =
-              sig.sizing?.margin && Number(sig.sizing.margin) > 0 ? Number(sig.sizing.margin) : 50;
-            const positionSizeUsd = marginUsd * leverage;
-            const pnlUsd = (marginUsd * roiPct) / 100;
+            // Evaluate TP1-TP8 and SL / BE Closure Hit States
+            const normalizedStatus = String(sig.signalStatus || '').toUpperCase().replace(/[_-]+/g, ' ').trim();
+            const isClosedBeTp1 =
+              normalizedStatus === 'CLOSED BE TP1' || normalizedStatus === 'TP1 SECURED';
+            const canonicalInfo = filterStats.classifications[sig.id];
+            const slHit =
+              Boolean(canonicalInfo?.slHit) ||
+              normalizedStatus === 'SL HIT' ||
+              normalizedStatus === 'STOPPED';
+            const isClosedNonWin =
+              !slHit &&
+              !isClosedBeTp1 &&
+              Boolean(canonicalInfo?.isClosedLoss);
+            const isClosedSignal =
+              isClosedBeTp1 || slHit || isClosedNonWin || normalizedStatus === 'EXPIRED';
 
-            // Evaluate TP1-TP8 and SL Hit States
             const tpList = (sig.tpTargets || []).slice(0, 8).map((tp, idx) => {
               const tpPrice = Number(tp.price);
               const targetRoiPct =
                 entry > 0 ? (Math.abs(tpPrice - entry) / entry) * leverage * 100 : 0;
               const hit =
                 Boolean(tp.hit) ||
-                (sig.signalStatus === 'TP HIT' && idx === 0) ||
-                (sig.signalStatus !== 'SL HIT' &&
+                ((normalizedStatus === 'TP HIT' || isClosedBeTp1 || Boolean(sig.tp1Hit)) && idx === 0) ||
+                (!slHit &&
+                  !isClosedSignal &&
                   tpPrice > 0 &&
                   (isLong ? highSinceSignal >= tpPrice : lowSinceSignal <= tpPrice));
               return {
@@ -996,16 +1005,36 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               };
             });
 
+            // Exact ROI & PnL Math — freeze strictly to locked finalRoiPct/closedPrice once signal is closed!
+            const marginUsd =
+              sig.sizing?.margin && Number(sig.sizing.margin) > 0 ? Number(sig.sizing.margin) : 50;
+            const positionSizeUsd = marginUsd * leverage;
+            const displayPriceForRoi =
+              isClosedSignal && typeof sig.closedPrice === 'number' && sig.closedPrice > 0
+                ? sig.closedPrice
+                : slHit && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
+                ? sig.slHitPrice
+                : livePrice;
+            const spotDeltaRatio =
+              entry > 0
+                ? isLong
+                  ? (displayPriceForRoi - entry) / entry
+                  : (entry - displayPriceForRoi) / entry
+                : 0;
+            const roiPct = isClosedSignal
+              ? typeof sig.finalRoiPct === 'number' && Number.isFinite(sig.finalRoiPct)
+                ? sig.finalRoiPct
+                : isClosedBeTp1
+                ? Math.max(10, Number(sig.roiPct ?? 10))
+                : typeof sig.roiPct === 'number' && Number.isFinite(sig.roiPct)
+                ? sig.roiPct
+                : spotDeltaRatio * leverage * 100
+              : spotDeltaRatio * leverage * 100;
+            const pnlUsd = (marginUsd * roiPct) / 100;
+
             const slRoiPct =
               entry > 0 ? -Math.abs(((stopLoss - entry) / entry) * leverage * 100) : 0;
             const highestTpHit = tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
-            const canonicalInfo = filterStats.classifications[sig.id];
-            const normalizedStatus = String(sig.signalStatus || '').toUpperCase().trim();
-            const slHit = Boolean(canonicalInfo?.slHit);
-            const isClosedNonWin =
-              !slHit &&
-              highestTpHit === 0 &&
-              Boolean(canonicalInfo?.isClosedLoss);
 
             const entryZoneStart = Math.min(entry, sig.entryStart ?? entry * 0.9985);
             const entryZoneEnd = Math.max(entry, sig.entryEnd ?? entry * 1.0015);
@@ -1019,6 +1048,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const entryHit =
               Boolean(storedEntryHit) ||
               Boolean(sig.slTrailedToBreakeven) ||
+              isClosedBeTp1 ||
               highestTpHit > 0 ||
               slHit ||
               isClosedNonWin ||
@@ -1030,7 +1060,11 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const distanceToEntryPct =
               entry > 0 ? Math.abs(((livePrice - entry) / entry) * 100) : 0;
 
-            const statusLabel = slHit
+            const statusLabel = isClosedBeTp1
+              ? normalizedStatus === 'TP1 SECURED'
+                ? 'TP1 SECURED'
+                : 'CLOSED (BE/TP1)'
+              : slHit
               ? 'SL HIT'
               : isClosedNonWin
               ? normalizedStatus === 'EXPIRED'
@@ -1045,13 +1079,17 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const statusBadgeClass =
               slHit || isClosedNonWin
                 ? 'bg-rose-950/70 border-rose-500/50 text-rose-400'
+                : isClosedBeTp1
+                ? 'bg-sky-950/70 border-sky-400/60 text-sky-300'
                 : highestTpHit > 0
                 ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-400'
                 : entryHit
                 ? 'bg-emerald-950/65 border-emerald-400/55 text-emerald-300'
                 : 'bg-amber-950/50 border-amber-500/45 text-amber-300';
 
-            const periodStr = formatDuration(nowMs - (sig.createdAt || nowMs));
+            const periodStr = formatDuration(
+              (isClosedSignal && sig.closedAt ? sig.closedAt : nowMs) - (sig.createdAt || nowMs)
+            );
             const isChartOpen = chartSignalId === sig.id;
             const isPositive = roiPct >= 0;
 
@@ -1219,8 +1257,12 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 {(() => {
                   const ofAlert = orderflowAlerts?.[sig.id];
                   const isStillOpen =
+                    !isClosedSignal &&
                     !slHit &&
                     sig.signalStatus !== 'SL HIT' &&
+                    sig.signalStatus !== 'SL_HIT' &&
+                    sig.signalStatus !== 'CLOSED_BE_TP1' &&
+                    sig.signalStatus !== 'TP1_SECURED' &&
                     sig.signalStatus !== 'COMPLETED' &&
                     sig.signalStatus !== 'EXPIRED';
                   if (!isStillOpen || !ofAlert || !ofAlert.triggered) return null;
@@ -1287,14 +1329,34 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                   );
                 })()}
 
-                {/* Inner Live Price & Exact ROI / PnL Panel */}
+                {/* Inner Price & Exact ROI / PnL Panel (freezes once closed) */}
                 <div className="rounded-2xl bg-[#070B14] border border-slate-800/90 p-4 space-y-3">
-                  {/* Top Row: LIVE PRICE (BINANCE) + Entry / High Since Signal */}
+                  {/* Top Row: LIVE PRICE or LOCKED EXIT PRICE + Entry / High Since Signal */}
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-1.5 pt-0.5 shrink-0">
-                      <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)]" />
-                      <span className="text-[11px] font-mono font-extrabold text-rose-400 tracking-wider uppercase">
-                        Live Price (Binance)
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full ${
+                          isClosedBeTp1
+                            ? 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]'
+                            : isClosedSignal
+                            ? 'bg-slate-400'
+                            : 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)]'
+                        }`}
+                      />
+                      <span
+                        className={`text-[11px] font-mono font-extrabold tracking-wider uppercase ${
+                          isClosedBeTp1
+                            ? 'text-sky-300'
+                            : isClosedSignal
+                            ? 'text-slate-300'
+                            : 'text-rose-400'
+                        }`}
+                      >
+                        {isClosedBeTp1
+                          ? 'Locked Exit (BE / TP1)'
+                          : isClosedSignal
+                          ? 'Closed Exit Price'
+                          : 'Live Price (Binance)'}
                       </span>
                     </div>
 
@@ -1311,10 +1373,10 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     </div>
                   </div>
 
-                  {/* Middle Row: Big Live Price + Big ROI% / PnL$ */}
+                  {/* Middle Row: Big Live/Exit Price + Big ROI% / PnL$ */}
                   <div className="flex items-end justify-between gap-3">
                     <div className="text-2xl sm:text-3xl font-extrabold font-mono text-white tabular-nums tracking-tight">
-                      ${formatSignalPrice(livePrice)}
+                      ${formatSignalPrice(isClosedSignal ? displayPriceForRoi : livePrice)}
                     </div>
 
                     <div className="text-right font-mono tabular-nums">
@@ -1324,7 +1386,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                         }`}
                       >
                         {isPositive ? '+' : ''}
-                        {roiPct.toFixed(2)}% ROI
+                        {roiPct.toFixed(2)}% ROI{isClosedSignal ? ' (Locked)' : ''}
                       </div>
                       <div
                         className={`text-sm sm:text-base font-bold ${
@@ -1339,8 +1401,11 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                   {/* Bottom Formula + Margin Bar */}
                   <div className="pt-2.5 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400 tabular-nums">
                     <span className="truncate">
-                      ROI = (({formatSignalPrice(isLong ? livePrice : entry)} -{' '}
-                      {formatSignalPrice(isLong ? entry : livePrice)}) / {formatSignalPrice(entry)}) × {leverage}x
+                      {isClosedBeTp1
+                        ? `Secured TP1 & closed at BE ($${formatSignalPrice(displayPriceForRoi)}) · Live: $${formatSignalPrice(livePrice)}`
+                        : isClosedSignal
+                        ? `Locked @ $${formatSignalPrice(displayPriceForRoi)} · Live: $${formatSignalPrice(livePrice)}`
+                        : `ROI = ((${formatSignalPrice(isLong ? livePrice : entry)} - ${formatSignalPrice(isLong ? entry : livePrice)}) / ${formatSignalPrice(entry)}) × ${leverage}x`}
                     </span>
                     <span className="text-slate-200 font-bold shrink-0">
                       Margin: ${marginUsd.toFixed(0)}

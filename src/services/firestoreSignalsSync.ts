@@ -196,6 +196,12 @@ export function normalizeFirestoreSignalStatus(
     .replace(/[_-]+/g, ' ')
     .trim();
 
+  if (upper === 'CLOSED BE TP1') {
+    return 'CLOSED_BE_TP1';
+  }
+  if (upper === 'TP1 SECURED') {
+    return 'TP1_SECURED';
+  }
   if (
     upper === 'TP HIT' ||
     upper === 'TPHIT' ||
@@ -333,9 +339,37 @@ export function mapFirestoreDocToSignal(
       typeof data.peakRoiPct === 'number' && Number.isFinite(data.peakRoiPct)
         ? data.peakRoiPct
         : undefined,
+    finalRoiPct:
+      typeof data.finalRoiPct === 'number' && Number.isFinite(data.finalRoiPct)
+        ? data.finalRoiPct
+        : undefined,
     maxFavorableExcursionPct:
       typeof data.maxFavorableExcursionPct === 'number' && Number.isFinite(data.maxFavorableExcursionPct)
         ? data.maxFavorableExcursionPct
+        : undefined,
+    highSinceSignal:
+      typeof data.highSinceSignal === 'number' && Number.isFinite(data.highSinceSignal) && data.highSinceSignal > 0
+        ? data.highSinceSignal
+        : undefined,
+    lowSinceSignal:
+      typeof data.lowSinceSignal === 'number' && Number.isFinite(data.lowSinceSignal) && data.lowSinceSignal > 0
+        ? data.lowSinceSignal
+        : undefined,
+    tp1Hit:
+      Boolean(data.tp1Hit) ||
+      Boolean(data.tp1HitAt) ||
+      normalizedStatus === 'TP HIT' ||
+      normalizedStatus === 'CLOSED_BE_TP1' ||
+      normalizedStatus === 'TP1_SECURED' ||
+      rawHitLevels.includes(1),
+    closedAt: parseFirestoreEpochMs(data.closedAt) ?? undefined,
+    closedPrice:
+      typeof data.closedPrice === 'number' && Number.isFinite(data.closedPrice) && data.closedPrice > 0
+        ? data.closedPrice
+        : undefined,
+    closeReason:
+      typeof data.closeReason === 'string' && data.closeReason.trim()
+        ? data.closeReason.trim()
         : undefined,
     timeStopTriggered: Boolean(data.timeStopTriggered),
     timeStopAlertAt: parseFirestoreEpochMs(data.timeStopAlertAt) ?? undefined,
@@ -353,17 +387,69 @@ export function mapFirestoreDocToSignal(
     tp2AlertSent: Boolean(data.tp2AlertSent),
     beAlertSent: Boolean(data.beAlertSent),
     slAlertSent: Boolean(data.slAlertSent),
+    enabledIndicatorIdsAtEntry: Array.isArray(data.enabledIndicatorIdsAtEntry)
+      ? data.enabledIndicatorIdsAtEntry.filter((v): v is string => typeof v === 'string')
+      : undefined,
+    entryIndicatorSnapshot: Array.isArray(data.entryIndicatorSnapshot)
+      ? (data.entryIndicatorSnapshot as CentralSignalRecord['entryIndicatorSnapshot'])
+      : undefined,
+    indicators:
+      data.indicators && typeof data.indicators === 'object'
+        ? (data.indicators as CentralSignalRecord['indicators'])
+        : undefined,
+    indicatorVotes:
+      data.indicatorVotes && typeof data.indicatorVotes === 'object' && !Array.isArray(data.indicatorVotes)
+        ? (data.indicatorVotes as Record<string, unknown>)
+        : undefined,
+    confirmedIndicators: Array.isArray(data.confirmedIndicators)
+      ? data.confirmedIndicators.filter((v): v is string => typeof v === 'string')
+      : undefined,
+    audit:
+      data.audit && typeof data.audit === 'object' && !Array.isArray(data.audit)
+        ? (data.audit as Record<string, unknown>)
+        : undefined,
+    diagnosticStatus:
+      typeof data.diagnosticStatus === 'string' && data.diagnosticStatus
+        ? data.diagnosticStatus
+        : undefined,
+    adxThresholdUsed:
+      typeof data.adxThresholdUsed === 'number' && Number.isFinite(data.adxThresholdUsed)
+        ? data.adxThresholdUsed
+        : undefined,
+    entryAdx:
+      typeof data.entryAdx === 'number' && Number.isFinite(data.entryAdx)
+        ? data.entryAdx
+        : undefined,
+    entryPlusDI:
+      typeof data.entryPlusDI === 'number' && Number.isFinite(data.entryPlusDI)
+        ? data.entryPlusDI
+        : undefined,
+    entryMinusDI:
+      typeof data.entryMinusDI === 'number' && Number.isFinite(data.entryMinusDI)
+        ? data.entryMinusDI
+        : undefined,
+    entryRsi:
+      typeof data.entryRsi === 'number' && Number.isFinite(data.entryRsi)
+        ? data.entryRsi
+        : undefined,
   };
 
   const hydrated = normalizeSignalRecord(rawRecord);
   const tp1HitTimestamp = parseFirestoreEpochMs(data.tp1HitAt) ?? createdAtMs;
+  const tp1HitFlag =
+    Boolean(data.tp1Hit) ||
+    Boolean(data.tp1HitAt) ||
+    normalizedStatus === 'TP HIT' ||
+    normalizedStatus === 'CLOSED_BE_TP1' ||
+    normalizedStatus === 'TP1_SECURED' ||
+    rawHitLevels.includes(1);
   const hydratedTpTargets =
-    (rawHitLevels.length > 0 || normalizedStatus === 'TP HIT') && hydrated.tpTargets?.length
+    (rawHitLevels.length > 0 || tp1HitFlag) && hydrated.tpTargets?.length
       ? hydrated.tpTargets.map((t, idx) => {
           const isHit =
             Boolean(t.hit) ||
             rawHitLevels.includes(t.level) ||
-            (idx === 0 && normalizedStatus === 'TP HIT');
+            (idx === 0 && tp1HitFlag);
           return isHit
             ? {
                 ...t,
@@ -612,7 +698,15 @@ function computeSanitizedOutcomeFields(
   const mergedHitLevels = Array.from(new Set([...existingHitLevels, ...signalHitLevels]))
     .sort((a, b) => a - b)
     .slice(0, 10);
-  if (signal.signalStatus === 'TP HIT' && !mergedHitLevels.includes(1)) {
+  const isBeTp1Closed =
+    signal.signalStatus === 'CLOSED_BE_TP1' || signal.signalStatus === 'TP1_SECURED';
+  const tp1HitResolved =
+    Boolean(signal.tp1Hit) ||
+    Boolean(existingData?.tp1Hit) ||
+    signal.signalStatus === 'TP HIT' ||
+    isBeTp1Closed ||
+    mergedHitLevels.includes(1);
+  if (tp1HitResolved && !mergedHitLevels.includes(1)) {
     mergedHitLevels.unshift(1);
   }
 
@@ -653,9 +747,13 @@ function computeSanitizedOutcomeFields(
         100
       : undefined;
 
-  if (signal.signalStatus === 'SL HIT' && slHitPriceVal && entry > 0) {
+  const isSlStatus = signal.signalStatus === 'SL HIT' || signal.signalStatus === 'SL_HIT';
+  if (isSlStatus && slHitPriceVal && entry > 0) {
     derivedRoiPct = ((isLong ? slHitPriceVal - entry : entry - slHitPriceVal) / entry) * leverage * 100;
-  } else if (signal.signalStatus === 'TP HIT' && (derivedRoiPct === undefined || derivedRoiPct < 10)) {
+  } else if (
+    (signal.signalStatus === 'TP HIT' || isBeTp1Closed) &&
+    (derivedRoiPct === undefined || derivedRoiPct < 10)
+  ) {
     const highestHitTarget = (signal.tpTargets || [])
       .filter((t) => t.hit && Number.isFinite(t.price) && t.price > 0)
       .slice(-1)[0];
@@ -665,6 +763,23 @@ function computeSanitizedOutcomeFields(
     } else {
       derivedRoiPct = Math.max(10, mfeSpotPct * leverage);
     }
+  }
+
+  const finalRoiSource =
+    typeof signal.finalRoiPct === 'number' && Number.isFinite(signal.finalRoiPct)
+      ? signal.finalRoiPct
+      : typeof existingData?.finalRoiPct === 'number' && Number.isFinite(existingData.finalRoiPct)
+      ? existingData.finalRoiPct
+      : isSlStatus || isBeTp1Closed
+      ? derivedRoiPct
+      : undefined;
+  const clampedFinalRoiPct =
+    typeof finalRoiSource === 'number' && Number.isFinite(finalRoiSource)
+      ? Math.min(5000, Math.max(-1000, Number(finalRoiSource.toFixed(1))))
+      : undefined;
+
+  if ((isSlStatus || isBeTp1Closed) && clampedFinalRoiPct !== undefined) {
+    derivedRoiPct = clampedFinalRoiPct;
   }
 
   const clampedRoiPct =
@@ -680,11 +795,47 @@ function computeSanitizedOutcomeFields(
   );
   const clampedPeakRoiPct = Math.min(5000, Math.max(-1000, Number(rawPeakRoi.toFixed(1))));
 
+  const highCandidates = [
+    Number(existingData?.highSinceSignal) || 0,
+    Number(signal.highSinceSignal) || 0,
+    entry,
+  ].filter((n) => Number.isFinite(n) && n > 0);
+  const resolvedHighSince = highCandidates.length > 0 ? Math.max(...highCandidates) : undefined;
+
+  const lowCandidates = [
+    Number(existingData?.lowSinceSignal) || 0,
+    Number(signal.lowSinceSignal) || 0,
+    entry,
+  ].filter((n) => Number.isFinite(n) && n > 0);
+  const resolvedLowSince = lowCandidates.length > 0 ? Math.min(...lowCandidates) : undefined;
+
+  const closedAtTimestamp =
+    parseFirestoreEpochMs(signal.closedAt) ?? parseFirestoreEpochMs(existingData?.closedAt);
+  const closedPriceVal =
+    typeof signal.closedPrice === 'number' && Number.isFinite(signal.closedPrice) && signal.closedPrice > 0
+      ? signal.closedPrice
+      : typeof existingData?.closedPrice === 'number' && existingData.closedPrice > 0
+      ? existingData.closedPrice
+      : isSlStatus && slHitPriceVal
+      ? slHitPriceVal
+      : undefined;
+  const closeReasonVal =
+    (typeof signal.closeReason === 'string' && signal.closeReason.trim()) ||
+    (typeof existingData?.closeReason === 'string' && existingData.closeReason.trim()) ||
+    '';
+
   const out: Record<string, unknown> = {
     maxFavorableExcursionPct: mfeSpotPct,
     peakRoiPct: clampedPeakRoiPct,
   };
 
+  if (tp1HitResolved) out.tp1Hit = true;
+  if (resolvedHighSince !== undefined) out.highSinceSignal = resolvedHighSince;
+  if (resolvedLowSince !== undefined) out.lowSinceSignal = resolvedLowSince;
+  if (clampedFinalRoiPct !== undefined) out.finalRoiPct = clampedFinalRoiPct;
+  if (closedAtTimestamp) out.closedAt = closedAtTimestamp;
+  if (closedPriceVal !== undefined) out.closedPrice = closedPriceVal;
+  if (closeReasonVal) out.closeReason = closeReasonVal.slice(0, 160);
   if (resolvedOriginalSl !== undefined) out.originalStopLoss = resolvedOriginalSl;
   if (typeof signal.slBasisLabel === 'string' && signal.slBasisLabel.trim()) {
     out.slBasisLabel = signal.slBasisLabel.trim().slice(0, 96);
@@ -866,8 +1017,13 @@ export async function syncSignalToFirestore(
     signal.signalStatus === 'COMPLETED' ||
     signal.signalStatus === 'TP HIT' ||
     signal.signalStatus === 'SL HIT' ||
+    signal.signalStatus === 'SL_HIT' ||
+    signal.signalStatus === 'CLOSED_BE_TP1' ||
+    signal.signalStatus === 'TP1_SECURED' ||
     signal.signalStatus === 'EXPIRED'
-      ? signal.signalStatus
+      ? signal.signalStatus === 'SL_HIT'
+        ? 'SL HIT'
+        : signal.signalStatus
       : 'ACTIVE';
 
   try {
@@ -876,7 +1032,9 @@ export async function syncSignalToFirestore(
       const existingData = existingSnap.data();
       if (
         existingData.signalStatus === 'COMPLETED' ||
-        existingData.signalStatus === 'EXPIRED'
+        existingData.signalStatus === 'EXPIRED' ||
+        existingData.signalStatus === 'CLOSED_BE_TP1' ||
+        existingData.signalStatus === 'TP1_SECURED'
       ) {
         removePendingUpsert(docId);
         return { synced: true, queued: false };

@@ -57,7 +57,18 @@ export interface CentralSignalRecord {
   tp2AlertSent?: boolean;
   beAlertSent?: boolean;
   slAlertSent?: boolean;
-  signalStatus: 'GENERATED' | 'QUALIFIED' | 'REJECTED' | 'ACTIVE' | 'COMPLETED' | 'TP HIT' | 'SL HIT' | 'EXPIRED';
+  signalStatus:
+    | 'GENERATED'
+    | 'QUALIFIED'
+    | 'REJECTED'
+    | 'ACTIVE'
+    | 'COMPLETED'
+    | 'TP HIT'
+    | 'SL HIT'
+    | 'SL_HIT'
+    | 'CLOSED_BE_TP1'
+    | 'TP1_SECURED'
+    | 'EXPIRED';
   rejectionReason?: string;
   smcReason?: string;
   timeframe?: string;
@@ -85,15 +96,50 @@ export interface CentralSignalRecord {
   slHitReasonSummary?: string;
   roiPct?: number;
   peakRoiPct?: number;
+  finalRoiPct?: number;
   maxFavorableExcursionPct?: number;
+  highSinceSignal?: number;
+  lowSinceSignal?: number;
+  tp1Hit?: boolean;
+  closedAt?: number;
+  closedPrice?: number;
+  closeReason?: string;
   timeStopTriggered?: boolean;
   timeStopAlertAt?: number;
   earlyExitReason?: string;
   enabledIndicatorIdsAtEntry?: string[];
   entryIndicatorSnapshot?: EntryIndicatorSnapshotItem[];
+  indicators?: Record<string, unknown> | unknown[];
+  indicatorVotes?: Record<string, unknown>;
+  confirmedIndicators?: string[];
+  audit?: Record<string, unknown>;
+  diagnosticStatus?: string;
+  adxThresholdUsed?: number;
+  entryAdx?: number;
+  entryPlusDI?: number;
+  entryMinusDI?: number;
+  entryRsi?: number;
 }
 
 export type SignalItem = CentralSignalRecord;
+
+export function isClosedBeTp1Status(status: unknown): boolean {
+  const token = String(status ?? '').toUpperCase().replace(/[_-]+/g, ' ').trim();
+  return token === 'CLOSED BE TP1' || token === 'TP1 SECURED';
+}
+
+export function isSlHitStatus(status: unknown): boolean {
+  const token = String(status ?? '').toUpperCase().replace(/[_-]+/g, ' ').trim();
+  return token === 'SL HIT' || token === 'SLHIT' || token === 'LOSS' || token === 'LOST' || token === 'STOPPED';
+}
+
+export function isClosedFinalSignalStatus(status: unknown, slTrailedToBreakeven: boolean = false): boolean {
+  const token = String(status ?? '').toUpperCase().replace(/[_-]+/g, ' ').trim();
+  if (isClosedBeTp1Status(token) || isSlHitStatus(token)) return true;
+  if (token === 'EXPIRED' || token === 'REJECTED') return true;
+  if (token === 'COMPLETED' && !slTrailedToBreakeven) return true;
+  return false;
+}
 
 /**
  * Single Source of Truth price formatter used identically in both

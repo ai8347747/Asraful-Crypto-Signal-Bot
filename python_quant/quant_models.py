@@ -37,6 +37,9 @@ CANONICAL_INDICATOR_NAMES: Dict[str, str] = {
     "check_btc_guard": "BTC Dump Guard (Correlation Filter)",
     "zscore_20": "Mean-Reversion Z-Score (20) Anti-Chase",
     "mtf_ensemble": "Multi-Timeframe Momentum Ensemble (1x-8x)",
+    "ai_garch_liq": "AI Volatility & Liquidation Cluster (GARCH)",
+    "check_pdh_pdl": "PDH / PDL Liquidity Sweep Guard",
+    "footprint_absorption": "Orderflow Absorption & Trapped Traders",
 }
 
 
@@ -597,6 +600,196 @@ def compute_btc_guard(
 # ==============================================================================
 # 7. Master 18-Indicator Real-Math Evaluator (Strict OHLCV + Orderflow Only)
 # ==============================================================================
+def compute_garch_volatility(df: pd.DataFrame, bias_long: bool = True) -> Dict[str, Any]:
+    """AI Volatility & Liquidation Cluster (`garchVolatility`) — GARCH(1,1) on log returns."""
+    n = len(df)
+    if n < 22:
+        return {
+            "state": "NEUTRAL",
+            "signal": "NEUTRAL",
+            "badge": "GARCH NEUTRAL",
+            "reading": "Insufficient bars",
+            "detail": "GARCH(1,1) guard neutral pending >=22 OHLCV bars.",
+            "volRatio": 1.0,
+            "garchVolPct": 0.0,
+            "avgStdDev20Pct": 0.0,
+        }
+
+    closes = df["close"].astype(float).to_numpy()
+    safe_prev = np.maximum(closes[:-1], 1e-12)
+    safe_cur = np.maximum(closes[1:], 1e-12)
+    log_returns = np.log(safe_cur / safe_prev)
+
+    ret20 = log_returns[-20:]
+    sample_var20 = float(np.var(ret20))
+    avg_std20 = float(math.sqrt(max(1e-12, sample_var20)))
+
+    garch_var = sample_var20 if sample_var20 > 0 else 0.0001
+    start_idx = max(1, len(log_returns) - 40)
+    for i in range(start_idx, len(log_returns)):
+        r_prev = float(log_returns[i - 1])
+        garch_var = 0.00001 + 0.1 * (r_prev ** 2) + 0.85 * garch_var
+
+    garch_std = float(math.sqrt(max(0.0, garch_var)))
+    vol_ratio = garch_std / avg_std20 if avg_std20 > 0 else 1.0
+
+    last = df.iloc[-1]
+    o = float(last["open"])
+    h = float(last["high"])
+    l = float(last["low"])
+    c = float(last["close"])
+    body = abs(c - o)
+    upper_wick = max(0.0, h - max(o, c))
+    lower_wick = max(0.0, min(o, c) - l)
+    max_wick = max(upper_wick, lower_wick)
+
+    swing_slice = df.iloc[-21:-1]
+    swing_high = float(swing_slice["high"].max()) if len(swing_slice) > 0 else h
+    swing_low = float(swing_slice["low"].min()) if len(swing_slice) > 0 else l
+
+    state = "NEUTRAL"
+    sig: SignalVote = "NEUTRAL"
+    reading = f"GARCH volRatio {vol_ratio:.2f}x (NEUTRAL)"
+
+    if vol_ratio > 1.8 and max_wick >= 1.5 * max(body, 1e-9):
+        state = "HIGH_VOL_CLUSTER"
+        sig = "BLOCKED"
+        reading = f"volRatio {vol_ratio:.2f}x > 1.8 with long rejection wick (HIGH_VOL_CLUSTER)"
+    elif vol_ratio > 1.2 and l < swing_low and c > swing_low:
+        state = "BULLISH"
+        sig = "BULLISH"
+        reading = f"Low sweep {swing_low:.6g} reclaimed @ {vol_ratio:.2f}x vol (BULLISH)"
+    elif vol_ratio > 1.2 and h > swing_high and c < swing_high:
+        state = "BEARISH"
+        sig = "BEARISH"
+        reading = f"High sweep {swing_high:.6g} rejected @ {vol_ratio:.2f}x vol (BEARISH)"
+
+    return {
+        "state": state,
+        "signal": sig,
+        "badge": f"GARCH {state}",
+        "reading": reading,
+        "detail": "Rolling GARCH(1,1) log-return variance (var_t = 0.00001 + 0.1*r^2 + 0.85*var_{t-1}).",
+        "volRatio": round(vol_ratio, 2),
+        "garchVolPct": round(garch_std * 100.0, 3),
+        "avgStdDev20Pct": round(avg_std20 * 100.0, 3),
+    }
+
+
+def compute_pdh_pdl_guard(df: pd.DataFrame, atr14: float, direction_hint: str = "LONG") -> Dict[str, Any]:
+    """PDH / PDL Liquidity Sweep Guard (`pdhPdlSweepGuard`) using prior 24h candle range."""
+    n = len(df)
+    if n < 10:
+        return {
+            "state": "CLEAR",
+            "signal": "NEUTRAL",
+            "badge": "PDH/PDL CLEAR",
+            "reading": "Insufficient bars",
+            "detail": "PDH/PDL sweep guard clear.",
+            "pdh": 0.0,
+            "pdl": 0.0,
+        }
+
+    if n >= 120:
+        prev_slice = df.iloc[-192:-96] if n >= 192 else df.iloc[-96:-24]
+    else:
+        end_idx = max(10, n - 4)
+        start_idx = max(0, end_idx - 24)
+        prev_slice = df.iloc[start_idx:end_idx]
+
+    pdh = float(prev_slice["high"].max()) if len(prev_slice) > 0 else float(df["high"].iloc[-1])
+    pdl = float(prev_slice["low"].min()) if len(prev_slice) > 0 else float(df["low"].iloc[-1])
+    last = df.iloc[-1]
+    last_high = float(last["high"])
+    last_low = float(last["low"])
+    last_close = float(last["close"])
+
+    is_bull_sweep = last_low < pdl and last_close > pdl
+    is_bear_sweep = last_high > pdh and last_close < pdh
+    dist_below_pdh = ((pdh - last_close) / pdh) if pdh > 0 and last_close < pdh else 999.0
+    dist_above_pdl = ((last_close - pdl) / pdl) if pdl > 0 and last_close > pdl else 999.0
+
+    state = "CLEAR"
+    sig: SignalVote = "NEUTRAL"
+    reading = f"PDH {pdh:.6g} / PDL {pdl:.6g} (CLEAR)"
+
+    if is_bull_sweep:
+        state = "BULLISH"
+        sig = "BULLISH"
+        reading = f"BULLISH Sweep below PDL {pdl:.6g} & reclaimed"
+    elif is_bear_sweep:
+        state = "BEARISH"
+        sig = "BEARISH"
+        reading = f"BEARISH Sweep above PDH {pdh:.6g} & rejected"
+    elif direction_hint.upper() == "LONG" and dist_below_pdh <= 0.003:
+        state = "GUARD_BLOCK"
+        sig = "BLOCKED"
+        reading = f"Within {dist_below_pdh*100:.2f}% below PDH {pdh:.6g} (GUARD_BLOCK)"
+    elif direction_hint.upper() == "SHORT" and dist_above_pdl <= 0.003:
+        state = "GUARD_BLOCK"
+        sig = "BLOCKED"
+        reading = f"Within {dist_above_pdl*100:.2f}% above PDL {pdl:.6g} (GUARD_BLOCK)"
+
+    return {
+        "state": state,
+        "signal": sig,
+        "badge": f"PDH/PDL {state}",
+        "reading": reading,
+        "detail": "Prevents chasing within 0.3% of PDH/PDL without sweep/reclaim; flags BULLISH/BEARISH sweeps.",
+        "pdh": round(pdh, 8),
+        "pdl": round(pdl, 8),
+    }
+
+
+def compute_orderflow_absorption(df: pd.DataFrame, vol_ratio: float) -> Dict[str, Any]:
+    """Orderflow Absorption & Trapped Traders (`orderflowAbsorption`) — OHLCV wick + volume logic."""
+    n = len(df)
+    if n < 6:
+        return {
+            "state": "NEUTRAL",
+            "signal": "NEUTRAL",
+            "badge": "ABSORB NEUTRAL",
+            "reading": "Insufficient bars",
+            "detail": "No high-volume wick absorption detected.",
+            "volRatio": round(float(vol_ratio), 2),
+        }
+
+    last = df.iloc[-1]
+    o = float(last["open"])
+    h = float(last["high"])
+    l = float(last["low"])
+    c = float(last["close"])
+    body = abs(c - o)
+    lower_wick = max(0.0, min(o, c) - l)
+    upper_wick = max(0.0, h - max(o, c))
+    mid_price = (h + l) / 2.0
+
+    state = "NEUTRAL"
+    sig: SignalVote = "NEUTRAL"
+    reading = f"Vol {vol_ratio:.2f}x | L/B {lower_wick/max(body, 1e-9):.2f} | U/B {upper_wick/max(body, 1e-9):.2f}"
+
+    if vol_ratio >= 1.5 and lower_wick >= 1.5 * body and c >= mid_price:
+        state = "BULLISH"
+        sig = "BULLISH"
+        reading = f"BULLISH Absorption (Trapped Shorts) — Vol {vol_ratio:.2f}x, lowerWick>=1.5x body"
+    elif vol_ratio >= 1.5 and upper_wick >= 1.5 * body and c <= mid_price:
+        state = "BEARISH"
+        sig = "BEARISH"
+        reading = f"BEARISH Absorption (Trapped Longs) — Vol {vol_ratio:.2f}x, upperWick>=1.5x body"
+
+    return {
+        "state": state,
+        "signal": sig,
+        "badge": f"ABSORB {state}",
+        "reading": reading,
+        "detail": "OHLCV volume spike (>=1.5x SMA20) + rejection wick (>=1.5x body) absorption detector.",
+        "volRatio": round(float(vol_ratio), 2),
+        "body": round(body, 8),
+        "lowerWick": round(lower_wick, 8),
+        "upperWick": round(upper_wick, 8),
+    }
+
+
 def evaluate_dataframe(
     df: pd.DataFrame,
     symbol: str = "BTCUSDT",
@@ -1052,6 +1245,41 @@ def evaluate_dataframe(
         },
     ]
 
+    # Always execute GARCH Volatility, PDH/PDL Sweep Guard, and Orderflow Absorption on OHLCV
+    bias_long_hint = (direction_hint or "").upper() == "LONG" or mtf_res.get("signal") == "BULLISH"
+    garch_res = compute_garch_volatility(work, bias_long=bias_long_hint)
+    pdh_pdl_res = compute_pdh_pdl_guard(work, atr14=atr14, direction_hint=direction_hint or ("LONG" if bias_long_hint else "SHORT"))
+    absorption_res = compute_orderflow_absorption(work, vol_ratio=vol_ratio)
+    items.extend([
+        {
+            "id": "ai_garch_liq",
+            "name": CANONICAL_INDICATOR_NAMES["ai_garch_liq"],
+            "category": "AI & Quantitative Suite",
+            "signal": garch_res["signal"],
+            "badge": garch_res["badge"],
+            "reading": garch_res["reading"],
+            "detail": garch_res["detail"],
+        },
+        {
+            "id": "check_pdh_pdl",
+            "name": CANONICAL_INDICATOR_NAMES["check_pdh_pdl"],
+            "category": "Confluence Checks",
+            "signal": pdh_pdl_res["signal"],
+            "badge": pdh_pdl_res["badge"],
+            "reading": pdh_pdl_res["reading"],
+            "detail": pdh_pdl_res["detail"],
+        },
+        {
+            "id": "footprint_absorption",
+            "name": CANONICAL_INDICATOR_NAMES["footprint_absorption"],
+            "category": "Volume, VPVR & Orderflow",
+            "signal": absorption_res["signal"],
+            "badge": absorption_res["badge"],
+            "reading": absorption_res["reading"],
+            "detail": absorption_res["detail"],
+        },
+    ])
+
     # Apply Self-Learning Hybrid Weights & Calibration Soft-Warn Downgrade (>40% False Veto)
     weights_map = indicator_weights or {}
     bull_w, bear_w, bull_cnt, bear_cnt, block_cnt = 0.0, 0.0, 0, 0, 0
@@ -1156,7 +1384,11 @@ def evaluate_dataframe(
             "mtfEnsemble": mtf_res,
             "vpvr": vpvr,
             "btcGuard": btc_guard,
+            "garch": garch_res,
+            "pdhPdl": pdh_pdl_res,
+            "absorption": absorption_res,
         },
+        "diagnosticStatus": f"GARCH={garch_res['state']}, PDH/PDL={pdh_pdl_res['state']}, Absorption={absorption_res['state']}",
         "threeTierFunnel": three_tier_funnel,
         "items": items,
         "lastCandleTime": int(work["time"].iloc[-1]),
