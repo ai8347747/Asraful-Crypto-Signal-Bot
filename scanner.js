@@ -48,14 +48,14 @@ const TIMEFRAMES = ['15m', '1h'];
 const MIN_CONFIDENCE_HIGH_PROB = 74;
 const MIN_CONFIDENCE_SNIPER = 80;
 const MIN_SNIPER_VOL_RATIO = 1.25;
-const HIGH_PROB_VOL_SPIKE = 1.6;
+const HIGH_PROB_VOL_SPIKE = 2.0;
 const MIN_PAIR_VOLUME_24H_USD = 1000000;
 const MAX_SL_DISTANCE_PCT = 2.6;
 const MIN_TP1_RR_RATIO = 1.25;
 const MAX_ALERTS_PER_RUN = 2;
-const MAX_EMA20_STRETCH_PCT = 1.6;
-const MAX_ZSCORE_ANTI_CHASE = 1.8;
-const MIN_ADX_TRENDING = 23;
+const MAX_EMA20_STRETCH_PCT = 2.0;
+const MAX_ZSCORE_ANTI_CHASE = 2.1;
+const MIN_ADX_TRENDING = 20;
 const MAX_ADX_EXHAUSTION = 38;
 const EXHAUSTION_RSI_LONG = 70;
 const EXHAUSTION_RSI_SHORT = 30;
@@ -218,6 +218,30 @@ async function fetchBinanceCryptoPerpWhitelist() {
 }
 
 async function fetchTopLiquidUsdtPairs() {
+  // 0. Primary: Binance Futures 24hr Tickers
+  try {
+    const rows = await fetchJsonWithTimeout("https://fapi.binance.com/fapi/v1/ticker/24hr");
+    if (Array.isArray(rows) && rows.length > 0) {
+      const pairs = rows
+        .map((t) => {
+          const symbol = String(t?.symbol || "").toUpperCase();
+          if (!symbol.endsWith("USDT") || !isValidFuturesUsdtPair(symbol)) return null;
+          const lastPrice = Number(t.lastPrice);
+          const quoteVolume = Number(t.quoteVolume);
+          const priceChangePct = Number(t.priceChangePercent || 0);
+          if (!Number.isFinite(lastPrice) || lastPrice <= 0 || !Number.isFinite(quoteVolume)) return null;
+          return { symbol, lastPrice, quoteVolume, priceChangePct };
+        })
+        .filter(Boolean)
+        .filter((p) => p.quoteVolume >= 1000000)
+        .sort((a, b) => b.quoteVolume - a.quoteVolume)
+        .slice(0, 500);
+      if (pairs.length > 0) return pairs;
+    }
+  } catch (err) {
+    console.warn(`Binance Futures ticker fetch failed (${err.message}), trying OKX fallback...`);
+  }
+
   // 1. Primary (US/Cloud-safe): OKX V5 USDT-SWAP Perpetual Tickers
   try {
     const okx = await fetchJsonWithTimeout('https://www.okx.com/api/v5/market/tickers?instType=SWAP');
@@ -372,6 +396,25 @@ async function fetchTopLiquidUsdtPairs() {
 async function fetchCandles(symbol, interval, limit = 220) {
   const base = symbol.replace(/USDT$/, '').replace(/^1000/, '');
   const scale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
+
+  // 0. Primary: Binance Futures Klines
+  try {
+    const rows = await fetchJsonWithTimeout(
+      `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`
+    );
+    if (Array.isArray(rows) && rows.length >= 60) {
+      return rows.map((k) => ({
+        time: Number(k[0]),
+        open: Number(k[1]),
+        high: Number(k[2]),
+        low: Number(k[3]),
+        close: Number(k[4]),
+        volume: Number(k[5]),
+      }));
+    }
+  } catch {
+    // Fallback to OKX / Gate.io / Bybit below
+  }
 
   // 1. Primary (US/Cloud-safe): OKX V5 SWAP Candles
   try {
@@ -938,14 +981,14 @@ function analyzeCandles(candles, htfCandles = null) {
   let score = Math.round((passedCount / 6) * 74);
   if (adx14 >= MIN_ADX_TRENDING && adx14 <= MAX_ADX_EXHAUSTION) score += 7;
   else if (adx14 >= MIN_ADX_TRENDING && adx14 <= 52) score += 4;
-  if (volumeRatio >= 1.6) score += 8;
+  if (volumeRatio >= 2.0) score += 8;
   else if (volumeRatio >= MIN_SNIPER_VOL_RATIO) score += 5;
   if ((direction === 'LONG' && emaCrossBull) || (direction === 'SHORT' && emaCrossBear)) score += 3;
   if ((direction === 'LONG' && last.close > ema200 && ema50 >= ema200) || (direction === 'SHORT' && last.close < ema200 && ema50 <= ema200)) score += 4;
   score = Math.min(96, Math.max(0, score));
 
   const notOverextended =
-    distFromEma20Atr <= 1.6 && ema20StretchPct <= 1.2 && Math.abs(zScore) <= 1.5;
+    distFromEma20Atr <= 2.0 && ema20StretchPct <= 2.0 && Math.abs(zScore) <= 2.1;
   const candleQualityOk = direction === 'LONG' ? bullCandleConfirmed : bearCandleConfirmed;
   const rsiHealthy =
     direction === 'LONG'
@@ -1207,8 +1250,8 @@ function buildSignalPackage({ pair, timeframe, evalPrimary, evalHtf, btcRegime }
 
   const tp2 = roundPrice(
     isLong
-      ? entryPrice * (1 + (tp1DistancePct * 1.6) / 100)
-      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 1.6) / 100))
+      ? entryPrice * (1 + (tp1DistancePct * 2.0) / 100)
+      : Math.max(0.00001, entryPrice * (1 - (tp1DistancePct * 2.0) / 100))
   );
   const tp3 = roundPrice(
     isLong
@@ -2580,7 +2623,15 @@ async function runCloudScan() {
   console.log(`[${formatBangladeshTime()}] 24/7 Dual-Channel Cloud Scan complete.`);
 }
 
-runCloudScan().catch((err) => {
-  console.error('Fatal cloud scanner error:', err);
-  process.exitCode = 1;
-});
+async function startContinuousLoop() {
+  while (true) {
+    try {
+      await runCloudScan();
+    } catch (err) {
+      console.error("Fatal cloud scanner error:", err);
+    }
+    console.log("Waiting 15s before starting next full scan...");
+    await new Promise((r) => setTimeout(r, 15000));
+  }
+}
+startContinuousLoop();
