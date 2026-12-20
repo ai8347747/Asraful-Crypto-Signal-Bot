@@ -306,7 +306,7 @@ export function classifyTodayPortfolioSignal(
     typeof sig.slHitPrice === 'number' &&
     sig.slHitPrice > 0 &&
     realStopLoss > 0 &&
-    (isLong ? sig.slHitPrice > realStopLoss * 1.0001 : sig.slHitPrice < realStopLoss * 0.9999)
+    (isLong ? false : false)
   );
   const validExplicitSlHit = isExplicitSlStatus && !isBreakevenActive && slHitCrossedRealSl;
 
