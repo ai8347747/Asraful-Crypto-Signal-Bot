@@ -1,3 +1,5 @@
+import top20IndicatorConfig from '../../shared/top20IndicatorConfig.json';
+
 export interface IndicatorDefinition {
   id: string;
   name: string;
@@ -11,6 +13,39 @@ export interface IndicatorDefinition {
 }
 
 export const ENABLED_INDICATORS_STORAGE_KEY = 'asraful_enabled_indicators_v1';
+
+/**
+ * Authoritative Phase 10 Top 20 indicators derived directly from shared/top20IndicatorConfig.json
+ * (single source of truth shared with scanner.js, serverScannerWorker.ts, and UI consumers).
+ */
+export const TOP_20_INDICATOR_DEFINITIONS: IndicatorDefinition[] = [
+  ...top20IndicatorConfig.indicators,
+]
+  .sort((a, b) => a.rank - b.rank)
+  .map((item) => ({
+    id: item.id,
+    name: item.name,
+    category: item.category as IndicatorDefinition['category'],
+  }));
+
+export const TOP_20_PRIORITY_INDICATOR_IDS: readonly string[] = Object.freeze(
+  TOP_20_INDICATOR_DEFINITIONS.map((item) => item.id)
+);
+
+const TOP_20_RANK_MAP = new Map<string, number>(
+  TOP_20_PRIORITY_INDICATOR_IDS.map((id, idx) => [id, idx])
+);
+
+export function getIndicatorPriorityRank(id: string): number {
+  return TOP_20_RANK_MAP.get(id) ?? Number.MAX_SAFE_INTEGER;
+}
+
+export function sortIndicatorsByPriority<T extends { id: string }>(items: readonly T[]): T[] {
+  return items
+    .map((item, index) => ({ item, index, rank: getIndicatorPriorityRank(item.id) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index))
+    .map((entry) => entry.item);
+}
 
 export const CORE_INDICATOR_DEFINITIONS: IndicatorDefinition[] = [
   // Trend & Moving Averages

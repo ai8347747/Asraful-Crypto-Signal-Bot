@@ -61,15 +61,47 @@ await test('Default Phase 10A + 10B/C flags keep production dispatch & unified o
   assert.equal(p10u.shadowMode, true);
 });
 
-await test('Authoritative Top 20 indicator config has exact 20 unique entries matching UI order', () => {
+await test('Authoritative Top 20 indicator config has exact 20 unique entries matching UI order', async () => {
   assert.equal(TOP_20_INDICATORS.length, 20);
   assert.equal(new Set(TOP_20_INDICATOR_IDS).size, 20);
+  assert.deepEqual(
+    TOP_20_INDICATORS.map((x) => x.rank),
+    Array.from({ length: 20 }, (_, i) => i + 1),
+    'Top 20 ranks must be contiguous 1..20'
+  );
   assert.equal(TOP_20_INDICATOR_IDS[0], 'ai_gemini');
   assert.equal(TOP_20_INDICATOR_IDS[8], 'check_spot_perp_basis');
   assert.equal(TOP_20_INDICATOR_IDS[13], 'zscore_20');
   assert.equal(TOP_20_INDICATOR_IDS[16], 'supertrend');
   assert.equal(TOP_20_INDICATOR_IDS[19], 'ai_gaf_matrix');
-  assert.ok(fs.readFileSync(new URL('../../src/utils/indicatorRegistry.ts', import.meta.url), 'utf8').includes('top20IndicatorConfig.json'));
+
+  // Verify real source-of-truth import & zero duplicate hardcoded Top 20 list
+  const registrySrc = fs.readFileSync(new URL('../../src/utils/indicatorRegistry.ts', import.meta.url), 'utf8');
+  assert.match(
+    registrySrc,
+    /import\s+top20IndicatorConfig\s+from\s+['"]\.\.\/\.\.\/shared\/top20IndicatorConfig\.json['"]/,
+    'indicatorRegistry.ts must import shared/top20IndicatorConfig.json as its single source of truth'
+  );
+  assert.ok(
+    registrySrc.includes('top20IndicatorConfig.indicators'),
+    'indicatorRegistry.ts must derive Top 20 exports from top20IndicatorConfig.indicators'
+  );
+
+  // Verify overlapping CORE_INDICATOR_DEFINITIONS match authoritative id, name, and category exactly
+  const coreById = new Map();
+  const entryRe = /\{\s*id:\s*'([^']+)',\s*name:\s*'([^']+)',\s*category:\s*'([^']+)'\s*\}/g;
+  let m;
+  while ((m = entryRe.exec(registrySrc)) !== null) {
+    assert.equal(coreById.has(m[1]), false, `Duplicate CORE_INDICATOR_DEFINITIONS id: ${m[1]}`);
+    coreById.set(m[1], { id: m[1], name: m[2], category: m[3] });
+  }
+  const overlapping = TOP_20_INDICATORS.filter((ind) => coreById.has(ind.id));
+  assert.equal(overlapping.length, 6, 'Expected 6 shared core/Top-20 indicators');
+  for (const ind of overlapping) {
+    const core = coreById.get(ind.id);
+    assert.equal(core.name, ind.name, `Name mismatch on ${ind.id}`);
+    assert.equal(core.category, ind.category, `Category mismatch on ${ind.id}`);
+  }
 });
 
 await test('Both scanner.js and serverScannerWorker.ts wire the exact same unified engine & reconciler', () => {
