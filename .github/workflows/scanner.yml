@@ -37,4 +37,9 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Stage 1 Live Shadow Mode (zero Telegram/Firestore mutation from Phase 10; promote to Stage 2/3 after live secret verification)
+          PHASE10A_CLAIM_ENABLED: 'true'
+          PHASE10A_SHADOW_MODE: 'true'
+          PHASE10_UNIFIED_ENABLED: 'true'
+          PHASE10_UNIFIED_SHADOW_MODE: 'true'
         run: node scanner.js

@@ -15,6 +15,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import {
+  buildCanonicalSignalId,
+  executeClaimFirstDispatch,
+  loadPhase10AConfig,
+} from './shared/signalClaimReconciler.mjs';
+import {
+  computeBalancedRiskPlan,
+  evaluateUnified20Confluence,
+  loadPhase10UnifiedConfig,
+} from './shared/unified20IndicatorEngine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const scannerPkgPath = path.resolve(__dirname, 'scanner', 'package.json');
@@ -42,6 +52,8 @@ try {
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 const FIREBASE_SERVICE_ACCOUNT_RAW = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+const PHASE10A_CONFIG = loadPhase10AConfig(process.env);
+const PHASE10_UNIFIED_CONFIG = loadPhase10UnifiedConfig(process.env);
 
 const TOP_PAIRS_LIMIT = 500;
 const TIMEFRAMES = ['15m', '1h'];
@@ -192,10 +204,18 @@ async function fetchJsonWithTimeout(url, timeoutMs = 25000) {
   }
 }
 
+let cachedBinanceWhitelist = null;
+const cachedBinanceTickSizes = new Map();
+let cachedBybitTickSizes = { map: new Map(), expiresAt: 0 };
+
 async function fetchBinanceCryptoPerpWhitelist() {
+  const now = Date.now();
+  if (cachedBinanceWhitelist && cachedBinanceWhitelist.expiresAt > now) {
+    return cachedBinanceWhitelist.symbols;
+  }
   try {
     const info = await fetchJsonWithTimeout('https://fapi.binance.com/fapi/v1/exchangeInfo', 8000);
-    if (!Array.isArray(info?.symbols)) return null;
+    if (!Array.isArray(info?.symbols)) return cachedBinanceWhitelist?.symbols ?? null;
     const allowed = new Set();
     for (const s of info.symbols) {
       const subTypes = Array.isArray(s?.underlyingSubType) ? s.underlyingSubType : [];
@@ -209,12 +229,65 @@ async function fetchBinanceCryptoPerpWhitelist() {
         isValidFuturesUsdtPair(s.symbol)
       ) {
         allowed.add(s.symbol);
+        const pf = Array.isArray(s?.filters)
+          ? s.filters.find((f) => f?.filterType === 'PRICE_FILTER')
+          : null;
+        const tick = Number(pf?.tickSize);
+        if (Number.isFinite(tick) && tick > 0) {
+          cachedBinanceTickSizes.set(s.symbol, tick);
+        }
       }
     }
-    return allowed.size >= 20 ? allowed : null;
+    if (allowed.size >= 20) {
+      cachedBinanceWhitelist = { symbols: allowed, expiresAt: now + 30 * 60_000 };
+      return allowed;
+    }
+    return cachedBinanceWhitelist?.symbols ?? null;
   } catch {
-    return null;
+    return cachedBinanceWhitelist?.symbols ?? null;
   }
+}
+
+async function fetchBybitTickSizesCached() {
+  const now = Date.now();
+  if (cachedBybitTickSizes.expiresAt > now && cachedBybitTickSizes.map.size > 0) {
+    return cachedBybitTickSizes.map;
+  }
+  try {
+    const res = await fetchJsonWithTimeout(
+      'https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000',
+      8000
+    );
+    const list = res?.result?.list;
+    if (Array.isArray(list) && list.length > 0) {
+      const next = new Map();
+      for (const inst of list) {
+        const sym = String(inst?.symbol || '').toUpperCase();
+        const tick = Number(inst?.priceFilter?.tickSize);
+        if (sym.endsWith('USDT') && Number.isFinite(tick) && tick > 0) {
+          next.set(sym, tick);
+        }
+      }
+      if (next.size > 0) {
+        cachedBybitTickSizes = { map: next, expiresAt: now + 30 * 60_000 };
+      }
+    }
+  } catch {
+    // Keep any prior cache entry
+  }
+  return cachedBybitTickSizes.map;
+}
+
+async function resolveSymbolTickSize(symbol) {
+  const sym = String(symbol || '').toUpperCase();
+  if (!sym) return undefined;
+  if (cachedBinanceTickSizes.has(sym)) return cachedBinanceTickSizes.get(sym);
+  if (!cachedBinanceWhitelist || cachedBinanceWhitelist.expiresAt <= Date.now()) {
+    await fetchBinanceCryptoPerpWhitelist();
+    if (cachedBinanceTickSizes.has(sym)) return cachedBinanceTickSizes.get(sym);
+  }
+  const bybitMap = await fetchBybitTickSizesCached();
+  return bybitMap.get(sym);
 }
 
 async function fetchTopLiquidUsdtPairs() {
@@ -2408,11 +2481,15 @@ async function runCloudScan() {
 
   // Evaluate Live BTC Market Regime so altcoin signals never fight Bitcoin's trend
   const btcRegime = { blocksAltLong: false, blocksAltShort: false };
+  let btc15mCache = [];
+  let btc1hCache = [];
   try {
     const [btc15m, btc1h] = await Promise.all([
       fetchCandles('BTCUSDT', '15m', 220),
       fetchCandles('BTCUSDT', '1h', 220),
     ]);
+    btc15mCache = Array.isArray(btc15m) ? btc15m : [];
+    btc1hCache = Array.isArray(btc1h) ? btc1h : [];
     const btcEval15 = analyzeCandles(btc15m);
     const btcEval1h = analyzeCandles(btc1h);
     const btcRecentMovePct =
@@ -2440,6 +2517,7 @@ async function runCloudScan() {
   }
 
   const qualified = [];
+  const phase10CtxMap = new Map();
   const diagStats = {
     scanned: 0,
     garchCounts: {},
@@ -2481,6 +2559,13 @@ async function runCloudScan() {
               console.log(
                 `Advanced: GARCH=${pkg.indicators?.garchVolatility?.state || 'NEUTRAL'}, PDH/PDL=${pkg.indicators?.pdhPdlSweepGuard?.state || 'CLEAR'}, Absorption=${pkg.indicators?.orderflowAbsorption?.state || 'NEUTRAL'} (${pair.symbol} ${tf.toUpperCase()})`
               );
+              const primaryRaw = tf === '15m' ? candles15m : candles1h;
+              const btcRaw = tf === '15m' ? btc15mCache : btc1hCache;
+              phase10CtxMap.set(pkg.id, {
+                candles: Array.isArray(primaryRaw) ? primaryRaw.slice(0, -1) : [],
+                htfCandles: tf === '15m' && Array.isArray(candles1h) ? candles1h.slice(0, -1) : [],
+                btcCandles: Array.isArray(btcRaw) ? btcRaw.slice(0, -1) : [],
+              });
               qualified.push(pkg);
             }
           }
@@ -2524,7 +2609,20 @@ async function runCloudScan() {
 
   console.log(`Found ${bestBySymbol.size} qualified signal(s). Dispatching top ${topSignals.length}.`);
 
-  for (const sig of topSignals) {
+  let cachedActiveLegacySignals = [];
+  if (PHASE10A_CONFIG.claimEnabled && topSignals.length > 0 && db && typeof db.collection === 'function') {
+    try {
+      const activeSnap = await db.collection('signals').where('signalStatus', '==', 'ACTIVE').get();
+      activeSnap.forEach((docSnap) => {
+        cachedActiveLegacySignals.push({ id: docSnap.id, ...(docSnap.data() || {}) });
+      });
+    } catch {
+      cachedActiveLegacySignals = [];
+    }
+  }
+
+  for (const rawSig of topSignals) {
+    let sig = rawSig;
     // Final strict Anti-Chase guard right before dispatching to Telegram / Firestore / FCM
     const dispatchAntiChase = checkAntiChaseFilters({
       direction: sig.direction,
@@ -2551,12 +2649,152 @@ async function runCloudScan() {
       continue;
     }
 
+    // Phase 10 Unified 20-Indicator Engine (shadow mode logs comparison only; active mode gates & applies plan)
+    const p10Ctx = phase10CtxMap.get(sig.id);
+    if (PHASE10_UNIFIED_CONFIG.enabled) {
+      if (!p10Ctx || p10Ctx.candles.length < 30) {
+        console.log(
+          `   [Phase10 UNIFIED ${PHASE10_UNIFIED_CONFIG.shadowMode ? 'SHADOW' : 'ACTIVE'}] ${sig.symbol} ${String(sig.timeframe).toUpperCase()} incomplete_candle_context(${p10Ctx?.candles?.length ?? 0}/30)`
+        );
+        if (!PHASE10_UNIFIED_CONFIG.shadowMode) {
+          continue;
+        }
+      } else {
+        const uEval = evaluateUnified20Confluence({
+          symbol: sig.symbol,
+          timeframe: sig.timeframe,
+          candles: p10Ctx.candles,
+          htfCandles: p10Ctx.htfCandles,
+          btcCandles: p10Ctx.btcCandles,
+        });
+        const symbolTickSize = await resolveSymbolTickSize(sig.symbol);
+        const uRisk = computeBalancedRiskPlan({
+          direction: uEval.direction,
+          entryPrice: uEval.entryPrice,
+          atr14: uEval.atr14,
+          swingHigh: uEval.swings.hiMax,
+          swingLow: uEval.swings.loMin,
+          tickSize: symbolTickSize,
+          minPlannedRrOverride: PHASE10_UNIFIED_CONFIG.minPlannedRr,
+        });
+        console.log(
+          `   [Phase10 UNIFIED ${PHASE10_UNIFIED_CONFIG.shadowMode ? 'SHADOW' : 'ACTIVE'}] ${sig.symbol} ${String(sig.timeframe).toUpperCase()} legacy=${sig.direction} unified=${uEval.direction} regime=${uEval.regime} score=${uEval.score}/100 htf=${uEval.htfBias} rsi=${uEval.rsi14} stretch=${uEval.ema20StretchPct}% tick=${symbolTickSize ?? 'fallback'} qualified=${uEval.qualified} rr=${uRisk.valid ? uRisk.riskRewardRatio : uRisk.reason} dq=${uEval.dataQualityCount}/20${uEval.rejectionReasons.length ? ` reasons=${uEval.rejectionReasons.slice(0, 3).join(',')}` : ''}`
+        );
+        if (!PHASE10_UNIFIED_CONFIG.shadowMode) {
+          if (!uEval.qualified || !uRisk.valid || uEval.direction !== sig.direction) {
+            console.log(`   [Phase10 UNIFIED ACTIVE] Blocked ${sig.symbol}: ${!uEval.qualified ? uEval.rejectionReasons.join(',') : !uRisk.valid ? uRisk.reason : 'direction_mismatch'}`);
+            continue;
+          }
+          sig = {
+            ...sig,
+            entryPrice: uRisk.entryPrice,
+            leverage: uRisk.leverage,
+            stopLoss: uRisk.stopLoss,
+            tp1: uRisk.tp1,
+            tp2: uRisk.tp2,
+            tp3: uRisk.tp3,
+            slDistancePct: uRisk.slDistancePct,
+            slRoiPct: uRisk.slRoiPct,
+            tp1RoiPct: uRisk.tp1RoiPct,
+          };
+        }
+      }
+    }
+
     const html = formatTelegramHtml(sig);
     const signalUrl = buildSignalDeepLink(sig.id, 'signals');
     console.log(
       `-> ${sig.symbol} [${sig.timeframe}] ${sig.direction} ${sig.confidence}% | Lev: ${sig.leverage}x | Entry: ${sig.entryPrice} | TP1: ${sig.tp1} (+10% ROI) | SL: ${sig.stopLoss}`
     );
 
+    // Phase 10A feature-flagged Claim-First Reconciliation / Shadow Mode (default OFF)
+    if (PHASE10A_CONFIG.claimEnabled) {
+      const canonicalId = buildCanonicalSignalId(
+        sig.symbol,
+        sig.direction,
+        sig.createdAtMs || Date.now(),
+        PHASE10A_CONFIG.bucketMs
+      );
+      const rrRatio = `1:${(sig.tp1RoiPct / Math.max(1, Math.abs(sig.slRoiPct))).toFixed(2)}`;
+      const smcReason =
+        `${sig.tier === 'SNIPER' ? 'Sniper MTF' : 'High-Prob Vol'} (${sig.passedCount}/6 Pillars • ` +
+        `RSI ${sig.rsi14.toFixed(1)} • ADX ${sig.adx14.toFixed(1)} • Vol ${sig.volumeRatio.toFixed(2)}x)`;
+      const claimPayload = {
+        id: canonicalId,
+        symbol: sig.symbol,
+        direction: sig.direction,
+        timeframe: sig.timeframe,
+        exchange: sig.source || 'OKX / Multi-Exchange',
+        confidence: Math.round(sig.confidence),
+        entryPrice: sig.entryPrice,
+        livePriceAtSignal: sig.entryPrice,
+        recommendedLeverage: sig.leverage,
+        marginMode: 'CROSS',
+        stopLoss: sig.stopLoss,
+        originalStopLoss: sig.stopLoss,
+        slBasisLabel: 'Structural ATR Stop-Loss',
+        tp1: sig.tp1,
+        tp2: sig.tp2,
+        tp3: sig.tp3,
+        tpLevelsHit: [],
+        roiPct: 0,
+        peakRoiPct: 0,
+        maxFavorableExcursionPct: 0,
+        slDistancePct: Number(sig.slDistancePct.toFixed(2)),
+        tp1RoiPct: Number(sig.tp1RoiPct.toFixed(1)),
+        riskRewardRatio: rrRatio,
+        signalTier: sig.tier,
+        signalStatus: 'ACTIVE',
+        tp1AlertSent: false,
+        tp2AlertSent: false,
+        beAlertSent: false,
+        slAlertSent: false,
+        smcReason: smcReason.slice(0, 250),
+        formattedDhakaTime: String(sig.bstTime || '').slice(0, 90),
+        ownerId: 'cloud_scanner_bot',
+        sharedFeed: true,
+        slTrailedToBreakeven: false,
+        createdAtMs: sig.createdAtMs || Date.now(),
+      };
+
+      const canonicalSig = { ...sig, id: canonicalId };
+      const canonicalUrl = buildSignalDeepLink(canonicalId, 'signals');
+      const canonicalHtml = formatTelegramHtml(canonicalSig);
+
+      const p10aResult = await executeClaimFirstDispatch({
+        db,
+        FieldValue,
+        signalId: canonicalId,
+        symbol: sig.symbol,
+        direction: sig.direction,
+        ownerSource: 'CLOUD_SCANNER',
+        claimPayload,
+        activeSignals: cachedActiveLegacySignals,
+        config: PHASE10A_CONFIG,
+        sendTelegram: async () => sendTelegramAlert(canonicalHtml, { signalUrl: canonicalUrl }),
+        sendPush:
+          deviceTokens.length > 0
+            ? async () => sendMobilePushNotifications(db, messaging, canonicalSig, deviceTokens)
+            : undefined,
+      });
+
+      if (p10aResult.mode === 'SHADOW') {
+        console.log(
+          `   [Phase10A SHADOW] ${canonicalId} -> ${p10aResult.shadow?.decision} (no Telegram/FCM/Firestore mutation)`
+        );
+      } else if (!p10aResult.claimResult?.acquired) {
+        console.log(
+          `   [Phase10A CLAIM] Skipped ${canonicalId}: ${p10aResult.claimResult?.reason} (owner=${p10aResult.claimResult?.ownerSource || 'none'})`
+        );
+      } else {
+        console.log(
+          `   [Phase10A CLAIM] Winner ${canonicalId} (${p10aResult.claimResult.reason}) -> TG=${p10aResult.outcomeStatus}, push=${p10aResult.pushDispatched}`
+        );
+      }
+      continue;
+    }
+
+    // Legacy dispatch path (unchanged when PHASE10A_CLAIM_ENABLED=false)
     // Check Firestore first so duplicate New Signal alerts are never sent across scanner runs
     let alreadyAlerted = false;
     if (db) {

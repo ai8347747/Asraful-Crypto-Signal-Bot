@@ -10,4 +10,6 @@ coverage/
 .venv/
 __pycache__/
 *.pyc
-
+firebase-key.json
+*service-account*.json
+data/

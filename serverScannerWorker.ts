@@ -18,6 +18,16 @@ import {
   evaluateThreeTierFunnel,
 } from './src/utils/threeTierFunnelEngine.ts';
 import {
+  buildCanonicalSignalId,
+  executeClaimFirstDispatch,
+  loadPhase10AConfig,
+} from './shared/signalClaimReconciler.mjs';
+import {
+  computeBalancedRiskPlan,
+  evaluateUnified20Confluence,
+  loadPhase10UnifiedConfig,
+} from './shared/unified20IndicatorEngine.mjs';
+import {
   calcSmaAndStdDev,
   evaluateEmaRibbonGuard,
 } from './src/utils/technicalEngine.ts';
@@ -223,6 +233,8 @@ const HIGH_PROB_VOL_SPIKE = 1.1;
 const MIN_PAIR_VOLUME_24H_USD = 5_000_000;
 const MAX_SL_DISTANCE_PCT = 2.6;
 const MIN_TP1_RR_RATIO = 0.85;
+const PHASE10A_CONFIG = loadPhase10AConfig(process.env);
+const PHASE10_UNIFIED_CONFIG = loadPhase10UnifiedConfig(process.env);
 
 const BLOCKED_BASES = new Set([
   'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'AEUR', 'EUR', 'GBP',
@@ -784,6 +796,11 @@ function analyzeCandles(candles: RawCandle[], symbol?: string) {
 }
 
 let cachedBinanceCryptoWhitelist: { symbols: Set<string>; expiresAt: number } | null = null;
+const cachedBinanceTickSizes = new Map<string, number>();
+let cachedBybitTickSizes: { map: Map<string, number>; expiresAt: number } = {
+  map: new Map(),
+  expiresAt: 0,
+};
 
 async function fetchBinanceCryptoPerpWhitelist(): Promise<Set<string> | null> {
   const now = Date.now();
@@ -805,7 +822,15 @@ async function fetchBinanceCryptoPerpWhitelist(): Promise<Set<string> | null> {
       !isTradFi &&
       isValidUsdtPair(String(s.symbol || ''))
     ) {
-      symbols.add(String(s.symbol));
+      const sym = String(s.symbol);
+      symbols.add(sym);
+      const pf = Array.isArray(s?.filters)
+        ? s.filters.find((f: any) => f?.filterType === 'PRICE_FILTER')
+        : null;
+      const tick = Number(pf?.tickSize);
+      if (Number.isFinite(tick) && tick > 0) {
+        cachedBinanceTickSizes.set(sym, tick);
+      }
     }
   }
 
@@ -814,6 +839,52 @@ async function fetchBinanceCryptoPerpWhitelist(): Promise<Set<string> | null> {
     return symbols;
   }
   return cachedBinanceCryptoWhitelist?.symbols ?? null;
+}
+
+async function fetchBybitTickSizesCached(): Promise<Map<string, number>> {
+  const now = Date.now();
+  if (cachedBybitTickSizes.expiresAt > now && cachedBybitTickSizes.map.size > 0) {
+    return cachedBybitTickSizes.map;
+  }
+  try {
+    const res = await fetchJsonTimeout(
+      'https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000',
+      7000
+    );
+    const list = res?.result?.list;
+    if (Array.isArray(list) && list.length > 0) {
+      const next = new Map<string, number>();
+      for (const inst of list) {
+        const sym = String(inst?.symbol || '').toUpperCase();
+        const tick = Number(inst?.priceFilter?.tickSize);
+        if (sym.endsWith('USDT') && Number.isFinite(tick) && tick > 0) {
+          next.set(sym, tick);
+        }
+      }
+      if (next.size > 0) {
+        cachedBybitTickSizes = { map: next, expiresAt: now + 30 * 60_000 };
+      }
+    }
+  } catch {
+    // Keep any prior cache entry
+  }
+  return cachedBybitTickSizes.map;
+}
+
+async function resolveSymbolTickSize(symbol: string): Promise<number | undefined> {
+  const sym = String(symbol || '').toUpperCase();
+  if (!sym) return undefined;
+  if (cachedBinanceTickSizes.has(sym)) return cachedBinanceTickSizes.get(sym);
+  try {
+    if (!cachedBinanceCryptoWhitelist || cachedBinanceCryptoWhitelist.expiresAt <= Date.now()) {
+      await fetchBinanceCryptoPerpWhitelist();
+      if (cachedBinanceTickSizes.has(sym)) return cachedBinanceTickSizes.get(sym);
+    }
+  } catch {
+    // Fall through to Bybit instruments cache
+  }
+  const bybitMap = await fetchBybitTickSizesCached();
+  return bybitMap.get(sym);
 }
 
 async function fetchTopPairs(): Promise<PairTicker[]> {
@@ -3101,11 +3172,20 @@ export class Server247ScannerWorker {
 
       // 3. Scan top liquid pairs ($5M+ 24h volume) in batches of 6 across 15m + 1h
       let cachedBtc15: RawCandle[] = [];
+      let cachedBtc1h: RawCandle[] = [];
       try {
-        cachedBtc15 = await fetchCandles('BTCUSDT', '15m');
+        [cachedBtc15, cachedBtc1h] = await Promise.all([
+          fetchCandles('BTCUSDT', '15m'),
+          fetchCandles('BTCUSDT', '1h'),
+        ]);
       } catch {
         cachedBtc15 = [];
+        cachedBtc1h = [];
       }
+      const phase10CtxMap = new Map<
+        string,
+        { candles: RawCandle[]; htfCandles: RawCandle[]; btcCandles: RawCandle[] }
+      >();
       const candidates: Array<{
         sig: ServerDiscoveredSignal;
         rank: number;
@@ -3392,6 +3472,12 @@ export class Server247ScannerWorker {
               const rank = (tier === 'SNIPER' ? 1000 : 0) + resolvedConfidence * 10 + numericRr * 120 + p.volumeRatio * 20;
               if (!bestForSymbol || rank > bestForSymbol.rank) {
                 bestForSymbol = { sig, rank };
+                const btcRef = item.tf === '1H' ? cachedBtc1h : cachedBtc15;
+                phase10CtxMap.set(sig.id, {
+                  candles: Array.isArray(primaryCandles) ? primaryCandles.slice(0, -1) : [],
+                  htfCandles: item.tf === '15M' && Array.isArray(c1h) ? c1h.slice(0, -1) : [],
+                  btcCandles: Array.isArray(btcRef) ? btcRef.slice(0, -1) : [],
+                });
               }
             }
 
@@ -3421,7 +3507,163 @@ export class Server247ScannerWorker {
         )
         .slice(0, MAX_NEW_SIGNALS_PER_CYCLE);
 
-      for (const { sig } of topNew) {
+      const activeLegacySignalsList = Array.from(this.signals.values()).filter(
+        (s) => s.signalStatus === 'ACTIVE'
+      );
+
+      for (const { sig: rawSig } of topNew) {
+        let sig = rawSig;
+        const p10Ctx = phase10CtxMap.get(sig.id);
+        if (PHASE10_UNIFIED_CONFIG.enabled) {
+          if (!p10Ctx || p10Ctx.candles.length < 30) {
+            console.log(
+              `[Phase10 UNIFIED ${PHASE10_UNIFIED_CONFIG.shadowMode ? 'SHADOW' : 'ACTIVE'}] ${sig.symbol} ${sig.timeframe} incomplete_candle_context(${p10Ctx?.candles?.length ?? 0}/30)`
+            );
+            if (!PHASE10_UNIFIED_CONFIG.shadowMode) {
+              continue;
+            }
+          } else {
+            const uEval = evaluateUnified20Confluence({
+              symbol: sig.symbol,
+              timeframe: String(sig.timeframe || '15M').toLowerCase(),
+              candles: p10Ctx.candles,
+              htfCandles: p10Ctx.htfCandles,
+              btcCandles: p10Ctx.btcCandles,
+            });
+            const symbolTickSize = await resolveSymbolTickSize(sig.symbol);
+            const uRisk = computeBalancedRiskPlan({
+              direction: uEval.direction,
+              entryPrice: uEval.entryPrice,
+              atr14: uEval.atr14,
+              swingHigh: uEval.swings.hiMax,
+              swingLow: uEval.swings.loMin,
+              tickSize: symbolTickSize,
+              minPlannedRrOverride: PHASE10_UNIFIED_CONFIG.minPlannedRr,
+            });
+            console.log(
+              `[Phase10 UNIFIED ${PHASE10_UNIFIED_CONFIG.shadowMode ? 'SHADOW' : 'ACTIVE'}] ${sig.symbol} ${sig.timeframe} legacy=${sig.direction} unified=${uEval.direction} regime=${uEval.regime} score=${uEval.score}/100 htf=${uEval.htfBias} rsi=${uEval.rsi14} stretch=${uEval.ema20StretchPct}% tick=${symbolTickSize ?? 'fallback'} qualified=${uEval.qualified} rr=${uRisk.valid ? uRisk.riskRewardRatio : uRisk.reason} dq=${uEval.dataQualityCount}/20${uEval.rejectionReasons.length ? ` reasons=${uEval.rejectionReasons.slice(0, 3).join(',')}` : ''}`
+            );
+            if (!PHASE10_UNIFIED_CONFIG.shadowMode) {
+              if (!uEval.qualified || !uRisk.valid || uEval.direction !== sig.direction) {
+                console.log(
+                  `[Phase10 UNIFIED ACTIVE] Blocked ${sig.symbol} ${sig.timeframe}: ${!uEval.qualified ? uEval.rejectionReasons.join(',') : !uRisk.valid ? uRisk.reason : 'direction_mismatch'}`
+                );
+                continue;
+              }
+              sig = {
+                ...sig,
+                entryPrice: uRisk.entryPrice ?? sig.entryPrice,
+                recommendedLeverage: uRisk.leverage ?? sig.recommendedLeverage,
+                stopLoss: uRisk.stopLoss ?? sig.stopLoss,
+                originalStopLoss: uRisk.stopLoss ?? sig.originalStopLoss,
+                tp1: uRisk.tp1 ?? sig.tp1,
+                tp2: uRisk.tp2 ?? sig.tp2,
+                tp3: uRisk.tp3 ?? sig.tp3,
+                slDistancePct: uRisk.slDistancePct ?? sig.slDistancePct,
+                tp1RoiPct: uRisk.tp1RoiPct ?? sig.tp1RoiPct,
+                riskRewardRatio: uRisk.riskRewardRatio ?? sig.riskRewardRatio,
+              };
+            }
+          }
+        }
+
+        // Phase 10A feature-flagged Claim-First Reconciliation / Shadow Mode (default OFF)
+        if (PHASE10A_CONFIG.claimEnabled) {
+          const canonicalId = buildCanonicalSignalId(
+            sig.symbol,
+            sig.direction,
+            sig.createdAt || Date.now(),
+            PHASE10A_CONFIG.bucketMs
+          );
+          const db = await this.ensureAdminDbReady();
+          const canonicalSig: ServerDiscoveredSignal = { ...sig, id: canonicalId };
+          const claimPayload = {
+            id: canonicalId,
+            symbol: sig.symbol,
+            direction: sig.direction,
+            timeframe: (sig.timeframe || '15M').slice(0, 12),
+            exchange: (sig.exchange || 'Binance Futures').slice(0, 64),
+            confidence: Math.min(100, Math.max(0, Math.round(sig.confidence))),
+            entryPrice: sig.entryPrice,
+            livePriceAtSignal:
+              typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0
+                ? sig.lastLivePrice
+                : sig.entryPrice,
+            recommendedLeverage: Math.min(50, Math.max(1, Math.round(sig.recommendedLeverage || 5))),
+            marginMode: sig.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+            stopLoss: sig.stopLoss,
+            originalStopLoss: sig.originalStopLoss || sig.stopLoss,
+            slBasisLabel: sig.slBasisLabel ? sig.slBasisLabel.slice(0, 96) : undefined,
+            tp1: sig.tp1,
+            tp2: sig.tp2,
+            tp3: sig.tp3,
+            slDistancePct: Math.min(100, Math.max(0, Number(sig.slDistancePct.toFixed(2)))),
+            tp1RoiPct: Math.min(500, Math.max(0, Number(sig.tp1RoiPct.toFixed(1)))),
+            riskRewardRatio: (sig.riskRewardRatio || '1:1.67').slice(0, 32),
+            signalTier: sig.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+            signalStatus: 'ACTIVE',
+            tp1AlertSent: false,
+            tp2AlertSent: false,
+            beAlertSent: false,
+            slAlertSent: false,
+            smcReason: (sig.smcReason || '24/7 Server Scanner Setup').slice(0, 250),
+            formattedDhakaTime: (sig.formattedDhakaTime || '').slice(0, 90),
+            ownerId: 'server_scanner_bot',
+            sharedFeed: true,
+            slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+            maxFavorableExcursionPct: 0,
+            roiPct: 0,
+            peakRoiPct: 0,
+            createdAtMs: sig.createdAt || Date.now(),
+          };
+
+          const p10aResult: any = await executeClaimFirstDispatch({
+            db,
+            FieldValue,
+            signalId: canonicalId,
+            symbol: sig.symbol,
+            direction: sig.direction,
+            ownerSource: 'AUTO_SCANNER',
+            claimPayload,
+            activeSignals: activeLegacySignalsList,
+            config: PHASE10A_CONFIG,
+            sendTelegram: async () => broadcastTelegramIfConfigured(canonicalSig),
+            sendPush: undefined,
+          });
+
+          if (p10aResult.mode === 'SHADOW') {
+            console.log(
+              `[Phase10A SHADOW] ${canonicalId} -> ${p10aResult.shadow?.decision} (no Telegram/FCM/Firestore mutation)`
+            );
+            continue;
+          }
+
+          if (!p10aResult.claimResult?.acquired) {
+            console.log(
+              `[Phase10A CLAIM] Skipped ${canonicalId}: ${p10aResult.claimResult?.reason} (owner=${p10aResult.claimResult?.ownerSource || 'none'})`
+            );
+            continue;
+          }
+
+          canonicalSig.telegramStatus = (p10aResult.outcomeStatus || 'FAILED') as ServerDiscoveredSignal['telegramStatus'];
+          if (p10aResult.outcomeStatus === 'SENT') {
+            canonicalSig.newAlertSent = true;
+            if (p10aResult.telegramMessageId) {
+              canonicalSig.telegramMessageId = p10aResult.telegramMessageId;
+            }
+            this.successfulBroadcasts += 1;
+            this.lastBroadcastTimestamp = Date.now();
+          } else if (p10aResult.outcomeStatus === 'FAILED') {
+            this.failedBroadcasts += 1;
+          }
+          this.signals.set(canonicalId, canonicalSig);
+          activeLegacySignalsList.push(canonicalSig);
+          this.qualifiedCount += 1;
+          newSignalsCount += 1;
+          continue;
+        }
+
+        // Legacy dispatch path (unchanged when PHASE10A_CLAIM_ENABLED=false)
         const tgRes = await broadcastTelegramIfConfigured(sig);
         sig.telegramStatus = tgRes.status;
         if (tgRes.status === 'SENT') {
