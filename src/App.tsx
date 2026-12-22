@@ -240,6 +240,7 @@ import {
   formatSignalPrice,
   getSignalFormattedDhakaTime,
   normalizeSignalRecord,
+  mergeSignalsById,
   roundSignalPrice,
   CentralSignalRecord,
 } from './utils/signalCenterStore';
@@ -260,16 +261,22 @@ import {
   subscribeBinanceAggTrades,
 } from './utils/orderflowFootprintEngine';
 import {
-  firebaseConfig,
   subscribeFirebaseAuth,
   signInWithGoogleForSync,
   signOutFirebase,
 } from './services/firebaseClient';
 import {
   GlobalPortfolioSummaryDoc,
-  subscribeGlobalPortfolioSummary,
+  classifyTodayPortfolioSignal,
+  getCanonicalBstDayBounds,
 } from './services/globalPortfolioSync';
-import { fetchSharedIndicatorWeightsFromFirestore } from './services/firestoreWeightsSync';
+import {
+  isSupabaseBrowserConfigured,
+  fetchIndicatorWeightsFromSupabase,
+  subscribeSignalsRealtime,
+  subscribeGlobalPortfolioSummaryRealtime,
+  type SupabaseSyncFailure,
+} from './services/supabaseSync';
 import {
   getSavedPushPreferences,
   savePushVapidKey,
@@ -280,8 +287,6 @@ import {
 import {
   clearPendingSyncStore,
   fetchFirestoreSignalsOnce,
-  FirestoreSyncFailure,
-  subscribeFirestoreSignals,
 } from './services/firestoreSignalsSync';
 
 const EMPTY_EQUITY_CURVE: { index: number; equity: number }[] = [];
@@ -567,6 +572,9 @@ export default function App() {
   const [signalCenterRecords, setSignalCenterRecords] = useState<CentralSignalRecord[]>([]);
   const signalCenterRecordsRef = useRef<CentralSignalRecord[]>(signalCenterRecords);
   signalCenterRecordsRef.current = signalCenterRecords;
+  const supabaseConfiguredRef = useRef<boolean>(false);
+  const supabaseProbeCompletedRef = useRef<boolean>(false);
+  const supabaseSignalsInFlightRef = useRef<boolean>(false);
   const [lastSignalsSeenAt, setLastSignalsSeenAt] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('lastSignalsSeenAt');
@@ -662,7 +670,7 @@ export default function App() {
   const [firebaseUserEmail, setFirebaseUserEmail] = useState<string | null>(null);
   const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean>(false);
   const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<'connecting' | 'synced' | 'error'>('connecting');
-  const [firestoreSyncError, setFirestoreSyncError] = useState<FirestoreSyncFailure | null>(null);
+  const [firestoreSyncError, setFirestoreSyncError] = useState<SupabaseSyncFailure | null>(null);
   const [pushEnabled, setPushEnabled] = useState<boolean>(() => getSavedPushPreferences().enabled);
   const [pushLoading, setPushLoading] = useState<boolean>(false);
   const [pushStatusMessage, setPushStatusMessage] = useState<string | null>(null);
@@ -1309,7 +1317,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!firebaseAuthReady) return;
     let active = true;
 
     const hydrateSharedWeights = async () => {
@@ -1322,19 +1329,19 @@ export default function App() {
           }
         }
       } catch {
-        // ignore local python/node weights fetch failure when offline
+        // ignore local server weights fetch failure when offline
       }
 
       try {
-        const remote = await fetchSharedIndicatorWeightsFromFirestore();
+        const remote = await fetchIndicatorWeightsFromSupabase();
         if (active && remote && Object.keys(remote).length > 0) {
           mergeExternalHybridWeights(remote);
         }
       } catch (err) {
-        console.warn('Shared indicator weights fetch skipped:', err instanceof Error ? err.message : err);
+        console.warn('Supabase indicator weights fetch skipped:', err instanceof Error ? err.message : err);
       }
 
-      if (active && firebaseEmailVerified) {
+      if (active && navigator.onLine !== false) {
         scheduleHybridWeightsCloudSync();
       }
     };
@@ -1344,109 +1351,118 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [firebaseAuthReady, firebaseEmailVerified]);
+  }, []);
 
   const applyCloudSignalsSnapshot = useCallback(
     (cloudSignals: CentralSignalRecord[], fromCache: boolean) => {
+      // When Supabase `public.acsb_signals` is configured, it is the single persistent source of truth.
+      if (supabaseConfiguredRef.current) return;
+
       if (!fromCache || cloudSignals.length > 0) {
         firestoreSyncedOnceRef.current = true;
       }
 
       setSignalCenterRecords((prev) => {
-        const prevMap = new Map(prev.map((s) => [s.id, s]));
-        const cloudIdSet = new Set<string>();
-        const nextRecords: CentralSignalRecord[] = [];
-
-        for (const cloudSig of cloudSignals) {
-          cloudIdSet.add(cloudSig.id);
-          const existing = prevMap.get(cloudSig.id);
-          const mergedTpTargets =
-            existing?.tpTargets && existing.tpTargets.length >= 8
-              ? existing.tpTargets.map((t, idx) =>
-                  idx === 0 && cloudSig.signalStatus === 'TP HIT' && !t.hit
-                    ? { ...t, hit: true }
-                    : t
-                )
-              : cloudSig.tpTargets;
-
-          // Preserve a resolved TP/SL state if local/server already confirmed a real exchange hit;
-          // keep BE-trailed COMPLETED signals ACTIVE until TP1 or real SL hits.
-          const rawCloudStatus =
-            cloudSig.signalStatus === 'COMPLETED' && Boolean(cloudSig.slTrailedToBreakeven)
-              ? 'ACTIVE'
-              : cloudSig.signalStatus;
-          const rawExistingStatus =
-            existing && existing.signalStatus === 'COMPLETED' && Boolean(existing.slTrailedToBreakeven)
-              ? 'ACTIVE'
-              : existing?.signalStatus;
-          const resolvedStatus =
-            rawCloudStatus === 'TP HIT' || rawCloudStatus === 'SL HIT'
-              ? rawCloudStatus
-              : existing && (rawExistingStatus === 'TP HIT' || rawExistingStatus === 'SL HIT')
-              ? rawExistingStatus
-              : rawCloudStatus;
-
-          const normalized = normalizeSignalRecord(
-            existing
-              ? {
-                  ...existing,
-                  ...cloudSig,
-                  signalStatus: resolvedStatus,
-                  tpTargets: mergedTpTargets,
-                  slTrailedToBreakeven:
-                    Boolean(cloudSig.slTrailedToBreakeven) || Boolean(existing.slTrailedToBreakeven),
-                  slHitAt: cloudSig.slHitAt ?? existing.slHitAt,
-                  slHitPrice: cloudSig.slHitPrice ?? existing.slHitPrice,
-                  slHitReasonSummary: cloudSig.slHitReasonSummary ?? existing.slHitReasonSummary,
-                  tp1HitAt: cloudSig.tp1HitAt ?? existing.tp1HitAt,
-                  roiPct: cloudSig.roiPct ?? existing.roiPct,
-                  peakRoiPct: Math.max(
-                    cloudSig.peakRoiPct ?? 0,
-                    existing.peakRoiPct ?? 0
-                  ) || undefined,
-                  maxFavorableExcursionPct:
-                    Math.max(
-                      cloudSig.maxFavorableExcursionPct ?? 0,
-                      existing.maxFavorableExcursionPct ?? 0
-                    ) || undefined,
-                  telegramMessageId: cloudSig.telegramMessageId ?? existing.telegramMessageId,
-                  messageId: cloudSig.messageId ?? cloudSig.telegramMessageId ?? existing.messageId,
-                  newAlertSent: Boolean(cloudSig.newAlertSent || existing.newAlertSent),
-                  tp1AlertSent: Boolean(cloudSig.tp1AlertSent || existing.tp1AlertSent),
-                  tp2AlertSent: Boolean(cloudSig.tp2AlertSent || existing.tp2AlertSent),
-                  beAlertSent: Boolean(cloudSig.beAlertSent || existing.beAlertSent),
-                  slAlertSent: Boolean(cloudSig.slAlertSent || existing.slAlertSent),
-                  sizing: existing.sizing ?? cloudSig.sizing,
-                  telemetry: existing.telemetry ?? cloudSig.telemetry,
-                }
-              : cloudSig
-          );
-          nextRecords.push(normalized);
+        // Never overwrite populated valid state with an empty transient or cache-only snapshot.
+        if (cloudSignals.length === 0 && (fromCache || prev.length > 0)) {
+          return prev;
         }
-
-        // Preserve only live server-discovered signals not yet mirrored to Firestore
-        for (const localSig of prev) {
-          if (cloudIdSet.has(localSig.id)) continue;
-          if (
-            localSig.id.startsWith('srv_') ||
-            localSig.source === 'AUTO_SCANNER' ||
-            localSig.source === 'LIVE_SCANNER'
-          ) {
-            nextRecords.push(localSig);
-          }
+        const merged = mergeSignalsById(prev, cloudSignals);
+        if (merged !== prev) {
+          savePersistedSignals(merged);
         }
-
-        const sorted = nextRecords.sort((a, b) => b.createdAt - a.createdAt);
-        savePersistedSignals(sorted);
-        return sorted;
+        return merged;
       });
     },
     []
   );
 
+  // Single unified fetch from server-side `/api/acsb/signals` reading `public.acsb_signals` directly
+  // (never from transient `?batch=N` scan output). Keeps previous valid state on errors or empty transient reads.
+  const syncSupabaseSignalsNow = useCallback(async (): Promise<'configured_ok' | 'configured_error' | 'unconfigured'> => {
+    if (supabaseSignalsInFlightRef.current) {
+      return supabaseConfiguredRef.current ? 'configured_ok' : 'unconfigured';
+    }
+    supabaseSignalsInFlightRef.current = true;
+    try {
+      const res = await fetch('/api/acsb/signals?limit=1000', { cache: 'no-store' });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        supabaseProbeCompletedRef.current = true;
+        return supabaseConfiguredRef.current ? 'configured_error' : 'unconfigured';
+      }
+      const payload = await res.json();
+      supabaseProbeCompletedRef.current = true;
+
+      if (!payload?.configured) {
+        return 'unconfigured';
+      }
+
+      supabaseConfiguredRef.current = true;
+
+      if (!res.ok || !payload?.ok || !Array.isArray(payload.signals)) {
+        setFirestoreSyncStatus('error');
+        setFirestoreSyncError({
+          code: 'supabase-sync-error',
+          message: String(payload?.error || 'Unable to refresh signals from public.acsb_signals.'),
+          path: 'public.acsb_signals',
+        });
+        // Preserve previous valid signalCenterRecords state on failure.
+        return 'configured_error';
+      }
+
+      const incomingSignals = (payload.signals as CentralSignalRecord[]).map(normalizeSignalRecord);
+      setSignalCenterRecords((prev) => {
+        // Keep previous valid state if a transient refresh returns empty while we already have records.
+        if (incomingSignals.length === 0 && prev.length > 0) {
+          return prev;
+        }
+        const merged = mergeSignalsById(prev, incomingSignals);
+        if (merged !== prev) {
+          savePersistedSignals(merged);
+        }
+        return merged;
+      });
+
+      if (payload.todaySummary && typeof payload.todaySummary === 'object') {
+        const { dateKey: todayKey } = getCanonicalBstDayBounds(Date.now());
+        if (payload.todaySummary.dateKey === todayKey) {
+          setGlobalPortfolioSummary(payload.todaySummary as GlobalPortfolioSummaryDoc);
+        }
+      }
+
+      firestoreSyncedOnceRef.current = true;
+      setFirestoreSyncError(null);
+      setFirestoreSyncStatus('synced');
+      return 'configured_ok';
+    } catch (err) {
+      supabaseProbeCompletedRef.current = true;
+      if (supabaseConfiguredRef.current) {
+        setFirestoreSyncStatus('error');
+        setFirestoreSyncError({
+          code: 'supabase-network-error',
+          message: err instanceof Error ? err.message : 'Supabase refresh failed.',
+          path: 'public.acsb_signals',
+        });
+        return 'configured_error';
+      }
+      return 'unconfigured';
+    } finally {
+      supabaseSignalsInFlightRef.current = false;
+    }
+  }, []);
+
   const refreshFirestoreSignalsNow = useCallback(async () => {
-    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
     setFirestoreSyncStatus('connecting');
+    const supaOutcome = await syncSupabaseSignalsNow();
+    if (supaOutcome === 'configured_ok') {
+      return signalCenterRecordsRef.current.length;
+    }
+    if (supaOutcome === 'configured_error') {
+      return -1;
+    }
+
+    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
     try {
       const snap = await fetchFirestoreSignalsOnce({
         isAdminUser,
@@ -1471,31 +1487,73 @@ export default function App() {
       });
       return -1;
     }
-  }, [applyCloudSignalsSnapshot, firebaseEmailVerified, firebaseUserEmail]);
+  }, [applyCloudSignalsSnapshot, firebaseEmailVerified, firebaseUserEmail, syncSupabaseSignalsNow]);
 
-  // 1. Direct real-time `onSnapshot` + initial `getDocs` subscription to Firestore `signals` collection.
-  // Waits for Firebase Auth (`onAuthStateChanged`) readiness so admin/owner queries attach valid tokens immediately,
-  // while keeping public `sharedFeed == true` reads active for unauthenticated live viewers.
+  // 1a. Single top-level persistent Supabase `public.acsb_signals` sync (shared across every tab).
   useEffect(() => {
-    if (!firebaseAuthReady) return;
-    const isAdminUser = Boolean(firebaseEmailVerified && firebaseUserEmail === 'ai8347747@gmail.com');
+    let active = true;
+    void syncSupabaseSignalsNow();
+
+    const pollTimer = window.setInterval(() => {
+      if (!active || !supabaseConfiguredRef.current) return;
+      void syncSupabaseSignalsNow();
+    }, 30_000);
+
+    const onVisible = () => {
+      if (active && document.visibilityState === 'visible' && supabaseConfiguredRef.current) {
+        void syncSupabaseSignalsNow();
+      }
+    };
+    const onOnline = () => {
+      if (active && supabaseConfiguredRef.current) {
+        void syncSupabaseSignalsNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      active = false;
+      clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [syncSupabaseSignalsNow]);
+
+  // 1b. Direct Supabase Realtime subscription (`postgres_changes` on `public.acsb_signals`)
+  // active whenever `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY` are configured.
+  useEffect(() => {
+    if (!isSupabaseBrowserConfigured()) return;
+    supabaseConfiguredRef.current = true;
+    supabaseProbeCompletedRef.current = true;
     setFirestoreSyncStatus('connecting');
 
-    const unsubscribe = subscribeFirestoreSignals(
-      isAdminUser,
-      firebaseUserEmail,
-      ({ signals: cloudSignals, fromCache }) => {
-        applyCloudSignalsSnapshot(cloudSignals, fromCache);
+    const unsubscribe = subscribeSignalsRealtime(
+      (cloudSignals) => {
+        applyCloudSignalsSnapshot(cloudSignals, false);
+        firestoreSyncedOnceRef.current = true;
         setFirestoreSyncError(null);
         setFirestoreSyncStatus('synced');
       },
       (err) => {
         setFirestoreSyncStatus('error');
         setFirestoreSyncError(err);
+      },
+      (singleRecord) => {
+        setSignalCenterRecords((prev) => {
+          const merged = mergeSignalsById(prev, [singleRecord]);
+          if (merged !== prev) {
+            savePersistedSignals(merged);
+          }
+          return merged;
+        });
+        firestoreSyncedOnceRef.current = true;
+        setFirestoreSyncError(null);
+        setFirestoreSyncStatus('synced');
       }
     );
     return unsubscribe;
-  }, [firebaseAuthReady, firebaseEmailVerified, firebaseUserEmail, applyCloudSignalsSnapshot]);
+  }, [applyCloudSignalsSnapshot]);
 
   // 1b. Clickable Telegram Deep-Link Handling (?tab=signals|portfolio&signalId=...)
   // Handles both initial page load and browser URL changes (popstate).
@@ -1638,24 +1696,22 @@ export default function App() {
     }
   }, [signalCenterRecords, firestoreSyncStatus, setActiveTab]);
 
-  // 2. Direct real-time `onSnapshot` subscription to shared global Firestore `/global_portfolio/summary`
-  // Ensures Portfolio Summary, Total Coins, 10%+ ROI, and Loss Coins stay 100% identical across Web Preview, Published Web App, and Android APK.
+  // 2. Direct Supabase Realtime subscription to `public.global_portfolio_summary` (id = 'summary')
+  // with automatic server proxy fallback (`/api/supabase/summary`).
   useEffect(() => {
-    if (!firebaseAuthReady) return;
-    const unsubscribe = subscribeGlobalPortfolioSummary(
+    const unsubscribe = subscribeGlobalPortfolioSummaryRealtime(
       (summary) => {
-        setGlobalPortfolioSummary(summary);
+        if (summary) setGlobalPortfolioSummary({ ...summary });
       },
       (err) => {
         console.error('[Global Portfolio Summary Error]', err);
-        setFirestoreSyncError((prev) => prev ?? err);
       }
     );
     return unsubscribe;
-  }, [firebaseAuthReady]);
+  }, []);
 
-  // 3. Server-First (Read-Only from Firestore): `/global_portfolio/summary` and daily docs
-  //    are published exclusively by the 24/7 server/Termux scanner backend.
+  // 3. Server-First (Read-Only from Browser): `public.global_portfolio_summary` is maintained
+  //    by the Supabase Edge Function / server worker RPC `refresh_global_portfolio_summary`.
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -2287,13 +2343,14 @@ export default function App() {
             }
             return Array.from(uniqueMap.values());
           });
-          // Immediately purge any non-crypto/unverified ticker (e.g. CLUSDT) from React state & localStorage
+          // Purge ONLY blocked non-crypto/invalid tickers; return previous reference untouched when clean.
           setSignalCenterRecords((prev) => {
             const cleaned = purgeUnverifiedSignals(prev);
             if (cleaned.length !== prev.length) {
               savePersistedSignals(cleaned);
+              return cleaned;
             }
-            return cleaned;
+            return prev;
           });
           if (
             isBlockedNonCryptoSymbol(selectedSymbolRef.current) ||
@@ -2424,13 +2481,16 @@ export default function App() {
     let active = true;
 
     const syncServerSignals = async () => {
+      // Never poll or overwrite with local in-memory scanner signals when Supabase `public.acsb_signals` is active
+      // or while the initial Supabase availability probe has not completed.
+      if (!supabaseProbeCompletedRef.current || supabaseConfiguredRef.current) return;
       try {
         const res = await fetch('/api/scanner/signals', { cache: 'no-store' });
         const contentType = res.headers.get('content-type') || '';
-        if (!res.ok || !contentType.includes('application/json') || !active) return;
+        if (!res.ok || !contentType.includes('application/json') || !active || supabaseConfiguredRef.current) return;
         const payload = await res.json();
         const serverSignals: any[] = Array.isArray(payload?.signals) ? payload.signals : [];
-        if (serverSignals.length === 0 || !active) return;
+        if (serverSignals.length === 0 || !active || supabaseConfiguredRef.current) return;
 
         const normalizedIncoming: CentralSignalRecord[] = [];
 
@@ -2668,6 +2728,8 @@ export default function App() {
     };
 
     const reconcileActiveSignalsAgainstExchange = async () => {
+      // When Supabase `public.acsb_signals` is active, the Edge Function scanner owns ROI/TP/SL updates.
+      if (!supabaseProbeCompletedRef.current || supabaseConfiguredRef.current) return;
       try {
         const currentSignals = signalCenterRecordsRef.current;
         const activeSignals = currentSignals
@@ -3010,6 +3072,15 @@ export default function App() {
             lastWsTickAt: Number(data.lastWsTickAt) || 0,
             scansCompleted: Number(data.scansCompleted) || 0,
             uptimeSec: Number(data.uptimeSec) || 0,
+            phase10aShadowMode: Boolean(data.phase10aShadowMode),
+            shadowSuppressedCount: Number(data.shadowSuppressedCount) || 0,
+            apiErrorCount: Number(data.apiErrorCount) || 0,
+            rateLimitHits: Number(data.rateLimitHits) || 0,
+            lastError: typeof data.lastError === 'string' ? data.lastError : null,
+            lastCycleDiagnostics:
+              data.lastCycleDiagnostics && typeof data.lastCycleDiagnostics === 'object'
+                ? data.lastCycleDiagnostics
+                : null,
           });
         }
       } catch {
@@ -3027,23 +3098,22 @@ export default function App() {
     const heartbeatTimer = window.setInterval(() => {
       void fetchWorkerHeartbeat();
     }, 25_000);
-    const signalSyncTimer = window.setInterval(() => {
-      void syncServerSignals();
-    }, 30_000);
-    const reconcileTimer = window.setInterval(() => {
-      void reconcileActiveSignalsAgainstExchange();
-    }, 90_000);
     const keepAliveTimer = window.setInterval(pingHealthKeepAlive, 4 * 60_000);
 
+    // Local scanner polling is strictly disabled whenever Supabase `public.acsb_signals` is configured.
     const handleResumeSync = () => {
       if (document.visibilityState === 'visible') {
         void fetchWorkerHeartbeat();
-        void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
+        if (supabaseProbeCompletedRef.current && !supabaseConfiguredRef.current) {
+          void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
+        }
       }
     };
     const handleOnlineSync = () => {
       void fetchWorkerHeartbeat();
-      void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
+      if (supabaseProbeCompletedRef.current && !supabaseConfiguredRef.current) {
+        void syncServerSignals().then(() => reconcileActiveSignalsAgainstExchange());
+      }
     };
     document.addEventListener('visibilitychange', handleResumeSync);
     window.addEventListener('online', handleOnlineSync);
@@ -3051,8 +3121,6 @@ export default function App() {
     return () => {
       active = false;
       clearInterval(heartbeatTimer);
-      clearInterval(signalSyncTimer);
-      clearInterval(reconcileTimer);
       clearInterval(keepAliveTimer);
       document.removeEventListener('visibilitychange', handleResumeSync);
       window.removeEventListener('online', handleOnlineSync);
@@ -3566,11 +3634,13 @@ export default function App() {
         liveCvdUsd += (buyShare * 2 - 1) * (b.volume || 0) * b.close;
       }
     }
-    const resolved = signalCenterRecords.filter(
-      (s) => s.signalStatus === 'TP HIT' || s.signalStatus === 'SL HIT'
+    const classifiedAll = signalCenterRecords.map((s) =>
+      classifyTodayPortfolioSignal(s, { livePrices: rtStats.livePrices })
     );
-    const tpWins = resolved.filter((s) => s.signalStatus === 'TP HIT').length;
-    const liveWinRatePct = resolved.length > 0 ? (tpWins / resolved.length) * 100 : 0;
+    const tpWins = classifiedAll.filter((c) => c.bucket === 'WIN_10').length;
+    const slLossesCount = classifiedAll.filter((c) => c.bucket === 'LOSS').length;
+    const resolved = tpWins + slLossesCount;
+    const liveWinRatePct = resolved > 0 ? (tpWins / resolved) * 100 : 0;
 
     return runMultiAgentAnalysis(
       selectedSymbol,
@@ -3588,7 +3658,7 @@ export default function App() {
         cvdUsd: liveCvdUsd,
         atrPct: liveAtrPct,
         winRatePct: liveWinRatePct,
-        resolvedCount: resolved.length,
+        resolvedCount: resolved,
       }
     );
   }, [
@@ -4198,6 +4268,8 @@ export default function App() {
           signalStatus: status,
           originalStopLoss: s.originalStopLoss ?? s.stopLoss,
           tp1HitAt: resolvedTp1HitAt,
+          roi10Hit: status === 'TP HIT' ? true : Boolean(s.roi10Hit || s.tp1Hit),
+          roi10HitAt: status === 'TP HIT' ? (s.roi10HitAt || resolvedTp1HitAt || now) : s.roi10HitAt,
           slHitAt: status === 'SL HIT' ? s.slHitAt || now : s.slHitAt,
           slHitPrice: status === 'SL HIT' ? exitPx : s.slHitPrice,
           roiPct: Number((status === 'TP HIT' ? Math.max(computedRoi, 10) : computedRoi).toFixed(1)),
@@ -4346,7 +4418,10 @@ export default function App() {
         const updated: CentralSignalRecord = {
           ...sig,
           signalStatus: 'TP HIT',
+          tp1Hit: true,
           tp1HitAt: tp1At,
+          roi10Hit: true,
+          roi10HitAt: sig.roi10HitAt || tp1At,
           roiPct: Number(Math.max(liveRoi, 10).toFixed(1)),
           peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, liveRoi, 10).toFixed(1)),
           tpTargets: (sig.tpTargets || []).map((t, idx) =>
@@ -4439,8 +4514,15 @@ export default function App() {
     });
   }, []);
 
-  const tpWins = signalCenterRecords.filter((s) => s.signalStatus === 'TP HIT' || Boolean(s.tpTargets?.[0]?.hit)).length;
-  const slLosses = signalCenterRecords.filter((s) => s.signalStatus === 'SL HIT' && !s.slTrailedToBreakeven && !s.tpTargets?.[0]?.hit).length;
+  const classifiedSignalsForMetrics = useMemo(
+    () =>
+      signalCenterRecords.map((s) =>
+        classifyTodayPortfolioSignal(s, { livePrices: rtStats.livePrices })
+      ),
+    [signalCenterRecords, rtStats.livePrices]
+  );
+  const tpWins = classifiedSignalsForMetrics.filter((c) => c.bucket === 'WIN_10').length;
+  const slLosses = classifiedSignalsForMetrics.filter((c) => c.bucket === 'LOSS').length;
   const winRate = tpWins + slLosses > 0 ? Math.round((tpWins / (tpWins + slLosses)) * 100) : 0;
 
   const handleCopy = (text: string, key: string) => {
@@ -5649,22 +5731,30 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setAutoScanEnabled((prev) => {
+                // Keep signal scanning active (autoScanEnabled stays true) even when alerts/sound are muted.
+                setAutoForward((prev) => {
                   const next = !prev;
                   setSoundEnabled(next);
+                  if (next && !autoScanEnabled) {
+                    setAutoScanEnabled(true);
+                  }
                   return next;
                 });
               }}
               className={`inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 h-9 sm:h-10 rounded-full border text-[11px] sm:text-xs font-bold transition-all active:scale-95 whitespace-nowrap cursor-pointer ${
-                autoScanEnabled
+                autoForward
                   ? 'bg-emerald-950/60 border-emerald-500/45 text-emerald-400 hover:bg-emerald-900/50'
                   : 'bg-[#101829] border-slate-700 text-slate-400 hover:text-slate-200'
               }`}
-              title={autoScanEnabled ? 'Alerts & 24/7 Auto-Scan ON (click to pause)' : 'Alerts & 24/7 Auto-Scan OFF (click to resume)'}
+              title={
+                autoForward
+                  ? 'Alerts & Sound ON — signals are generated, logged, and alerted (click to mute alerts only)'
+                  : 'Alerts & Sound OFF — signals are STILL generated and logged in background'
+              }
             >
               <BellRing className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">{autoScanEnabled ? 'Alerts ON' : 'Alerts OFF'}</span>
-              <span className="sm:hidden">{autoScanEnabled ? 'ON' : 'OFF'}</span>
+              <span className="hidden sm:inline">{autoForward ? 'Alerts ON' : 'Alerts OFF'}</span>
+              <span className="sm:hidden">{autoForward ? 'ON' : 'OFF'}</span>
             </button>
 
             <button
@@ -5738,10 +5828,10 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2 text-rose-200">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
             <span>
-              <strong className="text-rose-100">Firestore Sync Error ({firestoreSyncError.code}):</strong>{' '}
+              <strong className="text-rose-100">Supabase Sync Error ({firestoreSyncError.code}):</strong>{' '}
               Unable to load live trades from{' '}
               <code className="text-rose-100 font-mono">
-                {firebaseConfig.projectId}/{firestoreSyncError.path}
+                {firestoreSyncError.path}
               </code>
               . {firestoreSyncError.message}
             </span>
@@ -5757,7 +5847,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setFirestoreSyncError(null)}
-              aria-label="Dismiss Firestore error"
+              aria-label="Dismiss Supabase sync error"
               className="px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-bold text-[11px] cursor-pointer"
             >
               ✕
@@ -9582,11 +9672,14 @@ export default function App() {
                 if (signalSubFilter === 'long') return sig.direction === 'LONG';
                 if (signalSubFilter === 'short') return sig.direction === 'SHORT';
                 if (signalSubFilter === 'rejected') return sig.signalStatus === 'REJECTED';
-                if (signalSubFilter === 'active') return sig.signalStatus === 'ACTIVE';
-                if (signalSubFilter === 'completed') return sig.signalStatus === 'COMPLETED';
-                if (signalSubFilter === 'tphit') return sig.signalStatus === 'TP HIT';
-                if (signalSubFilter === 'slhit') return sig.signalStatus === 'SL HIT';
                 if (signalSubFilter === 'expired') return sig.signalStatus === 'EXPIRED';
+                if (signalSubFilter === 'active' || signalSubFilter === 'tphit' || signalSubFilter === 'slhit' || signalSubFilter === 'completed') {
+                  const info = classifyTodayPortfolioSignal(sig, { livePrices: rtStats.livePrices });
+                  if (signalSubFilter === 'active') return info.bucket === 'PENDING';
+                  if (signalSubFilter === 'tphit') return info.bucket === 'WIN_10';
+                  if (signalSubFilter === 'slhit') return info.bucket === 'LOSS';
+                  if (signalSubFilter === 'completed') return info.bucket === 'WIN_10' || info.bucket === 'LOSS';
+                }
                 return true;
               })
               .sort((a, b) => b.createdAt - a.createdAt)

@@ -1746,6 +1746,11 @@ serve(async (req: Request): Promise<Response> => {
   errors.push(...monitorStats.errors);
 
   if (mode === "roi_only") {
+    try {
+      await supabase.rpc("refresh_global_portfolio_summary", { p_now_ms: Date.now() });
+    } catch {
+      // Ignore cleanly if the optional summary RPC migration has not been applied yet
+    }
     const todaySummary = await computeTodayPortfolioSummary(supabase, Date.now());
     if (todaySummary.error) errors.push(todaySummary.error);
     return new Response(
@@ -1965,6 +1970,11 @@ serve(async (req: Request): Promise<Response> => {
     preview.push({ id, symbol: row.symbol, direction: row.direction, score: row.score, rr: row.risk_reward_ratio, status: tgStatus });
   }
 
+  try {
+    await supabase.rpc("refresh_global_portfolio_summary", { p_now_ms: Date.now() });
+  } catch {
+    // Ignore cleanly if the optional summary RPC migration has not been applied yet
+  }
   const todaySummary = await computeTodayPortfolioSummary(supabase, Date.now());
   if (todaySummary.error) errors.push(todaySummary.error);
 

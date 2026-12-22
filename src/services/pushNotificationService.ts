@@ -1,25 +1,11 @@
 import {
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  serverTimestamp,
-} from 'firebase/firestore';
-import {
   getMessaging,
   getToken,
   onMessage,
   isSupported,
   type Messaging,
 } from 'firebase/messaging';
-import {
-  auth,
-  db,
-  firebaseApp,
-  handleFirestoreError,
-  OperationType,
-  signInWithGoogleForSync,
-} from './firebaseClient';
+import { auth, firebaseApp } from './firebaseClient';
 
 const PUSH_ENABLED_STORAGE_KEY = 'asraful_push_enabled_v1';
 const PUSH_TOKEN_STORAGE_KEY = 'asraful_push_token_v1';
@@ -165,28 +151,7 @@ export async function enableMobilePushNotifications(
     };
   }
 
-  // Ensure verified Firebase Auth session so device_tokens rule permits save
-  let currentUser = auth.currentUser;
-  if (!currentUser) {
-    try {
-      currentUser = await signInWithGoogleForSync();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Google Sign-In cancelled.';
-      return {
-        success: false,
-        enabled: false,
-        message: `Sign-In required to save your device push token: ${msg}`,
-      };
-    }
-  }
-
-  if (!currentUser.emailVerified) {
-    return {
-      success: false,
-      enabled: false,
-      message: 'Verified Google account required before saving push token.',
-    };
-  }
+  const currentUser = auth.currentUser;
 
   let registration: ServiceWorkerRegistration;
   try {
@@ -235,34 +200,36 @@ export async function enableMobilePushNotifications(
   }
 
   const docId = await computeTokenDocId(fcmToken);
-  const path = `device_tokens/${docId}`;
-  const tokenRef = doc(db, 'device_tokens', docId);
   const platform = detectDevicePlatform();
   const userAgent = (navigator.userAgent || 'Browser').slice(0, 240);
 
   try {
-    const existingSnap = await getDoc(tokenRef);
-    if (existingSnap.exists()) {
-      await updateDoc(tokenRef, {
+    const res = await fetch('/api/push/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: docId,
         token: fcmToken,
         enabled: true,
         platform,
         userAgent,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(tokenRef, {
-        token: fcmToken,
-        ownerId: currentUser.uid,
-        enabled: true,
-        platform,
-        userAgent,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+        ownerId: currentUser?.uid || 'browser',
+      }),
+    });
+    if (!res.ok) {
+      const payload = await res.json().catch(() => null);
+      return {
+        success: false,
+        enabled: false,
+        message: `Failed to save device push token to Supabase: ${payload?.error || `HTTP ${res.status}`}`,
+      };
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    return {
+      success: false,
+      enabled: false,
+      message: `Failed to save device push token to Supabase: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 
   saveLocalPushState(true, fcmToken);
@@ -271,7 +238,7 @@ export async function enableMobilePushNotifications(
     enabled: true,
     token: fcmToken,
     docId,
-    message: '24/7 Mobile Push Notifications enabled & token saved to Firestore.',
+    message: '24/7 Mobile Push Notifications enabled & token saved to Supabase.',
   };
 }
 
@@ -280,20 +247,23 @@ export async function disableMobilePushNotifications(): Promise<PushNotification
   const token = prefs.token;
   const currentUser = auth.currentUser;
 
-  if (token && currentUser) {
+  if (token) {
     const docId = await computeTokenDocId(token);
-    const path = `device_tokens/${docId}`;
     try {
-      const tokenRef = doc(db, 'device_tokens', docId);
-      const snap = await getDoc(tokenRef);
-      if (snap.exists()) {
-        await updateDoc(tokenRef, {
+      await fetch('/api/push/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: docId,
+          token,
           enabled: false,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+          platform: detectDevicePlatform(),
+          userAgent: (navigator.userAgent || 'Browser').slice(0, 240),
+          ownerId: currentUser?.uid || 'browser',
+        }),
+      });
+    } catch {
+      // Best-effort disable
     }
   }
 

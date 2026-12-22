@@ -10,8 +10,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { initializeApp, cert, getApps, getApp, type App } from 'firebase-admin/app';
-import { getFirestore, FieldValue, type Firestore } from 'firebase-admin/firestore';
 import { callPythonAnalyze, callPythonPostMortem } from './serverPythonBridge.ts';
 import {
   checkFunnelEarlyExitTrigger,
@@ -19,9 +17,19 @@ import {
 } from './src/utils/threeTierFunnelEngine.ts';
 import {
   buildCanonicalSignalId,
-  executeClaimFirstDispatch,
   loadPhase10AConfig,
 } from './shared/signalClaimReconciler.mjs';
+import {
+  computeBstDateKey,
+  executeSupabaseClaimFirstDispatch,
+  getBstDayBoundsServer,
+  isMissingSupabaseSchemaError,
+  stripExtendedAcsbColumns,
+  warnOnceSchemaMissing,
+  getServerSupabaseClient,
+  isServerSupabaseConfigured,
+  mapAcsbRowToApiSignal,
+} from './serverSupabase.ts';
 import {
   computeBalancedRiskPlan,
   evaluateUnified20Confluence,
@@ -111,6 +119,27 @@ export interface ServerPostMortemRecord {
   createdAt: number;
 }
 
+export interface WorkerCycleDiagnostics {
+  pairsFetched: number;
+  pairsEvaluated: number;
+  nanRejected: number;
+  blockedEntryQuality: number;
+  blockedHtf: number;
+  blockedBtcRegime: number;
+  blockedConfidenceTier: number;
+  blockedPriceDrift: number;
+  blockedFlowGuard: number;
+  blockedFunnel: number;
+  blockedPython: number;
+  blockedPhase10Shadow: number;
+  blockedDuplicate: number;
+  candidatesQualified: number;
+  signalsSaved: number;
+  phase10aClaimEnabled: boolean;
+  phase10aShadowMode: boolean;
+  phase10UnifiedShadowMode: boolean;
+}
+
 export interface WorkerHeartbeatStatus {
   docId: 'heartbeat';
   status: 'ONLINE' | 'DEGRADED';
@@ -132,6 +161,13 @@ export interface WorkerHeartbeatStatus {
   telegramConfigured: boolean;
   exchangeConnectivity: string;
   storageMode: string;
+  phase10aShadowMode?: boolean;
+  shadowSuppressedCount?: number;
+  apiErrorCount?: number;
+  rateLimitHits?: number;
+  wsErrorCount?: number;
+  lastError?: string | null;
+  lastCycleDiagnostics?: WorkerCycleDiagnostics | null;
 }
 
 export interface SignalReconciliationInput {
@@ -284,6 +320,11 @@ function formatDhakaTime(ts: number): string {
   }
 }
 
+let globalApiErrorCount = 0;
+let globalRateLimitHits = 0;
+let globalLastApiError: string | null = null;
+let globalNanRejectedCount = 0;
+
 async function fetchJsonTimeout(url: string, timeoutMs = 6000): Promise<any> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -292,9 +333,31 @@ async function fetchJsonTimeout(url: string, timeoutMs = 6000): Promise<any> {
       signal: ctrl.signal,
       headers: { 'User-Agent': 'AsrafulCryptoSignalServerWorker/2.0' },
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      globalApiErrorCount += 1;
+      if (res.status === 429 || res.status === 418) {
+        globalRateLimitHits += 1;
+      }
+      let host = 'exchange';
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        // ignore URL parse error
+      }
+      globalLastApiError = `HTTP ${res.status} from ${host}`;
+      if (res.status === 429 || res.status === 418 || res.status === 451 || res.status >= 500) {
+        console.warn(`[ServerScanner Ingestion] ${globalLastApiError} (${url.split('?')[0]})`);
+      }
+      return null;
+    }
     return await res.json();
-  } catch {
+  } catch (err) {
+    globalApiErrorCount += 1;
+    const msg = err instanceof Error ? err.message : String(err);
+    globalLastApiError = `Fetch failed: ${msg}`;
+    if (globalApiErrorCount <= 5 || globalApiErrorCount % 25 === 0) {
+      console.warn(`[ServerScanner Ingestion] ${globalLastApiError} (${url.split('?')[0]})`);
+    }
     return null;
   } finally {
     clearTimeout(timer);
@@ -453,7 +516,26 @@ function isHighBetaServerSymbol(symbol?: string): boolean {
 
 function analyzeCandles(candles: RawCandle[], symbol?: string) {
   if (!candles || candles.length < 65) return null;
-  const closed = candles.slice(0, -1);
+  const validCandles = candles.filter(
+    (c) =>
+      c &&
+      Number.isFinite(c.time) &&
+      Number.isFinite(c.open) &&
+      Number.isFinite(c.high) &&
+      Number.isFinite(c.low) &&
+      Number.isFinite(c.close) &&
+      Number.isFinite(c.volume) &&
+      c.close > 0 &&
+      c.high >= c.low
+  );
+  if (validCandles.length !== candles.length) {
+    globalNanRejectedCount += candles.length - validCandles.length;
+    console.warn(
+      `[ServerScanner Data Quality] Dropped ${candles.length - validCandles.length} NaN/invalid candle(s) for ${symbol || 'UNKNOWN'}`
+    );
+  }
+  if (validCandles.length < 65) return null;
+  const closed = validCandles.slice(0, -1);
   const closes = closed.map((c) => c.close);
   const n = closed.length;
   const last = closed[n - 1];
@@ -1712,103 +1794,14 @@ async function broadcastStaleTradeTelegramIfConfigured(
   });
 }
 
-const ADMIN_APP_NAME = 'asraful-server-worker-admin';
-
 function sanitizeServerDocId(rawId: string): string {
   const cleaned = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   if (cleaned.length >= 2) return cleaned;
   return `sig_${cleaned || Date.now()}`;
 }
 
-function loadAppletProjectId(): string {
-  const candidates = [
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'firebase-applet-config.json'),
-    path.resolve(process.cwd(), 'firebase-applet-config.json'),
-  ];
-  for (const cfgPath of candidates) {
-    try {
-      if (fs.existsSync(cfgPath)) {
-        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        if (typeof parsed?.projectId === 'string' && parsed.projectId.trim()) {
-          return parsed.projectId.trim();
-        }
-      }
-    } catch {
-      // Ignore config read issues
-    }
-  }
-  return '';
-}
-
-function isFirestoreNotFoundOrDenied(err: unknown): { notFound: boolean; denied: boolean; msg: string } {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? (err as { code?: unknown }).code
-      : undefined;
-  const msg = err instanceof Error ? err.message : String(err);
-  const notFound = code === 5 || String(code) === '5' || /NOT_FOUND/i.test(msg);
-  const denied = code === 7 || String(code) === '7' || /PERMISSION_DENIED/i.test(msg);
-  return { notFound, denied, msg };
-}
-
-function getOptionalAdminFirestore(): {
-  db: Firestore | null;
-  projectId: string;
-  databaseId: string;
-} {
-  const rawCreds = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
-  if (!rawCreds) return { db: null, projectId: '', databaseId: '(default)' };
-
-  try {
-    let parsedJson = rawCreds;
-    if (!parsedJson.startsWith('{')) {
-      parsedJson = Buffer.from(rawCreds, 'base64').toString('utf8').trim();
-    }
-    const serviceAccount = JSON.parse(parsedJson);
-    if (!serviceAccount?.project_id || !serviceAccount?.client_email || !serviceAccount?.private_key) {
-      return { db: null, projectId: '', databaseId: '(default)' };
-    }
-
-    const serviceProjectId = String(serviceAccount.project_id).trim();
-    const appletProjectId = loadAppletProjectId();
-    if (appletProjectId && serviceProjectId !== appletProjectId) {
-      console.log(
-        `[ServerWorker] Direct Admin Firestore sync disabled: FIREBASE_SERVICE_ACCOUNT project_id "${serviceProjectId}" does not match app project "${appletProjectId}". Using client Firestore sync.`
-      );
-      return { db: null, projectId: serviceProjectId, databaseId: '(default)' };
-    }
-
-    const explicitDbId = (process.env.FIREBASE_DATABASE_ID || '').trim();
-    const databaseId = explicitDbId && explicitDbId !== '(default)' ? explicitDbId : '(default)';
-
-    const existingApp: App | undefined = getApps().find((a) => a.name === ADMIN_APP_NAME);
-    const app = existingApp
-      ? getApp(ADMIN_APP_NAME)
-      : initializeApp(
-          {
-            credential: cert(serviceAccount),
-            projectId: serviceProjectId,
-          },
-          ADMIN_APP_NAME
-        );
-
-    const db = databaseId !== '(default)' ? getFirestore(app, databaseId) : getFirestore(app);
-    return { db, projectId: serviceProjectId, databaseId };
-  } catch (err) {
-    console.log(
-      '[ServerWorker] Firebase Admin init skipped (invalid FIREBASE_SERVICE_ACCOUNT):',
-      err instanceof Error ? err.message : err
-    );
-    return { db: null, projectId: '', databaseId: '(default)' };
-  }
-}
-
 export class Server247ScannerWorker {
-  private adminDb: Firestore | null = null;
-  private adminProjectId = '';
-  private adminDatabaseId = '(default)';
-  private adminDbProbePromise: Promise<Firestore | null> | null = null;
-  private adminDbVerified = false;
+  private supabaseConfigured = false;
   private signals = new Map<string, ServerDiscoveredSignal>();
   private postMortems = new Map<string, ServerPostMortemRecord>();
   private wsLivePrices = new Map<string, number>();
@@ -1837,12 +1830,18 @@ export class Server247ScannerWorker {
   private nextScanAt = Date.now() + 10000;
   private lastBroadcastTimestamp = 0;
   private exchangeConnectivity = 'BINANCE FUTURES WS & BYBIT V5 ONLINE';
+  private wsErrorCount = 0;
+  private shadowSuppressedCount = 0;
+  private lastError: string | null = null;
+  private lastCycleDiagnostics: WorkerCycleDiagnostics | null = null;
 
   constructor() {
-    const adminInit = getOptionalAdminFirestore();
-    this.adminDb = adminInit.db;
-    this.adminProjectId = adminInit.projectId;
-    this.adminDatabaseId = adminInit.databaseId;
+    this.supabaseConfigured = isServerSupabaseConfigured();
+    if (!this.supabaseConfigured) {
+      console.warn('[ServerWorker] SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not set — running with local state cache only.');
+    } else {
+      console.log('[ServerWorker] Connected to Supabase Postgres (single source of truth).');
+    }
     this.loadPersistedState();
   }
 
@@ -1911,186 +1910,8 @@ export class Server247ScannerWorker {
     }
   }
 
-  private async ensureAdminDbReady(): Promise<Firestore | null> {
-    if (!this.adminDb) return null;
-    if (this.adminDbVerified) return this.adminDb;
-    if (!this.adminDbProbePromise) {
-      this.adminDbProbePromise = (async () => {
-        if (!this.adminDb) return null;
-        try {
-          await this.adminDb.collection('signals').limit(1).get();
-          this.adminDbVerified = true;
-          return this.adminDb;
-        } catch (err) {
-          const { notFound, denied, msg } = isFirestoreNotFoundOrDenied(err);
-          if (notFound || denied) {
-            console.log(
-              `[ServerWorker] Direct Admin Firestore sync paused for project "${this.adminProjectId}" db "${this.adminDatabaseId}" (${notFound ? '5 NOT_FOUND' : '7 PERMISSION_DENIED'}). Client Firestore sync remains active.`
-            );
-            this.adminDb = null;
-            return null;
-          }
-          console.log('[ServerWorker] Direct Admin Firestore probe deferred:', msg);
-          return null;
-        } finally {
-          if (!this.adminDbVerified) {
-            this.adminDbProbePromise = null;
-          }
-        }
-      })();
-    }
-    return this.adminDbProbePromise;
-  }
-
-  private disableAdminDbOnFatalError(err: unknown, context: string): boolean {
-    const { notFound, denied, msg } = isFirestoreNotFoundOrDenied(err);
-    if (notFound || denied) {
-      if (this.adminDb) {
-        console.log(
-          `[ServerWorker] Disabling direct Admin Firestore writes after ${notFound ? '5 NOT_FOUND' : '7 PERMISSION_DENIED'} during ${context} (project="${this.adminProjectId}", db="${this.adminDatabaseId}").`
-        );
-      }
-      this.adminDb = null;
-      this.adminDbVerified = false;
-      this.adminDbProbePromise = null;
-      return true;
-    }
-    console.warn(`[ServerWorker] ${context} deferred:`, msg);
-    return false;
-  }
-
-  private async hydrateFromFirestoreOnStartup(): Promise<void> {
-    const db = await this.ensureAdminDbReady();
-    if (!db) return;
-    try {
-      const snap = await db
-        .collection('signals')
-        .where('sharedFeed', '==', true)
-        .get();
-      let hydratedCount = 0;
-      snap.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        const id = typeof d.id === 'string' && d.id ? d.id : docSnap.id;
-        const symbol = String(d.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-        const entryPrice = Number(d.entryPrice);
-        const stopLoss = Number(d.stopLoss);
-        if (!id || !isValidUsdtPair(symbol) || !Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(stopLoss) || stopLoss <= 0) {
-          return;
-        }
-        const createdAtMs =
-          typeof d.createdAtMs === 'number' && Number.isFinite(d.createdAtMs)
-            ? d.createdAtMs < 1e12
-              ? d.createdAtMs * 1000
-              : d.createdAtMs
-            : typeof d.createdAt?.toMillis === 'function'
-            ? d.createdAt.toMillis()
-            : 0;
-        if (createdAtMs <= 0) return;
-
-        const existingLocal = this.signals.get(id);
-        const rawStatus = String(d.signalStatus || d.status || 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
-        const signalStatus: ServerDiscoveredSignal['signalStatus'] =
-          rawStatus === 'CLOSED BE TP1'
-            ? 'CLOSED_BE_TP1'
-            : rawStatus === 'TP1 SECURED'
-            ? 'TP1_SECURED'
-            : rawStatus === 'TP HIT' || rawStatus === 'TP1' || rawStatus === 'WIN'
-            ? 'TP HIT'
-            : rawStatus === 'SL HIT' || rawStatus === 'LOSS'
-            ? 'SL HIT'
-            : rawStatus === 'COMPLETED' && !d.slTrailedToBreakeven
-            ? 'COMPLETED'
-            : 'ACTIVE';
-
-        if (existingLocal && existingLocal.updatedAt > (typeof d.updatedAt?.toMillis === 'function' ? d.updatedAt.toMillis() : 0)) {
-          return;
-        }
-
-        const tp1 = Number(d.tp1) || entryPrice;
-        const tp2 = Number(d.tp2) || tp1;
-        const tp3 = Number(d.tp3) || tp2;
-        const leverage = Math.min(50, Math.max(1, Math.round(Number(d.recommendedLeverage) || 10)));
-        const slTrailedToBreakeven = Boolean(d.slTrailedToBreakeven);
-        const updatedAt = typeof d.updatedAt?.toMillis === 'function' ? d.updatedAt.toMillis() : createdAtMs;
-
-        this.signals.set(id, {
-          id,
-          symbol,
-          exchange: String(d.exchange || 'OKX / Multi-Exchange'),
-          direction: String(d.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
-          confidence: Math.min(100, Math.max(0, Math.round(Number(d.confidence) || 75))),
-          entryPrice,
-          recommendedLeverage: leverage,
-          marginMode: String(d.marginMode || 'CROSS').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
-          stopLoss,
-          originalStopLoss: Number(d.originalStopLoss) || stopLoss,
-          slTrailedToBreakeven,
-          tp1,
-          tp2,
-          tp3,
-          slDistancePct: Number(d.slDistancePct) || Number(((Math.abs(entryPrice - stopLoss) / entryPrice) * 100).toFixed(2)),
-          tp1RoiPct: Number(d.tp1RoiPct) || Number((((Math.abs(tp1 - entryPrice) / entryPrice) * 100) * leverage).toFixed(1)),
-          riskRewardRatio: String(d.riskRewardRatio || '1:1.67'),
-          signalTier: String(d.signalTier || '').toUpperCase() === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-          signalStatus,
-          telegramStatus: d.telegramStatus === 'SENT' || d.telegramStatus === 'FAILED' ? d.telegramStatus : 'PENDING',
-          source: d.source === 'LIVE_SCANNER' || d.source === 'CLOUD_SCANNER' ? d.source : 'AUTO_SCANNER',
-          timeframe: String(d.timeframe || '15M'),
-          smcReason: String(d.smcReason || '24/7 Cloud Scanner Setup'),
-          formattedDhakaTime: String(d.formattedDhakaTime || formatDhakaTime(createdAtMs)),
-          createdAt: createdAtMs,
-          updatedAt,
-          tp1Hit: Boolean(d.tp1Hit) || Boolean(d.tp1HitAt) || signalStatus === 'TP HIT' || signalStatus === 'CLOSED_BE_TP1' || signalStatus === 'TP1_SECURED',
-          tp1HitAt: typeof d.tp1HitAt === 'number' ? d.tp1HitAt : undefined,
-          slHitAt: typeof d.slHitAt === 'number' ? d.slHitAt : undefined,
-          slHitPrice: typeof d.slHitPrice === 'number' ? d.slHitPrice : undefined,
-          closedAt: typeof d.closedAt === 'number' ? d.closedAt : undefined,
-          closedPrice: typeof d.closedPrice === 'number' && d.closedPrice > 0 ? d.closedPrice : undefined,
-          closeReason: typeof d.closeReason === 'string' ? d.closeReason : undefined,
-          finalRoiPct: typeof d.finalRoiPct === 'number' && Number.isFinite(d.finalRoiPct) ? d.finalRoiPct : undefined,
-          highSinceSignal: typeof d.highSinceSignal === 'number' && d.highSinceSignal > 0 ? d.highSinceSignal : undefined,
-          lowSinceSignal: typeof d.lowSinceSignal === 'number' && d.lowSinceSignal > 0 ? d.lowSinceSignal : undefined,
-          slBasisLabel: typeof d.slBasisLabel === 'string' ? d.slBasisLabel : undefined,
-          maxFavorableExcursionPct: typeof d.maxFavorableExcursionPct === 'number' ? d.maxFavorableExcursionPct : undefined,
-          timeStopTriggered: Boolean(d.timeStopTriggered),
-          timeStopAlertAt: typeof d.timeStopAlertAt === 'number' ? d.timeStopAlertAt : undefined,
-          earlyExitReason: typeof d.earlyExitReason === 'string' ? d.earlyExitReason : undefined,
-          lastLivePrice: typeof d.livePriceAtSignal === 'number' ? d.livePriceAtSignal : undefined,
-          tpLevelsHit: Array.isArray(d.tpLevelsHit)
-            ? d.tpLevelsHit.map((v: unknown) => Number(v)).filter((n: number) => Number.isFinite(n) && n >= 1)
-            : undefined,
-          telegramMessageId:
-            typeof d.telegramMessageId === 'number' && Number.isInteger(d.telegramMessageId) && d.telegramMessageId > 0
-              ? d.telegramMessageId
-              : existingLocal?.telegramMessageId,
-          newAlertSent: Boolean(d.newAlertSent || existingLocal?.newAlertSent),
-          tp1AlertSent: Boolean(d.tp1AlertSent || existingLocal?.tp1AlertSent),
-          tp2AlertSent: Boolean(d.tp2AlertSent || existingLocal?.tp2AlertSent),
-          beAlertSent: Boolean(d.beAlertSent || existingLocal?.beAlertSent),
-          slAlertSent: Boolean(d.slAlertSent || existingLocal?.slAlertSent),
-        });
-        hydratedCount += 1;
-      });
-
-      if (this.signals.size > MAX_STORED_SIGNALS) {
-        const sorted = this.getSignals().slice(0, MAX_STORED_SIGNALS);
-        this.signals = new Map(sorted.map((s) => [s.id, s]));
-      }
-      if (hydratedCount > 0) {
-        this.persistState();
-        console.log(`[ServerWorker] Hydrated ${hydratedCount} signals permanently from Firestore.`);
-      }
-    } catch (err) {
-      this.disableAdminDbOnFatalError(err, 'startup hydration');
-    }
-  }
-
-  private async persistSignalToFirestore(sig: ServerDiscoveredSignal): Promise<void> {
-    const db = await this.ensureAdminDbReady();
-    if (!db) return;
+  private buildSupabaseSignalRow(sig: ServerDiscoveredSignal): Record<string, unknown> {
     const docId = sanitizeServerDocId(sig.id);
-    const docRef = db.collection('signals').doc(docId);
-
     const isLong = sig.direction !== 'SHORT';
     const leverage = Math.min(50, Math.max(1, Math.round(sig.recommendedLeverage || 10)));
     const mfeSpotPct = Number(Math.min(500, Math.max(0, Number(sig.maxFavorableExcursionPct) || 0)).toFixed(2));
@@ -2098,9 +1919,8 @@ export class Server247ScannerWorker {
       ? Array.from(new Set(sig.tpLevelsHit.filter((n) => Number.isFinite(n) && n >= 1))).sort((a, b) => a - b).slice(0, 10)
       : [];
     const isBeClosed = sig.signalStatus === 'CLOSED_BE_TP1' || sig.signalStatus === 'TP1_SECURED';
-    if ((sig.signalStatus === 'TP HIT' || isBeClosed || sig.tp1Hit) && !tpLevelsHit.includes(1)) {
-      tpLevelsHit.unshift(1);
-    }
+    const tp1Hit = Boolean(sig.tp1Hit || sig.signalStatus === 'TP HIT' || isBeClosed || tpLevelsHit.includes(1));
+    if (tp1Hit && !tpLevelsHit.includes(1)) tpLevelsHit.unshift(1);
 
     const evalPx =
       sig.signalStatus === 'SL HIT' && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
@@ -2123,149 +1943,224 @@ export class Server247ScannerWorker {
     const clampedPeakRoiPct = Number(
       Math.min(5000, Math.max(-1000, mfeSpotPct * leverage, clampedRoiPct > 0 ? clampedRoiPct : 0)).toFixed(1)
     );
+    const createdAtMs = sig.createdAt || Date.now();
+    const roi10Hit = tp1Hit || clampedPeakRoiPct >= 10;
 
+    return {
+      id: docId,
+      symbol: sig.symbol,
+      direction: sig.direction,
+      timeframe: (sig.timeframe || '15M').slice(0, 12),
+      exchange: (sig.exchange || 'Binance Futures').slice(0, 64),
+      confidence: Math.min(100, Math.max(0, Math.round(sig.confidence))),
+      entry_price: sig.entryPrice,
+      live_price: typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0 ? sig.lastLivePrice : sig.entryPrice,
+      recommended_leverage: leverage,
+      margin_mode: sig.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+      stop_loss: sig.stopLoss,
+      original_stop_loss: sig.originalStopLoss || sig.stopLoss,
+      sl_basis_label: sig.slBasisLabel ? sig.slBasisLabel.slice(0, 96) : null,
+      tp1: sig.tp1,
+      tp2: sig.tp2,
+      tp3: sig.tp3,
+      tp_levels_hit: tpLevelsHit,
+      sl_distance_pct: Math.min(100, Math.max(0, Number(sig.slDistancePct.toFixed(2)))),
+      sl_roi_pct: Number((Math.min(100, Math.max(0, sig.slDistancePct)) * leverage).toFixed(2)),
+      tp1_roi_pct: Math.min(500, Math.max(0, Number(sig.tp1RoiPct.toFixed(1)))),
+      risk_reward_ratio: (sig.riskRewardRatio || '1:1.67').slice(0, 32),
+      signal_tier: sig.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+      signal_status: sig.signalStatus,
+      telegram_status: sig.telegramStatus,
+      telegram_message_id:
+        typeof sig.telegramMessageId === 'number' && Number.isInteger(sig.telegramMessageId) && sig.telegramMessageId > 0
+          ? sig.telegramMessageId
+          : null,
+      new_alert_sent: Boolean(sig.newAlertSent),
+      tp1_alert_sent: Boolean(sig.tp1AlertSent),
+      tp2_alert_sent: Boolean(sig.tp2AlertSent),
+      be_alert_sent: Boolean(sig.beAlertSent),
+      sl_alert_sent: Boolean(sig.slAlertSent),
+      sl_trailed_to_breakeven: Boolean(sig.slTrailedToBreakeven),
+      roi_10_hit: roi10Hit,
+      roi_10_hit_at: roi10Hit ? sig.tp1HitAt || Date.now() : null,
+      tp1_hit: tp1Hit,
+      tp1_hit_at: sig.tp1HitAt ?? null,
+      sl_hit_at: sig.slHitAt ?? null,
+      sl_hit_price: typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0 ? sig.slHitPrice : null,
+      time_stop_triggered: Boolean(sig.timeStopTriggered),
+      time_stop_alert_at: sig.timeStopAlertAt ?? null,
+      early_exit_reason: sig.earlyExitReason ? sig.earlyExitReason.slice(0, 160) : null,
+      roi_pct: clampedRoiPct,
+      peak_roi_pct: clampedPeakRoiPct,
+      final_roi_pct:
+        typeof sig.finalRoiPct === 'number' && Number.isFinite(sig.finalRoiPct)
+          ? Number(Math.min(5000, Math.max(-1000, sig.finalRoiPct)).toFixed(1))
+          : null,
+      max_favorable_excursion_pct: mfeSpotPct,
+      high_since_signal: Math.max(Number(sig.highSinceSignal) || 0, sig.entryPrice),
+      low_since_signal:
+        Number(sig.lowSinceSignal) > 0
+          ? Math.min(Number(sig.lowSinceSignal), sig.entryPrice)
+          : sig.entryPrice,
+      closed_price: typeof sig.closedPrice === 'number' && sig.closedPrice > 0 ? sig.closedPrice : null,
+      closed_at: sig.closedAt ?? null,
+      close_reason: sig.closeReason ? sig.closeReason.slice(0, 160) : null,
+      smc_reason: (sig.smcReason || '24/7 Server Scanner Setup').slice(0, 250),
+      formatted_bst_time: (sig.formattedDhakaTime || formatDhakaTime(createdAtMs)).slice(0, 90),
+      source: sig.source || 'AUTO_SCANNER',
+      owner_id: 'server_scanner_bot',
+      shared_feed: true,
+      date_key: computeBstDateKey(createdAtMs),
+      created_at_ms: createdAtMs,
+      updated_at: new Date().toISOString(),
+    };
+  }
+
+  private async hydrateFromSupabaseOnStartup(): Promise<void> {
+    const supabase = getServerSupabaseClient();
+    if (!supabase) return;
     try {
-      const existingSnap = await docRef.get();
-      if (existingSnap.exists) {
-        const existingData = existingSnap.data() || {};
-        if (
-          existingData.signalStatus === 'COMPLETED' ||
-          existingData.signalStatus === 'EXPIRED' ||
-          existingData.signalStatus === 'CLOSED_BE_TP1' ||
-          existingData.signalStatus === 'TP1_SECURED'
-        ) {
-          return;
-        }
-        const highCandidates = [
-          Number(existingData.highSinceSignal) || 0,
-          Number(sig.highSinceSignal) || 0,
-          sig.entryPrice,
-        ].filter((n) => n > 0);
-        const lowCandidates = [
-          Number(existingData.lowSinceSignal) || 0,
-          Number(sig.lowSinceSignal) || 0,
-          sig.entryPrice,
-        ].filter((n) => n > 0);
-        const patch: Record<string, unknown> = {
-          signalStatus: sig.signalStatus,
-          telegramStatus: sig.telegramStatus,
-          stopLoss: sig.stopLoss,
-          originalStopLoss: Number(existingData.originalStopLoss) || sig.originalStopLoss || sig.stopLoss,
-          slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven || existingData.slTrailedToBreakeven),
-          maxFavorableExcursionPct: Math.max(Number(existingData.maxFavorableExcursionPct) || 0, mfeSpotPct),
-          roiPct: clampedRoiPct,
-          peakRoiPct: Math.max(Number(existingData.peakRoiPct) || 0, clampedPeakRoiPct),
-          updatedAt: FieldValue.serverTimestamp(),
-        };
-        if (highCandidates.length > 0) patch.highSinceSignal = Math.max(...highCandidates);
-        if (lowCandidates.length > 0) patch.lowSinceSignal = Math.min(...lowCandidates);
-        if (sig.tp1Hit || isBeClosed || sig.signalStatus === 'TP HIT') patch.tp1Hit = true;
-        if (typeof sig.finalRoiPct === 'number' && Number.isFinite(sig.finalRoiPct)) {
-          patch.finalRoiPct = Number(Math.min(5000, Math.max(-1000, sig.finalRoiPct)).toFixed(1));
-        }
-        if (sig.closedAt) patch.closedAt = sig.closedAt;
-        if (typeof sig.closedPrice === 'number' && sig.closedPrice > 0) patch.closedPrice = sig.closedPrice;
-        if (sig.closeReason) patch.closeReason = sig.closeReason.slice(0, 160);
-        if (sig.slBasisLabel) patch.slBasisLabel = sig.slBasisLabel.slice(0, 96);
-        if (typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0) {
-          patch.livePriceAtSignal = sig.lastLivePrice;
-        }
-        if (tpLevelsHit.length > 0) patch.tpLevelsHit = tpLevelsHit;
-        if (sig.tp1HitAt) patch.tp1HitAt = Number(existingData.tp1HitAt) || sig.tp1HitAt;
-        if (sig.slHitAt) patch.slHitAt = Number(existingData.slHitAt) || sig.slHitAt;
-        if (typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0) patch.slHitPrice = sig.slHitPrice;
-        if (sig.timeStopTriggered) {
-          patch.timeStopTriggered = true;
-          if (sig.timeStopAlertAt) patch.timeStopAlertAt = sig.timeStopAlertAt;
-          if (sig.earlyExitReason) patch.earlyExitReason = sig.earlyExitReason.slice(0, 160);
-        }
-        const msgId =
-          (typeof sig.telegramMessageId === 'number' && sig.telegramMessageId > 0
-            ? sig.telegramMessageId
-            : undefined) ??
-          (typeof existingData.telegramMessageId === 'number' && existingData.telegramMessageId > 0
-            ? existingData.telegramMessageId
-            : undefined);
-        if (msgId) patch.telegramMessageId = msgId;
-        patch.newAlertSent = Boolean(sig.newAlertSent || existingData.newAlertSent);
-        patch.tp1AlertSent = Boolean(sig.tp1AlertSent || existingData.tp1AlertSent);
-        patch.tp2AlertSent = Boolean(sig.tp2AlertSent || existingData.tp2AlertSent);
-        patch.beAlertSent = Boolean(sig.beAlertSent || existingData.beAlertSent);
-        patch.slAlertSent = Boolean(sig.slAlertSent || existingData.slAlertSent);
-        await docRef.set(patch, { merge: true });
+      const { data, error } = await supabase
+        .from('acsb_signals')
+        .select('*')
+        .order('created_at_ms', { ascending: false })
+        .limit(MAX_STORED_SIGNALS);
+
+      if (error) {
+        this.lastError = `Supabase startup hydration failed: ${error.message}`;
+        console.error(`[ServerWorker] ${this.lastError}`);
         return;
       }
 
-      const createDoc: Record<string, unknown> = {
-        id: docId,
-        symbol: sig.symbol,
-        direction: sig.direction,
-        timeframe: (sig.timeframe || '15M').slice(0, 12),
-        exchange: (sig.exchange || 'Binance Futures').slice(0, 64),
-        confidence: Math.min(100, Math.max(0, Math.round(sig.confidence))),
-        entryPrice: sig.entryPrice,
-        livePriceAtSignal: typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0 ? sig.lastLivePrice : sig.entryPrice,
-        recommendedLeverage: leverage,
-        marginMode: sig.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
-        stopLoss: sig.stopLoss,
-        originalStopLoss: sig.originalStopLoss || sig.stopLoss,
-        tp1: sig.tp1,
-        tp2: sig.tp2,
-        tp3: sig.tp3,
-        slDistancePct: Math.min(100, Math.max(0, Number(sig.slDistancePct.toFixed(2)))),
-        tp1RoiPct: Math.min(500, Math.max(0, Number(sig.tp1RoiPct.toFixed(1)))),
-        riskRewardRatio: (sig.riskRewardRatio || '1:1.67').slice(0, 32),
-        signalTier: sig.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-        signalStatus: sig.signalStatus,
-        telegramStatus: sig.telegramStatus,
-        source: sig.source,
-        smcReason: (sig.smcReason || '24/7 Server Scanner Setup').slice(0, 250),
-        formattedDhakaTime: (sig.formattedDhakaTime || '').slice(0, 90),
-        ownerId: 'server_scanner_bot',
-        sharedFeed: true,
-        slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
-        maxFavorableExcursionPct: mfeSpotPct,
-        roiPct: clampedRoiPct,
-        peakRoiPct: clampedPeakRoiPct,
-        createdAtMs: sig.createdAt || Date.now(),
-        createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      };
-      if (sig.slBasisLabel) createDoc.slBasisLabel = sig.slBasisLabel.slice(0, 96);
-      if (tpLevelsHit.length > 0) createDoc.tpLevelsHit = tpLevelsHit;
-      if (sig.tp1HitAt) createDoc.tp1HitAt = sig.tp1HitAt;
-      if (sig.slHitAt) createDoc.slHitAt = sig.slHitAt;
-      if (typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0) createDoc.slHitPrice = sig.slHitPrice;
-      if (typeof sig.telegramMessageId === 'number' && sig.telegramMessageId > 0) {
-        createDoc.telegramMessageId = sig.telegramMessageId;
-      }
-      createDoc.newAlertSent = Boolean(sig.newAlertSent);
-      createDoc.tp1AlertSent = Boolean(sig.tp1AlertSent);
-      createDoc.tp2AlertSent = Boolean(sig.tp2AlertSent);
-      createDoc.beAlertSent = Boolean(sig.beAlertSent);
-      createDoc.slAlertSent = Boolean(sig.slAlertSent);
+      let hydratedCount = 0;
+      for (const rawRow of data || []) {
+        const mapped = mapAcsbRowToApiSignal(rawRow as Record<string, unknown>);
+        if (!mapped) continue;
+        const id = String(mapped.id);
+        const symbol = String(mapped.symbol);
+        const entryPrice = Number(mapped.entryPrice);
+        const stopLoss = Number(mapped.stopLoss);
+        if (!id || !isValidUsdtPair(symbol) || !Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(stopLoss) || stopLoss <= 0) {
+          continue;
+        }
+        const createdAtMs = Number(mapped.createdAt) || 0;
+        const updatedAt = Number(mapped.updatedAt) || createdAtMs;
+        const existingLocal = this.signals.get(id);
+        if (existingLocal && existingLocal.updatedAt > updatedAt) continue;
 
-      await docRef.set(createDoc);
+        this.signals.set(id, {
+          id,
+          symbol,
+          exchange: String(mapped.exchange || 'OKX / Multi-Exchange'),
+          direction: mapped.direction === 'SHORT' ? 'SHORT' : 'LONG',
+          confidence: Math.min(100, Math.max(0, Math.round(Number(mapped.confidence) || 75))),
+          entryPrice,
+          recommendedLeverage: Math.min(50, Math.max(1, Math.round(Number(mapped.recommendedLeverage) || 10))),
+          marginMode: mapped.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
+          stopLoss,
+          originalStopLoss: Number(mapped.originalStopLoss) || stopLoss,
+          slTrailedToBreakeven: Boolean(mapped.slTrailedToBreakeven),
+          tp1: Number(mapped.tp1) || entryPrice,
+          tp2: Number(mapped.tp2) || entryPrice,
+          tp3: Number(mapped.tp3) || entryPrice,
+          slDistancePct: Number(mapped.slDistancePct) || Number(((Math.abs(entryPrice - stopLoss) / entryPrice) * 100).toFixed(2)),
+          tp1RoiPct: Number(mapped.tp1RoiPct) || 10,
+          riskRewardRatio: String(mapped.riskRewardRatio || '1:1.67'),
+          signalTier: mapped.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
+          signalStatus: (mapped.signalStatus as ServerDiscoveredSignal['signalStatus']) || 'ACTIVE',
+          telegramStatus:
+            mapped.telegramStatus === 'SENT' || mapped.telegramStatus === 'FAILED'
+              ? mapped.telegramStatus
+              : 'PENDING',
+          source:
+            mapped.source === 'LIVE_SCANNER' || mapped.source === 'CLOUD_SCANNER'
+              ? mapped.source
+              : 'AUTO_SCANNER',
+          timeframe: String(mapped.timeframe || '15M'),
+          smcReason: String(mapped.smcReason || 'Supabase 24/7 Cloud Scanner Setup'),
+          formattedDhakaTime: String(mapped.formattedDhakaTime || formatDhakaTime(createdAtMs)),
+          createdAt: createdAtMs,
+          updatedAt,
+          tp1Hit: Boolean(mapped.tp1Hit || mapped.roi10Hit),
+          tp1HitAt: typeof mapped.tp1HitAt === 'number' ? mapped.tp1HitAt : undefined,
+          slHitAt: typeof mapped.slHitAt === 'number' ? mapped.slHitAt : undefined,
+          slHitPrice: typeof mapped.slHitPrice === 'number' ? mapped.slHitPrice : undefined,
+          closedAt: typeof mapped.closedAt === 'number' ? mapped.closedAt : undefined,
+          closedPrice: typeof mapped.closedPrice === 'number' ? mapped.closedPrice : undefined,
+          closeReason: typeof mapped.closeReason === 'string' ? mapped.closeReason : undefined,
+          finalRoiPct: typeof mapped.finalRoiPct === 'number' ? mapped.finalRoiPct : undefined,
+          highSinceSignal: typeof mapped.highSinceSignal === 'number' ? mapped.highSinceSignal : undefined,
+          lowSinceSignal: typeof mapped.lowSinceSignal === 'number' ? mapped.lowSinceSignal : undefined,
+          slBasisLabel: typeof mapped.slBasisLabel === 'string' ? mapped.slBasisLabel : undefined,
+          maxFavorableExcursionPct:
+            typeof mapped.maxFavorableExcursionPct === 'number' ? mapped.maxFavorableExcursionPct : undefined,
+          timeStopTriggered: Boolean(mapped.timeStopTriggered),
+          timeStopAlertAt: typeof mapped.timeStopAlertAt === 'number' ? mapped.timeStopAlertAt : undefined,
+          earlyExitReason: typeof mapped.earlyExitReason === 'string' ? mapped.earlyExitReason : undefined,
+          lastLivePrice: typeof mapped.livePriceAtSignal === 'number' ? mapped.livePriceAtSignal : undefined,
+          tpLevelsHit: Array.isArray(mapped.tpLevelsHit) ? (mapped.tpLevelsHit as number[]) : undefined,
+          telegramMessageId:
+            typeof mapped.telegramMessageId === 'number' ? mapped.telegramMessageId : existingLocal?.telegramMessageId,
+          newAlertSent: Boolean(mapped.newAlertSent || existingLocal?.newAlertSent),
+          tp1AlertSent: Boolean(mapped.tp1AlertSent || existingLocal?.tp1AlertSent),
+          tp2AlertSent: Boolean(mapped.tp2AlertSent || existingLocal?.tp2AlertSent),
+          beAlertSent: Boolean(mapped.beAlertSent || existingLocal?.beAlertSent),
+          slAlertSent: Boolean(mapped.slAlertSent || existingLocal?.slAlertSent),
+        });
+        hydratedCount += 1;
+      }
+
+      if (hydratedCount > 0) {
+        this.persistState();
+        console.log(`[ServerWorker] Hydrated ${hydratedCount} signals permanently from Supabase acsb_signals.`);
+      }
     } catch (err) {
-      this.disableAdminDbOnFatalError(err, `persistSignal(${docId})`);
+      this.lastError = `Supabase hydration exception: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`[ServerWorker] ${this.lastError}`);
     }
   }
 
-  private async syncDailySummariesToFirestore(): Promise<void> {
-    const db = await this.ensureAdminDbReady();
-    if (!db) return;
-    try {
-      const snap = await db
-        .collection('signals')
-        .where('sharedFeed', '==', true)
-        .get();
+  private async persistSignalToSupabase(sig: ServerDiscoveredSignal): Promise<void> {
+    const supabase = getServerSupabaseClient();
+    if (!supabase) return;
+    const row = this.buildSupabaseSignalRow(sig);
+    const docId = String(row.id);
 
-      const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
-      const nowMs = Date.now();
-      const bstNow = new Date(nowMs + BST_OFFSET_MS);
-      const todayKey = `${bstNow.getUTCFullYear()}-${String(bstNow.getUTCMonth() + 1).padStart(2, '0')}-${String(
-        bstNow.getUTCDate()
-      ).padStart(2, '0')}`;
+    try {
+      let { error } = await supabase
+        .from('acsb_signals')
+        .upsert(row, { onConflict: 'id' });
+      if (error && isMissingSupabaseSchemaError(error)) {
+        warnOnceSchemaMissing('acsb_signals_ext_cols', `Extended columns missing on public.acsb_signals (${error.message}). Falling back to core columns.`);
+        const retryRes = await supabase
+          .from('acsb_signals')
+          .upsert(stripExtendedAcsbColumns(row), { onConflict: 'id' });
+        error = retryRes.error;
+      }
+      if (error) {
+        this.lastError = `Supabase write failed (${docId}): ${error.message}`;
+        console.error(`[ServerScanner DB] ${this.lastError}`);
+      }
+    } catch (err) {
+      this.lastError = `Supabase write exception (${docId}): ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`[ServerScanner DB] ${this.lastError}`);
+    }
+  }
+
+  private async syncDailySummariesToSupabase(): Promise<void> {
+    const supabase = getServerSupabaseClient();
+    if (!supabase) return;
+    try {
+      const { data: rows, error: selErr } = await supabase
+        .from('acsb_signals')
+        .select('*');
+      if (selErr) {
+        this.lastError = `Supabase summary read failed: ${selErr.message}`;
+        console.error(`[ServerScanner DB] ${this.lastError}`);
+        return;
+      }
+
+      const { dateKey: todayKey } = getBstDayBoundsServer(Date.now());
 
       interface DayBucket {
         dateKey: string;
@@ -2310,86 +2205,40 @@ export class Server247ScannerWorker {
         return fresh;
       };
 
-      snap.docs.forEach((docSnap) => {
-        const s = docSnap.data() || {};
-        const status = String(s.signalStatus || s.status || 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
-        const slTrailed = Boolean(s.slTrailedToBreakeven) || /breakeven|BE\s*✓/i.test(String(s.slBasisLabel || ''));
+      const safeRows = rows || [];
+      for (const s of safeRows) {
         const sym = String(s.symbol || '').toUpperCase();
-        const entry = Number(s.entryPrice) || 1;
-        const livePrice = this.wsLivePrices.get(sym) || Number(s.livePriceAtSignal) || entry;
+        const entry = Number(s.entry_price) || 1;
+        const livePrice = this.wsLivePrices.get(sym) || Number(s.live_price) || entry;
         const isLong = String(s.direction || 'LONG').toUpperCase() !== 'SHORT';
-        const leverage = Math.max(1, Number(s.recommendedLeverage) || 10);
+        const leverage = Math.max(1, Number(s.recommended_leverage) || 10);
+        const slTrailed = Boolean(s.sl_trailed_to_breakeven);
         const liveRoiPct = entry > 0 ? ((isLong ? livePrice - entry : entry - livePrice) / entry) * leverage * 100 : 0;
-        const mfeRoiPct =
-          typeof s.maxFavorableExcursionPct === 'number' && Number.isFinite(s.maxFavorableExcursionPct)
-            ? s.maxFavorableExcursionPct * leverage
-            : 0;
-        const storedPeakRoiPct =
-          typeof s.peakRoiPct === 'number' && Number.isFinite(s.peakRoiPct) ? s.peakRoiPct : 0;
-
-        const anyTpHit =
-          status === 'TP HIT' || status === 'TP1' || status === 'WIN' || status === 'WON' || Boolean(s.tp1HitAt);
-        const isExplicitSlStatus =
-          status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
-        const isExplicitClosedStatus =
-          status === 'CLOSED' || status === 'COMPLETED' || status === 'EXPIRED' || status === 'REJECTED';
-
-        const stopLoss = Number(s.stopLoss) || 0;
-        const originalStopLoss = Number(s.originalStopLoss) || 0;
-        const realStopLoss = !slTrailed
-          ? stopLoss
-          : originalStopLoss > 0 && (isLong ? originalStopLoss < entry : originalStopLoss > entry)
-          ? originalStopLoss
-          : 0;
-
-        const validExplicitSlHit = isExplicitSlStatus && !slTrailed;
-        const liveSlBreached =
-          !slTrailed &&
-          !isExplicitClosedStatus &&
-          realStopLoss > 0 &&
-          livePrice > 0 &&
-          (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
-
-        const peakRoiPct = validExplicitSlHit ? mfeRoiPct : Math.max(liveRoiPct, mfeRoiPct, storedPeakRoiPct);
-        const isWin10 = anyTpHit || (!validExplicitSlHit && peakRoiPct >= 10);
-        const slHit = !isWin10 && (validExplicitSlHit || liveSlBreached);
-        const closedWithRealLoss =
+        const peakRoi = Number(s.peak_roi_pct) || 0;
+        const isWin10 = Boolean(s.roi_10_hit) || Boolean(s.tp1_hit) || peakRoi >= 10;
+        const upperStatus = String(s.signal_status || 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
+        const isLoss =
           !isWin10 &&
-          !slHit &&
           !slTrailed &&
-          status === 'CLOSED' &&
-          typeof s.slHitPrice === 'number' &&
-          s.slHitPrice > 0 &&
-          liveRoiPct <= 0 &&
-          ((isLong ? (s.slHitPrice - entry) / entry : (entry - s.slHitPrice) / entry) * leverage * 100) < -0.25;
-        const isLoss = slHit || closedWithRealLoss;
+          (upperStatus === 'SL HIT' || upperStatus === 'LOSS' || upperStatus === 'LOSS SL' || Boolean(s.sl_alert_sent));
 
         if (isWin10) totalTpAllTime += 1;
         else if (isLoss) totalSlAllTime += 1;
         else totalActiveAllTime += 1;
 
-        const createdAtMs =
-          typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)
-            ? s.createdAtMs < 1e12
-              ? s.createdAtMs * 1000
-              : s.createdAtMs
-            : typeof s.createdAt?.toMillis === 'function'
-            ? s.createdAt.toMillis()
-            : 0;
-        if (createdAtMs <= 0) return;
-
-        const bDate = new Date(createdAtMs + BST_OFFSET_MS);
-        const dk = `${bDate.getUTCFullYear()}-${String(bDate.getUTCMonth() + 1).padStart(2, '0')}-${String(
-          bDate.getUTCDate()
-        ).padStart(2, '0')}`;
+        const createdAtMs = Number(s.created_at_ms) || 0;
+        if (createdAtMs <= 0) continue;
+        const dk = typeof s.date_key === 'string' && s.date_key ? s.date_key : computeBstDateKey(createdAtMs);
         const bucket = getOrCreateBucket(dk);
 
-        const slExitPrice =
-          typeof s.slHitPrice === 'number' && s.slHitPrice > 0 ? s.slHitPrice : realStopLoss || livePrice;
-        const slExitRoi =
-          entry > 0 ? ((isLong ? slExitPrice - entry : entry - slExitPrice) / entry) * leverage * 100 : 0;
         const displayRoiPct = Number(
-          (isWin10 ? Math.max(liveRoiPct, peakRoiPct, 10) : isLoss ? slExitRoi : liveRoiPct).toFixed(1)
+          (
+            isWin10
+              ? Math.max(liveRoiPct, peakRoi, 10)
+              : isLoss
+              ? Number(s.final_roi_pct ?? s.roi_pct ?? liveRoiPct)
+              : liveRoiPct
+          ).toFixed(1)
         );
 
         bucket.totalCoins += 1;
@@ -2407,75 +2256,72 @@ export class Server247ScannerWorker {
           bucket.pendingCount += 1;
         }
 
-        if (slTrailed || Boolean(s.timeStopTriggered) || /STALE_TRADE|EARLY_EXIT/i.test(String(s.earlyExitReason || ''))) {
+        if (slTrailed || Boolean(s.time_stop_triggered)) {
           bucket.breakevenEarlyExitCount += 1;
         }
-
         if (!bucket.bestCoin || displayRoiPct > bucket.bestCoin.roiPct) {
           bucket.bestCoin = { symbol: sym, roiPct: displayRoiPct };
         }
         if (!bucket.worstCoin || displayRoiPct < bucket.worstCoin.roiPct) {
           bucket.worstCoin = { symbol: sym, roiPct: displayRoiPct };
         }
-      });
+      }
 
-      const todayBucket = getOrCreateBucket(todayKey);
-
-      const upsertSummaryDoc = async (docId: string, bucket: DayBucket) => {
+      const toRow = (id: string, bucket: DayBucket) => {
         const resolved = bucket.gainers10Count + bucket.lossCount;
         const winRatePct = resolved > 0 ? Number(((bucket.gainers10Count / resolved) * 100).toFixed(1)) : 0;
         const avgRoiPct = bucket.totalCoins > 0 ? Number((bucket.netRoiSum / bucket.totalCoins).toFixed(1)) : 0;
-        const docRef = db.collection('global_portfolio').doc(docId);
-        const existing = await docRef.get();
-        const metricsPayload: Record<string, unknown> = {
-          id: docId,
-          dateKey: bucket.dateKey,
-          totalCoins: bucket.totalCoins,
-          gainers10Count: bucket.gainers10Count,
-          lossCount: bucket.lossCount,
-          pendingCount: bucket.pendingCount,
-          resolvedCount: resolved,
-          totalSignalsAllTime: snap.size,
-          activeSignalsCount: totalActiveAllTime,
-          tpHitCount: totalTpAllTime,
-          slHitCount: totalSlAllTime,
-          winRatePct,
-          netRoiPct: Number(bucket.netRoiSum.toFixed(1)),
-          avgRoiPct,
-          breakevenEarlyExitCount: bucket.breakevenEarlyExitCount,
-          longWins: bucket.longWins,
-          longTotal: bucket.longTotal,
-          shortWins: bucket.shortWins,
-          shortTotal: bucket.shortTotal,
-          sharedFeed: true,
-          updatedAt: FieldValue.serverTimestamp(),
+        return {
+          id,
+          date_key: bucket.dateKey,
+          total_coins: bucket.totalCoins,
+          gainers_10_count: bucket.gainers10Count,
+          loss_count: bucket.lossCount,
+          pending_count: bucket.pendingCount,
+          resolved_count: resolved,
+          total_signals_all_time: safeRows.length,
+          active_signals_count: totalActiveAllTime,
+          tp_hit_count: totalTpAllTime,
+          sl_hit_count: totalSlAllTime,
+          win_rate_pct: winRatePct,
+          net_roi_pct: Number(bucket.netRoiSum.toFixed(1)),
+          avg_roi_pct: avgRoiPct,
+          breakeven_early_exit_count: bucket.breakevenEarlyExitCount,
+          long_wins: bucket.longWins,
+          long_total: bucket.longTotal,
+          short_wins: bucket.shortWins,
+          short_total: bucket.shortTotal,
+          best_coin_symbol: bucket.bestCoin ? bucket.bestCoin.symbol.slice(0, 24) : null,
+          best_coin_roi_pct: bucket.bestCoin ? bucket.bestCoin.roiPct : null,
+          worst_coin_symbol: bucket.worstCoin && bucket.totalCoins >= 2 ? bucket.worstCoin.symbol.slice(0, 24) : null,
+          worst_coin_roi_pct: bucket.worstCoin && bucket.totalCoins >= 2 ? bucket.worstCoin.roiPct : null,
+          shared_feed: true,
+          owner_id: 'server_scanner_bot',
+          updated_at: new Date().toISOString(),
         };
-        if (bucket.bestCoin) {
-          metricsPayload.bestCoinSymbol = bucket.bestCoin.symbol.slice(0, 24);
-          metricsPayload.bestCoinRoiPct = bucket.bestCoin.roiPct;
-        }
-        if (bucket.worstCoin && bucket.totalCoins >= 2) {
-          metricsPayload.worstCoinSymbol = bucket.worstCoin.symbol.slice(0, 24);
-          metricsPayload.worstCoinRoiPct = bucket.worstCoin.roiPct;
-        }
-        if (existing.exists) {
-          await docRef.set(metricsPayload, { merge: true });
-        } else {
-          await docRef.set({
-            ...metricsPayload,
-            ownerId: 'server_scanner_bot',
-            createdAt: FieldValue.serverTimestamp(),
-          });
-        }
       };
 
-      await upsertSummaryDoc('summary', todayBucket);
+      const upsertRows = [toRow('summary', getOrCreateBucket(todayKey))];
       for (const [dk, dayBucket] of dayBuckets.entries()) {
-        if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(dk)) continue;
-        await upsertSummaryDoc(dk, dayBucket);
+        if (/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(dk)) {
+          upsertRows.push(toRow(dk, dayBucket));
+        }
+      }
+
+      const { error: upErr } = await supabase
+        .from('global_portfolio_summary')
+        .upsert(upsertRows, { onConflict: 'id' });
+      if (upErr) {
+        if (isMissingSupabaseSchemaError(upErr)) {
+          warnOnceSchemaMissing('global_portfolio_summary_missing', `Table public.global_portfolio_summary is not in Supabase yet (${upErr.message}).`);
+          return;
+        }
+        this.lastError = `Supabase summary upsert failed: ${upErr.message}`;
+        console.error(`[ServerScanner DB] ${this.lastError}`);
       }
     } catch (err) {
-      this.disableAdminDbOnFatalError(err, 'syncDailySummaries');
+      this.lastError = `Supabase summary exception: ${err instanceof Error ? err.message : String(err)}`;
+      console.error(`[ServerScanner DB] ${this.lastError}`);
     }
   }
 
@@ -2530,14 +2376,19 @@ export class Server247ScannerWorker {
       };
 
       ws.addEventListener('close', handleDisconnect);
-      ws.addEventListener('error', () => {
+      ws.addEventListener('error', (evt) => {
+        this.wsErrorCount += 1;
+        this.lastError = `Binance WS error (#${this.wsErrorCount})`;
+        console.warn(`[ServerScanner WS] Connection error (#${this.wsErrorCount})`, evt && typeof evt === 'object' && 'message' in evt ? (evt as { message?: unknown }).message : '');
         try {
           ws.close();
         } catch {
           handleDisconnect();
         }
       });
-    } catch {
+    } catch (err) {
+      this.wsErrorCount += 1;
+      this.lastError = `Binance WS init failed: ${err instanceof Error ? err.message : String(err)}`;
       this.wsConnected = false;
       this.scheduleWsReconnect();
     }
@@ -2557,7 +2408,7 @@ export class Server247ScannerWorker {
   public start(): void {
     if (this.intervalHandle || this.startupTimeoutHandle) return;
     this.isStopped = false;
-    void this.hydrateFromFirestoreOnStartup();
+    void this.hydrateFromSupabaseOnStartup();
     // Connect persistent Binance Futures WebSocket live ticker stream
     this.connectBinanceWebSocket();
     this.wsWatchdogHandle = setInterval(() => {
@@ -2655,9 +2506,16 @@ export class Server247ScannerWorker {
       postMortemsCount: this.postMortems.size,
       telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID),
       exchangeConnectivity: this.exchangeConnectivity,
-      storageMode: this.adminDb
-        ? 'FIRESTORE_ADMIN_PRIMARY'
-        : 'SERVER_PERSISTED_CLIENT_FIRESTORE_SYNC',
+      storageMode: this.supabaseConfigured
+        ? 'SUPABASE_POSTGRES_PRIMARY'
+        : 'SERVER_LOCAL_CACHE_ONLY',
+      phase10aShadowMode: PHASE10A_CONFIG.claimEnabled && PHASE10A_CONFIG.shadowMode,
+      shadowSuppressedCount: this.shadowSuppressedCount,
+      apiErrorCount: globalApiErrorCount,
+      rateLimitHits: globalRateLimitHits,
+      wsErrorCount: this.wsErrorCount,
+      lastError: this.lastError || globalLastApiError,
+      lastCycleDiagnostics: this.lastCycleDiagnostics,
     };
   }
 
@@ -2758,7 +2616,7 @@ export class Server247ScannerWorker {
       this.signals = new Map(sorted.map((s) => [s.id, s]));
     }
     this.persistState();
-    void this.persistSignalToFirestore(merged);
+    void this.persistSignalToSupabase(merged);
     return merged;
   }
 
@@ -2848,7 +2706,7 @@ export class Server247ScannerWorker {
                     sig.beAlertSent = true;
                     sig.updatedAt = Date.now();
                     this.persistState();
-                    void this.persistSignalToFirestore(sig);
+                    void this.persistSignalToSupabase(sig);
                   } else {
                     this.sentAlertKeys.delete(beKey);
                   }
@@ -2890,7 +2748,7 @@ export class Server247ScannerWorker {
               }
               sig.updatedAt = Date.now();
               updatedCount += 1;
-              void this.persistSignalToFirestore(sig);
+              void this.persistSignalToSupabase(sig);
             } else if (evalRes.signalStatus === 'TP HIT') {
               const prevHits = new Set(sig.tpLevelsHit || []);
               const newLevels = evalRes.tpLevelsHit.filter((lvl) => !prevHits.has(lvl));
@@ -2922,7 +2780,7 @@ export class Server247ScannerWorker {
                         if (lvl === 2) sig.tp2AlertSent = true;
                         sig.updatedAt = Date.now();
                         this.persistState();
-                        void this.persistSignalToFirestore(sig);
+                        void this.persistSignalToSupabase(sig);
                       } else {
                         this.sentAlertKeys.delete(tpKey);
                       }
@@ -2956,7 +2814,7 @@ export class Server247ScannerWorker {
                     sig.slAlertSent = true;
                     sig.updatedAt = Date.now();
                     this.persistState();
-                    void this.persistSignalToFirestore(sig);
+                    void this.persistSignalToSupabase(sig);
                   } else {
                     this.sentAlertKeys.delete(slKey);
                   }
@@ -2966,7 +2824,7 @@ export class Server247ScannerWorker {
             }
 
             if (sig.updatedAt >= Date.now() - 15_000) {
-              void this.persistSignalToFirestore(sig);
+              void this.persistSignalToSupabase(sig);
             }
           })
         );
@@ -2974,7 +2832,7 @@ export class Server247ScannerWorker {
 
       if (updatedCount > 0) {
         this.persistState();
-        void this.syncDailySummariesToFirestore();
+        void this.syncDailySummariesToSupabase();
       }
       return updatedCount;
     } catch {
@@ -3136,20 +2994,23 @@ export class Server247ScannerWorker {
       // 1. Update live TP1 (+10% ROI) / SL hit status on ALL open server-tracked signals (including candle-wick check)
       await this.monitorActiveSignals(livePriceMap);
 
-      // 2. Evaluate Live BTC Market Regime (blocks counter-trend altcoin LONGs during BTC dumps & SHORTs during BTC pumps)
+      // 2. Evaluate Live BTC Market Regime ONCE and reuse cached BTC candles for altcoin checks
       let btcBlocksAltLong = false;
       let btcBlocksAltShort = false;
+      let cachedBtc15: RawCandle[] = [];
+      let cachedBtc1h: RawCandle[] = [];
+      const nanBefore = globalNanRejectedCount;
       try {
-        const [btc15, btc1h] = await Promise.all([
+        [cachedBtc15, cachedBtc1h] = await Promise.all([
           fetchCandles('BTCUSDT', '15m'),
           fetchCandles('BTCUSDT', '1h'),
         ]);
-        const btcEval1h = analyzeCandles(btc1h);
-        const btcEval15 = analyzeCandles(btc15);
+        const btcEval1h = analyzeCandles(cachedBtc1h, 'BTCUSDT');
+        const btcEval15 = analyzeCandles(cachedBtc15, 'BTCUSDT');
         const btcRecentMovePct =
-          btc15.length >= 5
-            ? ((btc15[btc15.length - 1].close - btc15[btc15.length - 5].close) /
-                Math.max(1, btc15[btc15.length - 5].close)) *
+          cachedBtc15.length >= 5
+            ? ((cachedBtc15[cachedBtc15.length - 1].close - cachedBtc15[cachedBtc15.length - 5].close) /
+                Math.max(1, cachedBtc15[cachedBtc15.length - 5].close)) *
               100
             : 0;
         if (
@@ -3166,22 +3027,12 @@ export class Server247ScannerWorker {
         ) {
           btcBlocksAltShort = true;
         }
-      } catch {
-        // Proceed with pair-level filters if BTC fetch temporarily fails
+      } catch (err) {
+        this.lastError = `BTC regime fetch failed: ${err instanceof Error ? err.message : String(err)}`;
+        console.warn(`[ServerScanner] ${this.lastError}`);
       }
 
       // 3. Scan top liquid pairs ($5M+ 24h volume) in batches of 6 across 15m + 1h
-      let cachedBtc15: RawCandle[] = [];
-      let cachedBtc1h: RawCandle[] = [];
-      try {
-        [cachedBtc15, cachedBtc1h] = await Promise.all([
-          fetchCandles('BTCUSDT', '15m'),
-          fetchCandles('BTCUSDT', '1h'),
-        ]);
-      } catch {
-        cachedBtc15 = [];
-        cachedBtc1h = [];
-      }
       const phase10CtxMap = new Map<
         string,
         { candles: RawCandle[]; htfCandles: RawCandle[]; btcCandles: RawCandle[] }
@@ -3192,6 +3043,26 @@ export class Server247ScannerWorker {
       }> = [];
       let evaluatedCount = 0;
       let rejectedThisCycle = 0;
+      const diag: WorkerCycleDiagnostics = {
+        pairsFetched: pairs.length,
+        pairsEvaluated: 0,
+        nanRejected: 0,
+        blockedEntryQuality: 0,
+        blockedHtf: 0,
+        blockedBtcRegime: 0,
+        blockedConfidenceTier: 0,
+        blockedPriceDrift: 0,
+        blockedFlowGuard: 0,
+        blockedFunnel: 0,
+        blockedPython: 0,
+        blockedPhase10Shadow: 0,
+        blockedDuplicate: 0,
+        candidatesQualified: 0,
+        signalsSaved: 0,
+        phase10aClaimEnabled: PHASE10A_CONFIG.claimEnabled,
+        phase10aShadowMode: PHASE10A_CONFIG.claimEnabled && PHASE10A_CONFIG.shadowMode,
+        phase10UnifiedShadowMode: PHASE10_UNIFIED_CONFIG.enabled && PHASE10_UNIFIED_CONFIG.shadowMode,
+      };
 
       interface EvaluatedPairEntry {
         pair: PairTicker;
@@ -3241,24 +3112,30 @@ export class Server247ScannerWorker {
 
             for (const item of chosen) {
               const p = item.primary;
-              if (!p || !p.entryQualityPassed || p.passedCount < 4) continue;
+              if (!p || !p.entryQualityPassed || p.passedCount < 4) {
+                diag.blockedEntryQuality += 1;
+                continue;
+              }
 
               // Rule 2: Market Breadth Conflict Guard (>=70% Bull blocks SHORT, >=70% Bear blocks LONG)
               if (evaluatedCount >= 10) {
-                if (p.direction === 'SHORT' && marketBullPct >= 70) continue;
-                if (p.direction === 'LONG' && marketBearPct >= 70) continue;
+                if (p.direction === 'SHORT' && marketBullPct >= 70) { diag.blockedBtcRegime += 1; continue; }
+                if (p.direction === 'LONG' && marketBearPct >= 70) { diag.blockedBtcRegime += 1; continue; }
               }
 
               // Enforce 1H HTF alignment on all signals (never trade against 1H structure)
               const htfAligned = item.htf
                 ? item.htf.direction === p.direction && item.htf.htfTrendAligned
                 : p.htfTrendAligned;
-              if (!htfAligned) continue;
+              if (!htfAligned) {
+                diag.blockedHtf += 1;
+                continue;
+              }
 
               // Enforce BTC Market Regime Guard on altcoins
               if (pair.symbol !== 'BTCUSDT') {
-                if (p.direction === 'LONG' && btcBlocksAltLong) continue;
-                if (p.direction === 'SHORT' && btcBlocksAltShort) continue;
+                if (p.direction === 'LONG' && btcBlocksAltLong) { diag.blockedBtcRegime += 1; continue; }
+                if (p.direction === 'SHORT' && btcBlocksAltShort) { diag.blockedBtcRegime += 1; continue; }
               }
 
               let tier: 'SNIPER' | 'HIGH_PROBABILITY' | null = null;
@@ -3275,11 +3152,15 @@ export class Server247ScannerWorker {
               ) {
                 tier = 'HIGH_PROBABILITY';
               }
-              if (!tier) continue;
+              if (!tier) {
+                diag.blockedConfidenceTier += 1;
+                continue;
+              }
 
               const entryPrice = pair.lastPrice > 0 ? pair.lastPrice : p.closePrice;
               // Reject if live price already drifted > 1.2% away from closed signal candle (anti-slippage/anti-chase)
               if (Math.abs(entryPrice - p.closePrice) / Math.max(1e-9, p.closePrice) > 0.012) {
+                diag.blockedPriceDrift += 1;
                 continue;
               }
 
@@ -3291,16 +3172,19 @@ export class Server247ScannerWorker {
                 flowGuard.fundingRatePct !== null &&
                 ((isLong && flowGuard.fundingRatePct >= 0.08) || (!isLong && flowGuard.fundingRatePct <= -0.08))
               ) {
+                diag.blockedFlowGuard += 1;
                 continue;
               }
               if (
                 flowGuard.takerBuySellRatio !== null &&
                 ((isLong && flowGuard.takerBuySellRatio < 0.72) || (!isLong && flowGuard.takerBuySellRatio > 1.38))
               ) {
+                diag.blockedFlowGuard += 1;
                 continue;
               }
               // Negative Spot-Perp Basis (<-0.05% Backwardation) is BEARISH/WARNING for LONG trades
               if (isLong && flowGuard.basisPct !== null && flowGuard.basisPct < -0.05) {
+                diag.blockedFlowGuard += 1;
                 continue;
               }
 
@@ -3318,6 +3202,7 @@ export class Server247ScannerWorker {
                 directionHint: p.direction,
               });
               if (!funnel.qualified || funnel.selectedEval.verdict === 'WAIT_PULLBACK / BLOCKED') {
+                diag.blockedFunnel += 1;
                 if (funnel.selectedEval.tier2.vetoes.length > 0 || funnel.selectedEval.tier1.blocks.length > 0) {
                   console.log(
                     `[3-Tier Funnel] ${pair.symbol} ${item.tf} ${p.direction} -> WAIT_PULLBACK / BLOCKED (${funnel.score}/${funnel.minRequiredScore}): ${funnel.selectedEval.blockReasons.slice(0, 2).join(' | ')}`
@@ -3358,6 +3243,7 @@ export class Server247ScannerWorker {
               let pyTelemetryTag = '';
               if (pyQuant) {
                 if (pyQuant.threeTierFunnel && !pyQuant.threeTierFunnel.qualified) {
+                  diag.blockedPython += 1;
                   continue;
                 }
                 const criticalVetoes: Array<{ id: string }> = Array.isArray(pyQuant.vetoes) ? pyQuant.vetoes : [];
@@ -3368,7 +3254,10 @@ export class Server247ScannerWorker {
                     v.id === 'check_btc_guard' ||
                     v.id === 'supertrend'
                 );
-                if (blockedCritical) continue;
+                if (blockedCritical) {
+                  diag.blockedPython += 1;
+                  continue;
+                }
 
                 // Rule 1 (Python Indicator Audit): Block if Supertrend OR BTC Guard warns against trade OR >=3 items warn against trade
                 const pyItems: Array<{ id?: string; signal?: string }> = Array.isArray(pyQuant.items) ? pyQuant.items : [];
@@ -3567,7 +3456,7 @@ export class Server247ScannerWorker {
           }
         }
 
-        // Phase 10A feature-flagged Claim-First Reconciliation / Shadow Mode (default OFF)
+        // Phase 10A Claim-First Reconciliation via Supabase Postgres RPC / atomic lock table
         if (PHASE10A_CONFIG.claimEnabled) {
           const canonicalId = buildCanonicalSignalId(
             sig.symbol,
@@ -3575,73 +3464,49 @@ export class Server247ScannerWorker {
             sig.createdAt || Date.now(),
             PHASE10A_CONFIG.bucketMs
           );
-          const db = await this.ensureAdminDbReady();
           const canonicalSig: ServerDiscoveredSignal = { ...sig, id: canonicalId };
-          const claimPayload = {
-            id: canonicalId,
-            symbol: sig.symbol,
-            direction: sig.direction,
-            timeframe: (sig.timeframe || '15M').slice(0, 12),
-            exchange: (sig.exchange || 'Binance Futures').slice(0, 64),
-            confidence: Math.min(100, Math.max(0, Math.round(sig.confidence))),
-            entryPrice: sig.entryPrice,
-            livePriceAtSignal:
-              typeof sig.lastLivePrice === 'number' && sig.lastLivePrice > 0
-                ? sig.lastLivePrice
-                : sig.entryPrice,
-            recommendedLeverage: Math.min(50, Math.max(1, Math.round(sig.recommendedLeverage || 5))),
-            marginMode: sig.marginMode === 'ISOLATED' ? 'ISOLATED' : 'CROSS',
-            stopLoss: sig.stopLoss,
-            originalStopLoss: sig.originalStopLoss || sig.stopLoss,
-            slBasisLabel: sig.slBasisLabel ? sig.slBasisLabel.slice(0, 96) : undefined,
-            tp1: sig.tp1,
-            tp2: sig.tp2,
-            tp3: sig.tp3,
-            slDistancePct: Math.min(100, Math.max(0, Number(sig.slDistancePct.toFixed(2)))),
-            tp1RoiPct: Math.min(500, Math.max(0, Number(sig.tp1RoiPct.toFixed(1)))),
-            riskRewardRatio: (sig.riskRewardRatio || '1:1.67').slice(0, 32),
-            signalTier: sig.signalTier === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-            signalStatus: 'ACTIVE',
-            tp1AlertSent: false,
-            tp2AlertSent: false,
-            beAlertSent: false,
-            slAlertSent: false,
-            smcReason: (sig.smcReason || '24/7 Server Scanner Setup').slice(0, 250),
-            formattedDhakaTime: (sig.formattedDhakaTime || '').slice(0, 90),
-            ownerId: 'server_scanner_bot',
-            sharedFeed: true,
-            slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
-            maxFavorableExcursionPct: 0,
-            roiPct: 0,
-            peakRoiPct: 0,
-            createdAtMs: sig.createdAt || Date.now(),
-          };
+          const supabase = getServerSupabaseClient();
 
-          const p10aResult: any = await executeClaimFirstDispatch({
-            db,
-            FieldValue,
+          if (!supabase) {
+            this.lastError =
+              'Phase 10A Claim-First skipped signal write: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not configured.';
+            console.warn(`[Phase10A CLAIM] Skipped ${canonicalId}: SUPABASE_UNAVAILABLE`);
+            continue;
+          }
+
+          const signalRow = this.buildSupabaseSignalRow(canonicalSig);
+          const p10aResult = await executeSupabaseClaimFirstDispatch({
+            supabase,
             signalId: canonicalId,
             symbol: sig.symbol,
             direction: sig.direction,
             ownerSource: 'AUTO_SCANNER',
-            claimPayload,
-            activeSignals: activeLegacySignalsList,
-            config: PHASE10A_CONFIG,
+            signalRow,
+            claimTtlMs: PHASE10A_CONFIG.claimTtlMs,
+            failedRetryCooldownMs: PHASE10A_CONFIG.failedRetryCooldownMs,
+            shadowMode: PHASE10A_CONFIG.shadowMode,
             sendTelegram: async () => broadcastTelegramIfConfigured(canonicalSig),
-            sendPush: undefined,
           });
 
           if (p10aResult.mode === 'SHADOW') {
+            diag.blockedPhase10Shadow += 1;
+            this.shadowSuppressedCount += 1;
             console.log(
-              `[Phase10A SHADOW] ${canonicalId} -> ${p10aResult.shadow?.decision} (no Telegram/FCM/Firestore mutation)`
+              `[Phase10A SHADOW] ${canonicalId} -> no Telegram/Supabase mutation`
             );
             continue;
           }
 
-          if (!p10aResult.claimResult?.acquired) {
-            console.log(
-              `[Phase10A CLAIM] Skipped ${canonicalId}: ${p10aResult.claimResult?.reason} (owner=${p10aResult.claimResult?.ownerSource || 'none'})`
-            );
+          if (!p10aResult.claimResult.acquired) {
+            if (p10aResult.claimResult.reason === 'DB_ERROR') {
+              this.lastError = `Supabase Claim-First error (${canonicalId}): ${p10aResult.claimResult.dbError || 'unknown'}`;
+              console.error(`[Phase10A CLAIM] ${this.lastError}`);
+            } else {
+              diag.blockedDuplicate += 1;
+              console.log(
+                `[Phase10A CLAIM] Skipped ${canonicalId}: ${p10aResult.claimResult.reason} (owner=${p10aResult.claimResult.ownerSource || 'none'})`
+              );
+            }
             continue;
           }
 
@@ -3655,6 +3520,9 @@ export class Server247ScannerWorker {
             this.lastBroadcastTimestamp = Date.now();
           } else if (p10aResult.outcomeStatus === 'FAILED') {
             this.failedBroadcasts += 1;
+          }
+          if (p10aResult.telegramError) {
+            this.lastError = `Dispatch warning (${canonicalId}): ${p10aResult.telegramError}`;
           }
           this.signals.set(canonicalId, canonicalSig);
           activeLegacySignalsList.push(canonicalSig);
@@ -3675,26 +3543,36 @@ export class Server247ScannerWorker {
           this.failedBroadcasts += 1;
         }
         this.signals.set(sig.id, sig);
-        await this.persistSignalToFirestore(sig);
+        await this.persistSignalToSupabase(sig);
         this.qualifiedCount += 1;
         newSignalsCount += 1;
       }
 
-      // Trim stored local memory cache to MAX_STORED_SIGNALS newest entries (Firestore retains all records permanently)
+      // Trim stored local memory cache to MAX_STORED_SIGNALS newest entries (Supabase retains all records permanently)
       if (this.signals.size > MAX_STORED_SIGNALS) {
         const sorted = this.getSignals().slice(0, MAX_STORED_SIGNALS);
         this.signals = new Map(sorted.map((s) => [s.id, s]));
       }
 
+      diag.pairsEvaluated = evaluatedCount;
+      diag.nanRejected = Math.max(0, globalNanRejectedCount - nanBefore);
+      diag.candidatesQualified = candidates.length;
+      diag.signalsSaved = newSignalsCount;
+      this.lastCycleDiagnostics = diag;
+
       this.pairsAnalyzed = evaluatedCount;
       this.rejectedCount += rejectedThisCycle;
       this.scansCompleted += 1;
       this.lastSuccessfulScan = Date.now();
+      console.log(
+        `[ServerScanner Cycle #${this.scansCompleted}] fetched=${diag.pairsFetched} eval=${diag.pairsEvaluated} qualified=${diag.candidatesQualified} saved=${diag.signalsSaved} shadowBlocked=${diag.blockedPhase10Shadow} blocks(eq=${diag.blockedEntryQuality},htf=${diag.blockedHtf},btc=${diag.blockedBtcRegime},tier=${diag.blockedConfidenceTier},drift=${diag.blockedPriceDrift},flow=${diag.blockedFlowGuard},funnel=${diag.blockedFunnel},py=${diag.blockedPython}) nanDrop=${diag.nanRejected} apiErr=${globalApiErrorCount} rl=${globalRateLimitHits}${diag.phase10aShadowMode ? ' [PHASE10A_SHADOW_MODE=true suppresses saves/alerts]' : ''}`
+      );
       this.persistState();
-      await this.syncDailySummariesToFirestore();
+      await this.syncDailySummariesToSupabase();
       return { scanned: evaluatedCount, newSignals: newSignalsCount };
     } catch (err) {
-      console.error('24/7 Server scanner cycle error:', err instanceof Error ? err.message : err);
+      this.lastError = err instanceof Error ? err.message : String(err);
+      console.error('24/7 Server scanner cycle error:', this.lastError);
       return { scanned: this.pairsAnalyzed, newSignals: 0 };
     } finally {
       this.isScanning = false;

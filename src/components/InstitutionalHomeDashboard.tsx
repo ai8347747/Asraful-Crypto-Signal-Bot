@@ -37,6 +37,22 @@ export interface WorkerHeartbeatSummary {
   lastWsTickAt: number;
   scansCompleted: number;
   uptimeSec: number;
+  phase10aShadowMode?: boolean;
+  shadowSuppressedCount?: number;
+  apiErrorCount?: number;
+  rateLimitHits?: number;
+  lastError?: string | null;
+  lastCycleDiagnostics?: {
+    pairsFetched?: number;
+    pairsEvaluated?: number;
+    blockedEntryQuality?: number;
+    blockedHtf?: number;
+    blockedBtcRegime?: number;
+    blockedFunnel?: number;
+    blockedPhase10Shadow?: number;
+    candidatesQualified?: number;
+    signalsSaved?: number;
+  } | null;
 }
 
 export interface InstitutionalHomeDashboardProps {
@@ -452,6 +468,29 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
             </div>
           </button>
         </div>
+
+        {todayPortfolioSummary.totalCoinsToday === 0 &&
+          (workerHeartbeat?.phase10aShadowMode ||
+            (workerHeartbeat?.shadowSuppressedCount ?? 0) > 0 ||
+            workerHeartbeat?.lastError ||
+            (workerHeartbeat?.rateLimitHits ?? 0) > 0) && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] font-sans text-amber-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {workerHeartbeat?.phase10aShadowMode
+                  ? `Phase 10A Shadow Mode is active — qualified signals are logged without saving or sending alerts (${workerHeartbeat.shadowSuppressedCount ?? 0} suppressed).`
+                  : null}
+                {workerHeartbeat?.lastError ? ` Scanner notice: ${workerHeartbeat.lastError}` : null}
+                {(workerHeartbeat?.rateLimitHits ?? 0) > 0
+                  ? ` (${workerHeartbeat?.rateLimitHits ?? 0} exchange rate-limit hit${(workerHeartbeat?.rateLimitHits ?? 0) === 1 ? '' : 's'}).`
+                  : null}
+              </span>
+              {workerHeartbeat?.lastCycleDiagnostics ? (
+                <span className="font-mono text-[10px] text-amber-300/90">
+                  Eval {workerHeartbeat.lastCycleDiagnostics.pairsEvaluated ?? 0} · Qual {workerHeartbeat.lastCycleDiagnostics.candidatesQualified ?? 0} · Saved {workerHeartbeat.lastCycleDiagnostics.signalsSaved ?? 0}
+                </span>
+              ) : null}
+            </div>
+          )}
       </section>
 
       {/* LIVE TRADINGVIEW CRYPTO MARKET TERMINAL (All-Market Glance: Chart, Heatmap, Screener & Watchlist) */}

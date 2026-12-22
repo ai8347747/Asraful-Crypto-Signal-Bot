@@ -101,6 +101,8 @@ export interface CentralSignalRecord {
   highSinceSignal?: number;
   lowSinceSignal?: number;
   tp1Hit?: boolean;
+  roi10Hit?: boolean;
+  roi10HitAt?: number;
   closedAt?: number;
   closedPrice?: number;
   closeReason?: string;
@@ -282,6 +284,17 @@ export function normalizeSignalRecord(sig: CentralSignalRecord): CentralSignalRe
 
     return {
       ...sig,
+      roi10Hit:
+        Boolean(sig.roi10Hit) ||
+        Boolean((sig as { roi_10_hit?: unknown }).roi_10_hit) ||
+        Boolean(sig.tp1Hit) ||
+        sig.signalStatus === 'TP HIT' ||
+        isClosedBeTp1Status(sig.signalStatus) ||
+        (typeof sig.peakRoiPct === 'number' && Number.isFinite(sig.peakRoiPct) && sig.peakRoiPct >= 10),
+      roi10HitAt:
+        typeof sig.roi10HitAt === 'number' && Number.isFinite(sig.roi10HitAt) && sig.roi10HitAt > 0
+          ? sig.roi10HitAt
+          : sig.tp1HitAt,
       livePriceAtSignal: sig.livePriceAtSignal ?? entry,
       setupStatus: sig.setupStatus ?? vip.setupStatus,
       slBasisLabel: sig.slBasisLabel ?? vip.slBasisLabel,
@@ -344,6 +357,17 @@ export function normalizeSignalRecord(sig: CentralSignalRecord): CentralSignalRe
 
   return {
     ...sig,
+    roi10Hit:
+      Boolean(sig.roi10Hit) ||
+      Boolean((sig as { roi_10_hit?: unknown }).roi_10_hit) ||
+      Boolean(sig.tp1Hit) ||
+      sig.signalStatus === 'TP HIT' ||
+      isClosedBeTp1Status(sig.signalStatus) ||
+      (typeof sig.peakRoiPct === 'number' && Number.isFinite(sig.peakRoiPct) && sig.peakRoiPct >= 10),
+    roi10HitAt:
+      typeof sig.roi10HitAt === 'number' && Number.isFinite(sig.roi10HitAt) && sig.roi10HitAt > 0
+        ? sig.roi10HitAt
+        : sig.tp1HitAt,
     entryPrice: entry,
     entry,
     tp1: sig.tpTargets[0]?.price ?? sig.tp1 ?? entry,
@@ -538,6 +562,156 @@ export function upsertSignalInStorageSync(record: CentralSignalRecord): CentralS
     // Ignore storage error
   }
   return normalized;
+}
+
+/**
+ * Non-destructively merges incoming signal records into the existing top-level store keyed by `id`.
+ * - Never overwrites populated state with an empty transient array or partial batch response.
+ * - Never drops existing signals missing from an incoming payload.
+ * - Monotonically latches `roi10Hit`, `tp1Hit`, `slTrailedToBreakeven`, `peakRoiPct`,
+ *   `maxFavorableExcursionPct`, and resolved statuses so +10% ROI wins never revert on later SL/BE.
+ */
+export function mergeSignalsById(
+  prev: CentralSignalRecord[],
+  incoming: CentralSignalRecord[]
+): CentralSignalRecord[] {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return prev;
+  }
+
+  const map = new Map<string, CentralSignalRecord>();
+  for (const existing of prev) {
+    if (existing && existing.id) {
+      map.set(existing.id, existing);
+    }
+  }
+
+  const isTerminalStatus = (status: CentralSignalRecord['signalStatus'], beActive: boolean): boolean =>
+    status === 'TP HIT' ||
+    isSlHitStatus(status) ||
+    isClosedBeTp1Status(status) ||
+    status === 'EXPIRED' ||
+    status === 'REJECTED' ||
+    (status === 'COMPLETED' && !beActive);
+
+  for (const rawInc of incoming) {
+    if (!rawInc || !rawInc.id) continue;
+    const inc = normalizeSignalRecord(rawInc);
+    const existing = map.get(inc.id);
+
+    if (!existing) {
+      map.set(inc.id, inc);
+      continue;
+    }
+
+    const beActive = Boolean(existing.slTrailedToBreakeven || inc.slTrailedToBreakeven);
+    const rawExistingStatus =
+      existing.signalStatus === 'COMPLETED' && beActive ? 'ACTIVE' : existing.signalStatus;
+    const rawIncomingStatus =
+      inc.signalStatus === 'COMPLETED' && beActive ? 'ACTIVE' : inc.signalStatus;
+
+    const existingTerminal = isTerminalStatus(rawExistingStatus, beActive);
+    const incomingTerminal = isTerminalStatus(rawIncomingStatus, beActive);
+
+    const resolvedStatus: CentralSignalRecord['signalStatus'] =
+      incomingTerminal
+        ? isClosedBeTp1Status(rawExistingStatus) && isSlHitStatus(rawIncomingStatus)
+          ? rawExistingStatus
+          : rawIncomingStatus
+        : existingTerminal
+        ? rawExistingStatus
+        : rawIncomingStatus;
+
+    const mergedPeakRoi = Math.max(
+      Number(existing.peakRoiPct) || 0,
+      Number(inc.peakRoiPct) || 0
+    );
+    const mergedMfe = Math.max(
+      Number(existing.maxFavorableExcursionPct) || 0,
+      Number(inc.maxFavorableExcursionPct) || 0
+    );
+    const mergedTp1Hit = Boolean(
+      existing.tp1Hit ||
+        inc.tp1Hit ||
+        resolvedStatus === 'TP HIT' ||
+        isClosedBeTp1Status(resolvedStatus)
+    );
+    const mergedRoi10Hit = Boolean(
+      existing.roi10Hit ||
+        inc.roi10Hit ||
+        mergedTp1Hit ||
+        mergedPeakRoi >= 10
+    );
+
+    const earliestPositive = (a?: number, b?: number): number | undefined => {
+      const va = typeof a === 'number' && Number.isFinite(a) && a > 0 ? a : undefined;
+      const vb = typeof b === 'number' && Number.isFinite(b) && b > 0 ? b : undefined;
+      if (va !== undefined && vb !== undefined) return Math.min(va, vb);
+      return va ?? vb;
+    };
+
+    const mergedTpTargets =
+      existing.tpTargets && existing.tpTargets.length >= 8
+        ? existing.tpTargets.map((t, idx) => {
+            const incMatch = inc.tpTargets?.find((it) => it.level === t.level);
+            const hit =
+              Boolean(t.hit) ||
+              Boolean(incMatch?.hit) ||
+              (idx === 0 && (mergedTp1Hit || resolvedStatus === 'TP HIT' || isClosedBeTp1Status(resolvedStatus)));
+            return hit && !t.hit
+              ? { ...t, hit: true, hitTimestamp: incMatch?.hitTimestamp ?? inc.tp1HitAt ?? Date.now() }
+              : t;
+          })
+        : inc.tpTargets;
+
+    const highCandidates = [
+      Number(existing.highSinceSignal) || 0,
+      Number(inc.highSinceSignal) || 0,
+    ].filter((n) => Number.isFinite(n) && n > 0);
+    const lowCandidates = [
+      Number(existing.lowSinceSignal) || 0,
+      Number(inc.lowSinceSignal) || 0,
+    ].filter((n) => Number.isFinite(n) && n > 0);
+
+    const merged = normalizeSignalRecord({
+      ...existing,
+      ...inc,
+      signalStatus: resolvedStatus,
+      tpTargets: mergedTpTargets,
+      tp1Hit: mergedTp1Hit,
+      tp1HitAt: earliestPositive(existing.tp1HitAt, inc.tp1HitAt),
+      roi10Hit: mergedRoi10Hit,
+      roi10HitAt: earliestPositive(existing.roi10HitAt, inc.roi10HitAt ?? existing.tp1HitAt ?? inc.tp1HitAt),
+      slTrailedToBreakeven: beActive,
+      stopLoss: beActive ? (inc.slTrailedToBreakeven ? inc.stopLoss : existing.stopLoss) : (inc.stopLoss || existing.stopLoss),
+      originalStopLoss: existing.originalStopLoss ?? inc.originalStopLoss,
+      slHitAt: inc.slHitAt ?? existing.slHitAt,
+      slHitPrice: inc.slHitPrice ?? existing.slHitPrice,
+      slHitReasonSummary: inc.slHitReasonSummary ?? existing.slHitReasonSummary,
+      closedAt: inc.closedAt ?? existing.closedAt,
+      closedPrice: inc.closedPrice ?? existing.closedPrice,
+      closeReason: inc.closeReason ?? existing.closeReason,
+      finalRoiPct: inc.finalRoiPct ?? existing.finalRoiPct,
+      roiPct: inc.roiPct ?? existing.roiPct,
+      peakRoiPct: mergedPeakRoi > 0 ? mergedPeakRoi : undefined,
+      maxFavorableExcursionPct: mergedMfe > 0 ? mergedMfe : undefined,
+      highSinceSignal: highCandidates.length > 0 ? Math.max(...highCandidates) : undefined,
+      lowSinceSignal: lowCandidates.length > 0 ? Math.min(...lowCandidates) : undefined,
+      telegramMessageId: inc.telegramMessageId ?? existing.telegramMessageId,
+      messageId: inc.messageId ?? inc.telegramMessageId ?? existing.messageId,
+      newAlertSent: Boolean(existing.newAlertSent || inc.newAlertSent),
+      tp1AlertSent: Boolean(existing.tp1AlertSent || inc.tp1AlertSent),
+      tp2AlertSent: Boolean(existing.tp2AlertSent || inc.tp2AlertSent),
+      beAlertSent: Boolean(existing.beAlertSent || inc.beAlertSent),
+      slAlertSent: Boolean(existing.slAlertSent || inc.slAlertSent),
+      sizing: existing.sizing ?? inc.sizing,
+      telemetry: existing.telemetry ?? inc.telemetry,
+    });
+
+    map.set(inc.id, merged);
+  }
+
+  return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 /**

@@ -1,24 +1,8 @@
-import {
-  doc,
-  getDoc,
-  getDocFromServer,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import {
-  auth,
-  db,
-  formatFirestoreError,
-  handleFirestoreError,
-  OperationType,
-} from './firebaseClient';
 import { CentralSignalRecord } from '../utils/signalCenterStore';
+import { subscribeGlobalPortfolioSummaryRealtime } from './supabaseSync';
 
-export const GLOBAL_PORTFOLIO_COLLECTION = 'global_portfolio';
+export const GLOBAL_PORTFOLIO_COLLECTION = 'global_portfolio_summary';
 export const GLOBAL_PORTFOLIO_DOC_ID = 'summary';
-const ADMIN_EMAIL = 'ai8347747@gmail.com';
 const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
 
 export type TodayPortfolioBucket = 'WIN_10' | 'LOSS' | 'PENDING';
@@ -216,7 +200,9 @@ export function filterTodayBstSignals(
 ): CentralSignalRecord[] {
   const { dayStartMs, dayEndMs } = getCanonicalBstDayBounds(nowMs);
   return (signals || []).filter((sig) => {
-    const createdAtMs = Number(sig?.createdAt) || 0;
+    const rawCreated =
+      sig?.createdAt ?? (sig as unknown as { created_at_ms?: number })?.created_at_ms ?? 0;
+    const createdAtMs = Number(rawCreated) || 0;
     return createdAtMs >= dayStartMs && createdAtMs < dayEndMs;
   });
 }
@@ -368,7 +354,12 @@ export function classifyTodayPortfolioSignal(
     if (tRoi > highestHitTpRoiPct) highestHitTpRoiPct = tRoi;
   }
 
+  const explicitRoi10Locked =
+    Boolean(sig.roi10Hit) ||
+    Boolean((sig as unknown as { roi_10_hit?: unknown }).roi_10_hit);
+
   const tp10Hit =
+    explicitRoi10Locked ||
     isExplicitTpHit ||
     (!validExplicitSlHit && Boolean(sig.tp1HitAt)) ||
     tpTargets.some((t, idx) => {
@@ -385,8 +376,10 @@ export function classifyTodayPortfolioSignal(
       return tRoi >= 10 || idx === 0;
     });
 
+  // Never discard a previously recorded +10% peak ROI on a later SL/BE update:
+  // once locked into 10%+ ROI, a signal permanently remains in WIN_10.
   const peakRoiPct = validExplicitSlHit
-    ? Math.max(roiPct, mfeRoiPct)
+    ? Math.max(roiPct, mfeRoiPct, storedPeakRoiPct)
     : Math.max(roiPct, liveRoiPct, mfeRoiPct, storedPeakRoiPct);
 
   // Only mark live SL breach if BE is NOT active and price actually crossed realStopLoss
@@ -397,8 +390,8 @@ export function classifyTodayPortfolioSignal(
     livePrice > 0 &&
     (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
 
-  const slHit = validExplicitSlHit || (!tp10Hit && liveSlBreached);
-  const reached10Pct = tp10Hit || peakRoiPct >= 10;
+  const reached10Pct = explicitRoi10Locked || tp10Hit || peakRoiPct >= 10;
+  const slHit = !reached10Pct && (validExplicitSlHit || liveSlBreached);
 
   if (reached10Pct) {
     const winDisplayRoiPct = isClosedBeTp1
@@ -792,74 +785,25 @@ export function mapGlobalPortfolioDoc(
 }
 
 /**
- * Subscribes directly to the shared global Firestore document `/global_portfolio/summary`
- * via immediate initial fetch + real-time `onSnapshot`. Never relies on localStorage.
+ * Subscribes directly to Supabase `public.global_portfolio_summary` (row `id = 'summary'`)
+ * via Supabase Realtime (`postgres_changes`), with automatic fallback to `/api/supabase/summary`
+ * when browser Supabase env vars are not configured.
  */
 export function subscribeGlobalPortfolioSummary(
   onSummaryReceived: (summary: GlobalPortfolioSummaryDoc | null) => void,
   onError?: (err: { code: string; message: string; path: string }) => void
 ): () => void {
-  const path = `${GLOBAL_PORTFOLIO_COLLECTION}/${GLOBAL_PORTFOLIO_DOC_ID}`;
-  const summaryRef = doc(db, GLOBAL_PORTFOLIO_COLLECTION, GLOBAL_PORTFOLIO_DOC_ID);
-  let disposed = false;
-
-  void (async () => {
-    try {
-      let snap;
-      try {
-        snap = await getDocFromServer(summaryRef);
-      } catch {
-        snap = await getDoc(summaryRef);
-      }
-      if (disposed) return;
-      if (!snap.exists()) {
-        onSummaryReceived(null);
-      } else {
-        onSummaryReceived(
-          mapGlobalPortfolioDoc(snap.data() as Record<string, unknown>, snap.metadata.fromCache)
-        );
-      }
-    } catch (error) {
-      const formatted = formatFirestoreError(error, OperationType.GET, `${path}:init`);
-      if (onError && !disposed) {
-        onError({ code: formatted.code, message: formatted.message, path });
-      }
-    }
-  })();
-
-  const unsubscribe = onSnapshot(
-    summaryRef,
-    (snap) => {
-      if (disposed) return;
-      if (!snap.exists()) {
-        onSummaryReceived(null);
-        return;
-      }
-      onSummaryReceived(
-        mapGlobalPortfolioDoc(snap.data() as Record<string, unknown>, snap.metadata.fromCache)
-      );
+  return subscribeGlobalPortfolioSummaryRealtime(
+    (summary) => {
+      onSummaryReceived(summary ? { ...summary } : null);
     },
-    (error) => {
-      const formatted = formatFirestoreError(error, OperationType.GET, path);
-      if (onError && !disposed) {
-        onError({ code: formatted.code, message: formatted.message, path });
-      }
-    }
+    onError
   );
-
-  return () => {
-    disposed = true;
-    try {
-      unsubscribe();
-    } catch {
-      // Ignore unsubscribe error
-    }
-  };
 }
 
 /**
- * Builds the canonical Firestore payload for either `/global_portfolio/summary`
- * or a permanent per-day document `/global_portfolio/{YYYY-MM-DD}`.
+ * Builds the canonical summary payload for `public.global_portfolio_summary`
+ * (retained for pure-function unit test compatibility).
  */
 export function buildDailySummaryFirestorePayload(
   dayStats: DailySignalPartitionAndStats,
@@ -903,161 +847,21 @@ export function buildDailySummaryFirestorePayload(
   return payload;
 }
 
-const syncedDailyDocSignatures = new Map<string, string>();
-
-async function upsertGlobalPortfolioDoc(
-  docId: string,
-  safePayload: Record<string, unknown>,
-  uid: string,
-  isAdmin: boolean
-): Promise<boolean> {
-  const path = `${GLOBAL_PORTFOLIO_COLLECTION}/${docId}`;
-  const docRef = doc(db, GLOBAL_PORTFOLIO_COLLECTION, docId);
-  const sig = JSON.stringify(safePayload);
-  if (syncedDailyDocSignatures.get(docId) === sig) {
-    return false;
-  }
-
-  try {
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
-      const existingData = existingSnap.data();
-      if (!isAdmin && existingData.ownerId !== uid) {
-        return false;
-      }
-
-      const unchanged = Object.entries(safePayload).every(
-        ([k, v]) => existingData[k] === v
-      );
-      if (unchanged) {
-        syncedDailyDocSignatures.set(docId, sig);
-        return false;
-      }
-
-      await updateDoc(docRef, {
-        ...safePayload,
-        updatedAt: serverTimestamp(),
-      });
-      syncedDailyDocSignatures.set(docId, sig);
-      return true;
-    }
-
-    await setDoc(docRef, {
-      id: docId,
-      ...safePayload,
-      sharedFeed: true,
-      ownerId: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    syncedDailyDocSignatures.set(docId, sig);
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
 /**
- * Publishes updated canonical Portfolio Summary counts into `/global_portfolio/summary`
- * whenever an email-verified user/admin observes changed live metrics.
- * Skips no-op writes to minimize Firestore quota usage.
+ * Server-First (Read-Only from Browser):
+ * Portfolio summaries are computed & persisted exclusively by the backend/Edge Function
+ * inside Supabase Postgres (`public.global_portfolio_summary`).
  */
 export async function syncGlobalPortfolioSummaryToFirestore(
-  metrics: CanonicalPortfolioMetrics
+  _metrics: CanonicalPortfolioMetrics
 ): Promise<boolean> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
-    return false;
-  }
-
-  const isAdmin = user.email === ADMIN_EMAIL;
-  const safePayload: Record<string, unknown> = {
-    dateKey: metrics.dateKey,
-    totalCoins: Math.min(10000, Math.max(0, Math.round(metrics.totalCoins))),
-    gainers10Count: Math.min(10000, Math.max(0, Math.round(metrics.gainers10Count))),
-    lossCount: Math.min(10000, Math.max(0, Math.round(metrics.lossCount))),
-    pendingCount: Math.min(10000, Math.max(0, Math.round(metrics.pendingCount))),
-    resolvedCount: Math.min(
-      10000,
-      Math.max(0, Math.round(metrics.gainers10Count + metrics.lossCount))
-    ),
-    totalSignalsAllTime: Math.min(100000, Math.max(0, Math.round(metrics.totalSignalsAllTime))),
-    activeSignalsCount: Math.min(10000, Math.max(0, Math.round(metrics.activeSignalsCount))),
-    tpHitCount: Math.min(100000, Math.max(0, Math.round(metrics.tpHitCount))),
-    slHitCount: Math.min(100000, Math.max(0, Math.round(metrics.slHitCount))),
-    winRatePct: Math.min(100, Math.max(0, Number(metrics.winRatePct.toFixed(1)))),
-  };
-
-  return upsertGlobalPortfolioDoc(GLOBAL_PORTFOLIO_DOC_ID, safePayload, user.uid, isAdmin);
+  return false;
 }
 
-/**
- * Permanently saves BOTH `/global_portfolio/summary` (Today's live snapshot) AND
- * `/global_portfolio/{YYYY-MM-DD}` per-day summary records for every BST date in `signals`
- * so historical daily summaries never get overwritten at midnight BST.
- */
 export async function syncAllDailySummariesToFirestore(
-  signals: CentralSignalRecord[],
-  opts: PortfolioPriceLookupOptions = {},
-  nowMs: number = Date.now()
+  _signals: CentralSignalRecord[],
+  _opts: PortfolioPriceLookupOptions = {},
+  _nowMs: number = Date.now()
 ): Promise<number> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
-    return 0;
-  }
-
-  const isAdmin = user.email === ADMIN_EMAIL;
-  const grouped = groupSignalsByBstDate(signals, opts);
-  const { dateKey: todayKey } = getCanonicalBstDayBounds(nowMs);
-  const allTimeMetrics = computeCanonicalPortfolioSummary(
-    signals,
-    opts.livePrices,
-    opts.discoveredPriceMap,
-    nowMs
-  );
-
-  let writes = 0;
-
-  // 1. Live Today summary doc (`/global_portfolio/summary`)
-  const todayStats = grouped.byDate[todayKey] || {
-    dateKey: todayKey,
-    signals: [],
-    gainers10: [],
-    lossCoins: [],
-    pendingCoins: [],
-    total: 0,
-    wins: 0,
-    losses: 0,
-    pending: 0,
-    resolvedCount: 0,
-    winRatePct: 0,
-    netRoiPct: 0,
-    avgRoiPct: 0,
-    breakevenEarlyExitCount: 0,
-    beTrailedCount: 0,
-    staleTradeCount: 0,
-    longBreakdown: { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 },
-    shortBreakdown: { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 },
-    bestCoin: null,
-    worstCoin: null,
-  };
-
-  const todayPayload = buildDailySummaryFirestorePayload(todayStats, {
-    ...allTimeMetrics,
-    winRatePct: todayStats.winRatePct,
-  });
-  if (await upsertGlobalPortfolioDoc(GLOBAL_PORTFOLIO_DOC_ID, todayPayload, user.uid, isAdmin)) {
-    writes += 1;
-  }
-
-  // 2. Permanent per-day historical summaries (`/global_portfolio/YYYY-MM-DD`)
-  for (const [dateKey, dayStats] of Object.entries(grouped.byDate)) {
-    if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(dateKey)) continue;
-    const dayPayload = buildDailySummaryFirestorePayload(dayStats, allTimeMetrics);
-    if (await upsertGlobalPortfolioDoc(dateKey, dayPayload, user.uid, isAdmin)) {
-      writes += 1;
-    }
-  }
-
-  return writes;
+  return 0;
 }

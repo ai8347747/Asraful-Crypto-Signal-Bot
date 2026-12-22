@@ -184,7 +184,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
               24/7 Mobile Push, Telegram &amp; Cloud Automation
             </h3>
             <p className="text-[11px] text-slate-400 font-sans">
-              Dual-channel alerts via GitHub Actions every 15 minutes (<code className="text-cyan-300">scanner.js</code>): saves signals to Firestore, sends Telegram HTML alerts, and pushes high-priority FCM notifications even when the browser is closed.
+              Dual-channel alerts via Supabase Edge Function &amp; 24/7 server worker: saves signals to Supabase Postgres, sends Telegram HTML alerts, and pushes optional FCM notifications even when the browser is closed.
             </p>
           </div>
         </div>
@@ -287,7 +287,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
         )}
       </div>
 
-      {/* Mobile Push Notifications (FCM + Service Worker + Firestore) */}
+      {/* Mobile Push Notifications (FCM + Service Worker + Supabase device_tokens) */}
       <div className="bg-[#111621] border border-emerald-500/30 rounded-xl p-4 space-y-3.5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1">
@@ -303,11 +303,11 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
                     : 'bg-slate-800 text-slate-300 border-slate-700'
                 }`}
               >
-                {pushEnabled ? 'ACTIVE IN FIRESTORE' : 'OFF'}
+                {pushEnabled ? 'ACTIVE IN SUPABASE' : 'OFF'}
               </span>
             </div>
             <p className="text-[11px] text-slate-400 font-sans">
-              Registers this device&apos;s FCM token into Firestore (<code className="text-cyan-300">device_tokens</code>) and listens in background via <code className="text-cyan-300">/firebase-messaging-sw.js</code>.
+              Registers this device&apos;s FCM token into Supabase (<code className="text-cyan-300">device_tokens</code>) and listens in background via <code className="text-cyan-300">/firebase-messaging-sw.js</code>.
             </p>
           </div>
 
@@ -619,7 +619,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
               </div>
             </div>
             <p className="mt-1.5 text-[10.5px] text-slate-400">
-              Note: Server-side Firebase Admin access via <code className="text-amber-300 font-mono">FIREBASE_SERVICE_ACCOUNT</code> only applies if your Firebase project is upgraded from AI Studio Starter Tier to a user-owned Google Cloud billing project. For 24/7 Telegram alerts without Firestore Admin, the built-in Express server worker (<code className="text-cyan-300 font-mono">serverScannerWorker</code>) works directly with <code className="text-amber-300 font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="text-amber-300 font-mono">TELEGRAM_CHAT_ID</code>.
+              Note: The built-in Express server worker (<code className="text-cyan-300 font-mono">serverScannerWorker</code>) and Supabase Edge Function (<code className="text-cyan-300 font-mono">acsb-scanner</code>) write directly to Supabase Postgres using <code className="text-amber-300 font-mono">SUPABASE_URL</code> and <code className="text-amber-300 font-mono">SUPABASE_SERVICE_ROLE_KEY</code>, alongside <code className="text-amber-300 font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="text-amber-300 font-mono">TELEGRAM_CHAT_ID</code>.
             </p>
           </li>
 
@@ -627,7 +627,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
             <strong className="text-white">Verify &amp; Trigger Workflow:</strong> Open the{' '}
             <span className="text-cyan-300 font-semibold">Actions</span> tab in your GitHub repository, click{' '}
             <span className="text-white font-semibold">24/7 Crypto Signal Cloud Scanner</span>, and click{' '}
-            <span className="text-emerald-400 font-semibold">Run workflow</span> to test immediately. Every triggered setup saves to Firestore, sends a Telegram HTML alert, and dispatches high-priority mobile push notifications.
+            <span className="text-emerald-400 font-semibold">Run workflow</span> to test immediately. Every triggered setup saves to Supabase, sends a Telegram HTML alert, and can dispatch optional mobile push notifications.
           </li>
         </ol>
 

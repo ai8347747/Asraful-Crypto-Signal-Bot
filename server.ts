@@ -1,8 +1,8 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { Server247ScannerWorker } from './serverScannerWorker.ts';
 import {
@@ -15,8 +15,19 @@ import {
   mergeServerIndicatorWeights,
 } from './serverPythonBridge.ts';
 import { evaluateThreeTierFunnel } from './src/utils/threeTierFunnelEngine.ts';
-
-dotenv.config();
+import {
+  computeSummaryFromAcsbRows,
+  fetchWeightsFromSupabase,
+  getBstDayBoundsServer,
+  getServerSupabaseClient,
+  isMissingSupabaseSchemaError,
+  isServerSupabaseConfigured,
+  mapAcsbRowToApiSignal,
+  mapPortfolioSummaryRow,
+  saveDeviceTokenToSupabase,
+  upsertWeightsToSupabase,
+  warnOnceSchemaMissing,
+} from './serverSupabase.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2593,6 +2604,201 @@ Rules:
     });
   });
 
+  // Single persistent source of truth endpoint querying `public.acsb_signals` via `@supabase/supabase-js`.
+  // Credentials stay strictly server-side (`process.env.SUPABASE_URL`, `process.env.SUPABASE_SERVICE_ROLE_KEY`).
+  app.get('/api/acsb/signals', async (req, res) => {
+    const supabase = getServerSupabaseClient();
+    if (!supabase) {
+      return res.status(200).json({
+        configured: false,
+        ok: false,
+        signals: [],
+        todaySummary: null,
+        error: 'SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not configured on the server.',
+        timestamp: Date.now(),
+      });
+    }
+
+    const nowMs = Date.now();
+    const { dateKey, dayStartMs, dayEndMs } = getBstDayBoundsServer(nowMs);
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(1000, Math.max(1, Math.floor(rawLimit)))
+      : 500;
+    const todayOnly = String(req.query.todayOnly || '').toLowerCase() === 'true';
+
+    try {
+      let query = supabase
+        .from('acsb_signals')
+        .select('*')
+        .order('created_at_ms', { ascending: false })
+        .limit(limit);
+      if (todayOnly) {
+        query = query.gte('created_at_ms', dayStartMs).lt('created_at_ms', dayEndMs);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        console.error('[API /api/acsb/signals] Supabase error:', error.message);
+        return res.status(502).json({
+          configured: true,
+          ok: false,
+          signals: [],
+          todaySummary: null,
+          error: `Supabase query failed: ${error.message}`,
+          timestamp: Date.now(),
+        });
+      }
+
+      const signals = (data || [])
+        .map((row) => mapAcsbRowToApiSignal(row as Record<string, unknown>))
+        .filter((s): s is Record<string, unknown> => s !== null);
+
+      // Compute Today's Portfolio Summary using exact Asia/Dhaka (UTC+6) midnight bounds
+      // and mutually exclusive buckets: Total Coins = 10%+ ROI + Loss Coins + Pending.
+      let totalCoins = 0;
+      let roi10Count = 0;
+      let lossCount = 0;
+      let pendingCount = 0;
+      let activeSignalsCount = 0;
+      let tpHitCount = 0;
+      let slHitCount = 0;
+
+      for (const sig of signals) {
+        const isRoi10 = Boolean(sig.roi10Hit || (Number(sig.peakRoiPct) || 0) >= 10);
+        const isLoss =
+          !isRoi10 && sig.signalStatus === 'SL HIT' && !Boolean(sig.slTrailedToBreakeven);
+        if (isRoi10) tpHitCount += 1;
+        else if (isLoss) slHitCount += 1;
+        else activeSignalsCount += 1;
+
+        const created = Number(sig.createdAt) || 0;
+        if (created >= dayStartMs && created < dayEndMs) {
+          totalCoins += 1;
+          if (isRoi10) roi10Count += 1;
+          else if (isLoss) lossCount += 1;
+          else pendingCount += 1;
+        }
+      }
+
+      const resolvedAll = tpHitCount + slHitCount;
+      const winRatePct = resolvedAll > 0 ? Number(((tpHitCount / resolvedAll) * 100).toFixed(1)) : 0;
+
+      return res.status(200).json({
+        configured: true,
+        ok: true,
+        signals,
+        todaySummary: {
+          id: 'summary',
+          dateKey,
+          dayStartMs,
+          dayEndMs,
+          totalCoins,
+          gainers10Count: roi10Count,
+          lossCount,
+          pendingCount,
+          totalSignalsAllTime: signals.length,
+          activeSignalsCount,
+          tpHitCount,
+          slHitCount,
+          winRatePct,
+          sharedFeed: true,
+          ownerId: 'supabase_acsb_signals',
+          updatedAtMs: nowMs,
+          fromCache: false,
+        },
+        timestamp: nowMs,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch acsb_signals from Supabase.';
+      console.error('[API /api/acsb/signals] Exception:', msg);
+      return res.status(502).json({
+        configured: true,
+        ok: false,
+        signals: [],
+        todaySummary: null,
+        error: msg,
+        timestamp: Date.now(),
+      });
+    }
+  });
+
+  app.get('/api/supabase/summary', async (_req, res) => {
+    const supabase = getServerSupabaseClient();
+    if (!supabase) {
+      return res.status(200).json({ configured: false, ok: false, summary: null });
+    }
+    try {
+      const { data, error } = await supabase
+        .from('global_portfolio_summary')
+        .select('*')
+        .eq('id', 'summary')
+        .maybeSingle();
+      if (error) {
+        if (isMissingSupabaseSchemaError(error)) {
+          warnOnceSchemaMissing(
+            'global_portfolio_summary_missing',
+            `Table public.global_portfolio_summary is not in Supabase yet (${error.message}). Computing summary from public.acsb_signals.`
+          );
+          const { data: rows, error: sigErr } = await supabase
+            .from('acsb_signals')
+            .select('*')
+            .order('created_at_ms', { ascending: false })
+            .limit(1000);
+          if (sigErr) {
+            return res.status(200).json({ configured: true, ok: true, summary: null, fallbackFromSignals: true });
+          }
+          return res.status(200).json({
+            configured: true,
+            ok: true,
+            summary: computeSummaryFromAcsbRows((rows || []) as Record<string, unknown>[]),
+            fallbackFromSignals: true,
+          });
+        }
+        console.error('[API /api/supabase/summary] Supabase error:', error.message);
+        return res.status(502).json({ configured: true, ok: false, summary: null, error: error.message });
+      }
+      return res.status(200).json({
+        configured: true,
+        ok: true,
+        summary: data ? mapPortfolioSummaryRow(data as Record<string, unknown>) : null,
+      });
+    } catch (err: unknown) {
+      return res.status(502).json({
+        configured: true,
+        ok: false,
+        summary: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get('/api/supabase/weights', async (_req, res) => {
+    if (!isServerSupabaseConfigured()) {
+      return res.status(200).json({ configured: false, ok: false, weights: {} });
+    }
+    const weights = await fetchWeightsFromSupabase();
+    return res.status(200).json({ configured: true, ok: true, weights });
+  });
+
+  app.post('/api/push/token', async (req, res) => {
+    const id = String(req.body?.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+    const token = String(req.body?.token || '').trim();
+    const enabled = Boolean(req.body?.enabled);
+    if (!id || (!token && enabled)) {
+      return res.status(400).json({ ok: false, error: 'Missing token or device id.' });
+    }
+    const result = await saveDeviceTokenToSupabase({
+      id,
+      token: token || id,
+      enabled,
+      platform: typeof req.body?.platform === 'string' ? req.body.platform : 'Web Push',
+      userAgent: typeof req.body?.userAgent === 'string' ? req.body.userAgent : '',
+      ownerId: typeof req.body?.ownerId === 'string' ? req.body.ownerId : 'browser',
+    });
+    return res.status(result.ok ? 200 : 500).json(result);
+  });
+
   app.post('/api/scanner/trigger-scan', async (_req, res) => {
     try {
       const cycle = await serverScanner.runCycle();
@@ -2755,21 +2961,30 @@ Rules:
     res.status(health.healthy ? 200 : 503).json(health);
   });
 
-  app.get('/api/quant/weights', (_req, res) => {
+  app.get('/api/quant/weights', async (_req, res) => {
+    const localWeights = loadServerIndicatorWeights();
+    const supabaseWeights = await fetchWeightsFromSupabase();
     res.json({
       success: true,
-      weights: loadServerIndicatorWeights(),
+      weights: { ...localWeights, ...supabaseWeights },
       updatedAt: Date.now(),
     });
   });
 
-  app.post('/api/quant/weights', (req, res) => {
+  app.post('/api/quant/weights', async (req, res) => {
     const incoming = req.body?.weights;
     if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
       return res.status(400).json({ success: false, error: 'Invalid weights object' });
     }
     const merged = mergeServerIndicatorWeights(incoming);
-    res.json({ success: true, count: Object.keys(merged).length, weights: merged });
+    const supaRes = await upsertWeightsToSupabase(incoming as Record<string, Record<string, unknown>>);
+    res.json({
+      success: true,
+      count: Object.keys(merged).length,
+      supabaseSynced: supaRes.synced,
+      supabaseError: supaRes.error,
+      weights: merged,
+    });
   });
 
   app.post('/api/quant/analyze', async (req, res) => {

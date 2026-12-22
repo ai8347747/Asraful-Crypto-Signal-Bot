@@ -1,23 +1,9 @@
-import {
-  collection,
-  getDocs,
-  getDocsFromServer,
-  onSnapshot,
-  query,
-  where,
-  type Query,
-  type DocumentData,
-} from 'firebase/firestore';
-import {
-  auth,
-  db,
-  formatFirestoreError,
-  OperationType,
-} from './firebaseClient';
 import { CentralSignalRecord, normalizeSignalRecord } from '../utils/signalCenterStore';
+import {
+  fetchSignalsFromSupabase,
+  subscribeSignalsRealtime,
+} from './supabaseSync';
 
-const ADMIN_EMAIL = 'ai8347747@gmail.com';
-const SIGNALS_COLLECTION = 'signals';
 const PENDING_SYNC_STORAGE_KEY = 'asraful_pending_firestore_sync_v1';
 
 export interface FirestoreSignalsSnapshot {
@@ -276,6 +262,16 @@ export function mapFirestoreDocToSignal(
       normalizedStatus === 'CLOSED_BE_TP1' ||
       normalizedStatus === 'TP1_SECURED' ||
       rawHitLevels.includes(1),
+    roi10Hit:
+      Boolean(data.roi10Hit) ||
+      Boolean(data.roi_10_hit) ||
+      Boolean(data.tp1Hit) ||
+      normalizedStatus === 'TP HIT' ||
+      normalizedStatus === 'CLOSED_BE_TP1' ||
+      normalizedStatus === 'TP1_SECURED' ||
+      (typeof data.peakRoiPct === 'number' && Number.isFinite(data.peakRoiPct) && data.peakRoiPct >= 10),
+    roi10HitAt:
+      parseFirestoreEpochMs(data.roi10HitAt ?? data.roi_10_hit_at ?? data.tp1HitAt) ?? undefined,
     closedAt: parseFirestoreEpochMs(data.closedAt) ?? undefined,
     closedPrice:
       typeof data.closedPrice === 'number' && Number.isFinite(data.closedPrice) && data.closedPrice > 0
@@ -383,203 +379,26 @@ export function mapFirestoreDocToSignal(
   };
 }
 
-function buildCompliantSignalQueries(
-  isAdminUser: boolean,
-  userEmail: string | null | undefined,
-  uid: string | null | undefined
-): { key: string; queryRef: Query<DocumentData> }[] {
-  const queries: { key: string; queryRef: Query<DocumentData> }[] = [
-    {
-      key: 'sharedFeed',
-      queryRef: query(
-        collection(db, SIGNALS_COLLECTION),
-        where('sharedFeed', '==', true)
-      ),
-    },
-  ];
-
-  const isVerifiedAdmin =
-    isAdminUser || (Boolean(uid) && userEmail === ADMIN_EMAIL && Boolean(auth.currentUser?.emailVerified));
-
-  if (isVerifiedAdmin) {
-    queries.push({
-      key: 'adminAll',
-      queryRef: query(collection(db, SIGNALS_COLLECTION)),
-    });
-  } else if (uid && auth.currentUser?.emailVerified) {
-    queries.push({
-      key: 'ownerOwn',
-      queryRef: query(
-        collection(db, SIGNALS_COLLECTION),
-        where('ownerId', '==', uid)
-      ),
-    });
-  }
-
-  return queries;
-}
-
-function mergeBucketedSnapshots(
-  buckets: Map<string, CentralSignalRecord[]>
-): CentralSignalRecord[] {
-  const byId = new Map<string, CentralSignalRecord>();
-  for (const list of buckets.values()) {
-    for (const sig of list) {
-      if (!byId.has(sig.id)) {
-        byId.set(sig.id, sig);
-      }
-    }
-  }
-  return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
-}
-
-export async function fetchFirestoreSignalsOnce(opts?: {
+export async function fetchFirestoreSignalsOnce(_opts?: {
   isAdminUser?: boolean;
   userEmail?: string | null;
   uid?: string | null;
 }): Promise<FirestoreSignalsSnapshot> {
-  const queries = buildCompliantSignalQueries(
-    Boolean(opts?.isAdminUser),
-    opts?.userEmail ?? auth.currentUser?.email,
-    opts?.uid ?? auth.currentUser?.uid
-  );
-
-  const buckets = new Map<string, CentralSignalRecord[]>();
-  let fromCache = false;
-  let lastError: unknown = null;
-  let succeededCount = 0;
-
-  await Promise.all(
-    queries.map(async ({ key, queryRef }) => {
-      try {
-        let snap;
-        try {
-          snap = await getDocsFromServer(queryRef);
-        } catch {
-          snap = await getDocs(queryRef);
-        }
-        fromCache = fromCache || snap.metadata.fromCache;
-        const records: CentralSignalRecord[] = [];
-        snap.forEach((docSnap) => {
-          records.push(
-            mapFirestoreDocToSignal(docSnap.id, docSnap.data() as Record<string, unknown>)
-          );
-        });
-        buckets.set(key, records);
-        succeededCount += 1;
-      } catch (err) {
-        lastError = err;
-        formatFirestoreError(err, OperationType.LIST, `${SIGNALS_COLLECTION}(${key})`);
-      }
-    })
-  );
-
-  if (succeededCount === 0 && lastError) {
-    throw lastError;
-  }
-
-  return {
-    signals: mergeBucketedSnapshots(buckets),
-    fromCache,
-  };
+  return fetchSignalsFromSupabase(1000);
 }
 
 export function subscribeFirestoreSignals(
-  isAdminUser: boolean,
-  userEmail: string | null | undefined,
+  _isAdminUser: boolean,
+  _userEmail: string | null | undefined,
   onSignalsReceived: (snapshot: FirestoreSignalsSnapshot) => void,
   onError?: (err: FirestoreSyncFailure) => void
 ): () => void {
-  const uid = auth.currentUser?.uid ?? null;
-  const queries = buildCompliantSignalQueries(isAdminUser, userEmail, uid);
-  const buckets = new Map<string, CentralSignalRecord[]>();
-  const cacheFlags = new Map<string, boolean>();
-  let disposed = false;
-
-  const emitMerged = () => {
-    if (disposed) return;
-    const anyFromCache =
-      cacheFlags.size > 0 && Array.from(cacheFlags.values()).every(Boolean);
-    onSignalsReceived({
-      signals: mergeBucketedSnapshots(buckets),
-      fromCache: anyFromCache,
-    });
-  };
-
-  // Immediate server/initial fetch so published dashboard hydrates without waiting on delayed snapshot delivery
-  void Promise.all(
-    queries.map(async ({ key, queryRef }) => {
-      try {
-        const snap = await getDocs(queryRef);
-        if (disposed) return;
-        const records: CentralSignalRecord[] = [];
-        snap.forEach((docSnap) => {
-          records.push(
-            mapFirestoreDocToSignal(docSnap.id, docSnap.data() as Record<string, unknown>)
-          );
-        });
-        buckets.set(key, records);
-        cacheFlags.set(key, snap.metadata.fromCache);
-        emitMerged();
-      } catch (error) {
-        const formatted = formatFirestoreError(
-          error,
-          OperationType.LIST,
-          `${SIGNALS_COLLECTION}(${key}:init)`
-        );
-        if (key === 'sharedFeed' && onError && !disposed) {
-          onError({
-            code: formatted.code,
-            message: formatted.message,
-            path: SIGNALS_COLLECTION,
-          });
-        }
-      }
-    })
+  return subscribeSignalsRealtime(
+    (signals) => {
+      onSignalsReceived({ signals, fromCache: false });
+    },
+    onError
   );
-
-  // Real-time onSnapshot listeners across sharedFeed (+ admin/owner queries if authenticated)
-  const unsubscribers = queries.map(({ key, queryRef }) =>
-    onSnapshot(
-      queryRef,
-      (snapshot) => {
-        if (disposed) return;
-        const records: CentralSignalRecord[] = [];
-        snapshot.forEach((docSnap) => {
-          const data = docSnap.data() as Record<string, unknown>;
-          records.push(mapFirestoreDocToSignal(docSnap.id, data));
-        });
-        buckets.set(key, records);
-        cacheFlags.set(key, snapshot.metadata.fromCache);
-        emitMerged();
-      },
-      (error) => {
-        const formatted = formatFirestoreError(
-          error,
-          OperationType.LIST,
-          `${SIGNALS_COLLECTION}(${key})`
-        );
-        if (key === 'sharedFeed' && onError && !disposed) {
-          onError({
-            code: formatted.code,
-            message: formatted.message,
-            path: SIGNALS_COLLECTION,
-          });
-        }
-      }
-    )
-  );
-
-  return () => {
-    disposed = true;
-    for (const unsub of unsubscribers) {
-      try {
-        unsub();
-      } catch {
-        // Ignore unsubscribe error
-      }
-    }
-  };
 }
 
 function computeSanitizedOutcomeFields(
