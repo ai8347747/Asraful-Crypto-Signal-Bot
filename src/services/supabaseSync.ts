@@ -9,7 +9,11 @@
  */
 
 import { CentralSignalRecord, normalizeSignalRecord } from '../utils/signalCenterStore';
-import { getSupabaseBrowserClient, isSupabaseBrowserConfigured } from './supabaseClient';
+import {
+  getSupabaseBrowserClient,
+  getSupabaseBrowserConfig,
+  isSupabaseBrowserConfigured,
+} from './supabaseClient';
 
 export interface SupabaseSyncFailure {
   code: string;
@@ -66,6 +70,9 @@ function getTodayBstDateKey(nowMs: number = Date.now()): string {
 function normalizeStatus(raw: unknown, slTrailed: boolean): CentralSignalRecord['signalStatus'] {
   const upper = String(raw ?? 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
   if (upper === 'CLOSED BE TP1') return 'CLOSED_BE_TP1';
+  if (upper === 'CLOSED BE' || upper === 'BE SL HIT' || upper === 'BREAK EVEN' || upper === 'BREAKEVEN') {
+    return 'CLOSED_BE';
+  }
   if (upper === 'TP1 SECURED') return 'TP1_SECURED';
   if (
     upper === 'TP HIT' ||
@@ -111,7 +118,7 @@ export function mapAcsbRowToSignalRecord(row: Record<string, unknown>): CentralS
     signalStatus === 'TP HIT' ||
     signalStatus === 'CLOSED_BE_TP1' ||
     signalStatus === 'TP1_SECURED';
-  const roi10Hit = Boolean(row.roi_10_hit ?? row.roi10Hit) || tp1Hit || finitePeak >= 10;
+  const roi10Hit = Boolean(row.roi_10_hit ?? row.roi10Hit) || tp1Hit;
 
   const numOrUndef = (v: unknown): number | undefined => {
     const n = Number(v);
@@ -264,43 +271,174 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): SupabaseGl
   };
 }
 
-export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSignalsSnapshot> {
-  const client = getSupabaseBrowserClient();
-  if (client) {
-    const { data, error } = await client
-      .from('acsb_signals')
-      .select('*')
-      .order('created_at_ms', { ascending: false })
-      .limit(Math.min(1000, Math.max(1, Math.floor(limit))));
+const SUPABASE_FETCH_TIMEOUT_MS = 12_000;
+let loggedBrowserConfigIssue = false;
 
-    if (error) {
-      throw new Error(`Supabase acsb_signals read failed: ${error.message}`);
+export function diagnoseSupabaseFetchError(
+  err: unknown,
+  endpoint: string,
+  httpStatus?: number,
+  httpStatusText?: string
+): string {
+  const isOffline =
+    typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' && !navigator.onLine;
+  const rawMsg =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? 'Unknown error');
+
+  if (httpStatus && httpStatus > 0) {
+    const label = httpStatusText ? `${httpStatus} ${httpStatusText}` : String(httpStatus);
+    return `HTTP ${label} from ${endpoint}: ${rawMsg}`;
+  }
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return `Request timed out after ${SUPABASE_FETCH_TIMEOUT_MS / 1000}s contacting ${endpoint}.`;
+  }
+  if (isOffline) {
+    return `Browser appears offline while contacting ${endpoint}. Check internet connection.`;
+  }
+  if (/failed to fetch|load failed|networkerror/i.test(rawMsg)) {
+    return `Network/CORS failure reaching ${endpoint} (${rawMsg}). Check backend availability, CORS, ad-blocker, or URL/TLS configuration.`;
+  }
+  return `Failed contacting ${endpoint}: ${rawMsg}`;
+}
+
+export async function fetchSignalsFromSupabaseProxy(
+  limit = 1000
+): Promise<{ configured: boolean; signals: CentralSignalRecord[]; todaySummary?: unknown }> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit)));
+  const endpoint = `/api/acsb/signals?limit=${encodeURIComponent(String(safeLimit))}`;
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), SUPABASE_FETCH_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      const msg = `Server proxy returned non-JSON (${contentType || 'unknown content-type'}, HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}) at ${endpoint}. Backend API may not be running at this origin.`;
+      console.error('[Supabase Proxy Error]', msg);
+      throw new Error(msg);
     }
 
-    const mapped = (data || [])
-      .map((row) => mapAcsbRowToSignalRecord(row as Record<string, unknown>))
-      .filter((s): s is CentralSignalRecord => s !== null);
-    return { signals: mapped, fromCache: false };
+    const payload = await res.json();
+    if (!res.ok) {
+      const serverMsg = String(payload?.error || `HTTP ${res.status}`);
+      const msg = diagnoseSupabaseFetchError(serverMsg, endpoint, res.status, res.statusText);
+      console.error('[Supabase Proxy Error]', msg, payload);
+      throw new Error(msg);
+    }
+
+    if (!payload?.configured) {
+      return { configured: false, signals: [] };
+    }
+    if (!payload?.ok || !Array.isArray(payload.signals)) {
+      const msg = diagnoseSupabaseFetchError(
+        String(payload?.error || 'Malformed response from /api/acsb/signals.'),
+        endpoint,
+        res.status,
+        res.statusText
+      );
+      console.error('[Supabase Proxy Error]', msg, payload);
+      throw new Error(msg);
+    }
+
+    return {
+      configured: true,
+      signals: (payload.signals as CentralSignalRecord[]).map(normalizeSignalRecord),
+      todaySummary: payload.todaySummary,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error &&
+      (err.message.startsWith('HTTP ') || err.message.startsWith('Server proxy returned non-JSON'))
+        ? err.message
+        : diagnoseSupabaseFetchError(err, endpoint);
+    console.error('[Supabase Proxy Fetch Failed]', { endpoint, error: err, diagnostic: msg });
+    throw new Error(msg);
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSignalsSnapshot> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit)));
+  const cfg = getSupabaseBrowserConfig();
+  if (!cfg.configured && cfg.issue && !loggedBrowserConfigIssue) {
+    loggedBrowserConfigIssue = true;
+    console.info(`[Supabase Config] ${cfg.issue}`);
+  }
+
+  const client = getSupabaseBrowserClient();
+  let directErrorMessage = '';
+  if (client && cfg.url) {
+    const restEndpoint = `${cfg.url}/rest/v1/acsb_signals`;
+    try {
+      const { data, error, status, statusText } = await client
+        .from('acsb_signals')
+        .select('*')
+        .order('created_at_ms', { ascending: false })
+        .limit(safeLimit);
+
+      if (error) {
+        const parts = [error.message];
+        if (error.code) parts.push(`code=${error.code}`);
+        if (error.hint) parts.push(`hint=${error.hint}`);
+        if (error.details) parts.push(`details=${error.details}`);
+        directErrorMessage = diagnoseSupabaseFetchError(
+          parts.join(' | '),
+          restEndpoint,
+          status || undefined,
+          statusText || undefined
+        );
+        console.error('[Supabase Direct Read Error]', {
+          endpoint: restEndpoint,
+          status,
+          statusText,
+          error,
+        });
+      } else {
+        const mapped = (data || [])
+          .map((row) => mapAcsbRowToSignalRecord(row as Record<string, unknown>))
+          .filter((s): s is CentralSignalRecord => s !== null);
+        return { signals: mapped, fromCache: false };
+      }
+    } catch (err) {
+      directErrorMessage = diagnoseSupabaseFetchError(err, restEndpoint);
+      console.error('[Supabase Direct Read Exception]', {
+        endpoint: restEndpoint,
+        error: err,
+        diagnostic: directErrorMessage,
+      });
+    }
   }
 
   // Fallback to server-side Supabase proxy endpoint (`/api/acsb/signals`)
-  const res = await fetch(`/api/acsb/signals?limit=${encodeURIComponent(String(limit))}`, {
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    throw new Error(`Server Supabase proxy returned HTTP ${res.status}`);
+  try {
+    const proxyRes = await fetchSignalsFromSupabaseProxy(safeLimit);
+    if (!proxyRes.configured) {
+      if (directErrorMessage) {
+        throw new Error(directErrorMessage);
+      }
+      return { signals: [], fromCache: false };
+    }
+    return {
+      signals: proxyRes.signals,
+      fromCache: false,
+    };
+  } catch (proxyErr) {
+    const proxyMsg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr);
+    if (directErrorMessage) {
+      throw new Error(`Direct read failed (${directErrorMessage}); proxy fallback failed (${proxyMsg})`);
+    }
+    throw new Error(proxyMsg);
   }
-  const payload = await res.json();
-  if (!payload?.configured) {
-    return { signals: [], fromCache: false };
-  }
-  if (!payload?.ok || !Array.isArray(payload.signals)) {
-    throw new Error(String(payload?.error || 'Failed to read signals from Supabase.'));
-  }
-  return {
-    signals: (payload.signals as CentralSignalRecord[]).map(normalizeSignalRecord),
-    fromCache: false,
-  };
 }
 
 export function subscribeSignalsRealtime(
@@ -350,11 +488,13 @@ export function subscribeSignalsRealtime(
         void loadFullList();
       }
     )
-    .subscribe((status) => {
-      if (status === 'CHANNEL_ERROR' && !disposed && onError) {
+    .subscribe((status, err) => {
+      if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !disposed && onError) {
+        const reason = err?.message ? ` (${err.message})` : '';
+        console.warn(`[Supabase Realtime] ${status} on public.acsb_signals${reason}`);
         onError({
           code: 'supabase-realtime-error',
-          message: 'Supabase Realtime channel error on public.acsb_signals.',
+          message: `Supabase Realtime ${status} on public.acsb_signals${reason}.`,
           path: 'public.acsb_signals',
         });
       }

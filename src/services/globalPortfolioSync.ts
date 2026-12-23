@@ -232,12 +232,25 @@ export function isOpenActiveSignalStatus(
   );
 }
 
+/** Canonical round-trip trading fee (0.05% entry + 0.05% exit = 0.10%). */
+export const ROUND_TRIP_FEE_PCT = 0.10;
+
+/**
+ * Computes fee-adjusted NET leveraged ROI (%) from a signed spot move ratio
+ * (`(exit - entry) / entry` for LONG, `(entry - exit) / entry` for SHORT).
+ */
+export function computeNetRoiPct(spotDeltaRatio: number, leverage: number): number {
+  const safeLev = Number.isFinite(leverage) && leverage > 0 ? leverage : 1;
+  const grossSpotPct = Number.isFinite(spotDeltaRatio) ? spotDeltaRatio * 100 : 0;
+  return (grossSpotPct - ROUND_TRIP_FEE_PCT) * safeLev;
+}
+
 /**
  * Classifies a signal into one of 3 strictly mutually exclusive buckets:
- * 1. WIN_10  (10%+ ROI / Win): Reached >= +10% ROI via TP level >= 10% ROI or peak/closed/live ROI >= 10%.
- * 2. LOSS    (Loss Coins): Strictly hit SL or closed/stopped out with a real negative loss without reaching +10% ROI.
+ * 1. WIN_10  (10%+ NET ROI / Win): Reached >= +10% NET ROI (after 0.10% round-trip fee).
+ * 2. LOSS    (Loss Coins): Strictly hit SL or closed/stopped out with a real negative loss without reaching +10% NET ROI.
  *    Active/open/running signals (including BE active) that have NOT hit SL stay in PENDING.
- * 3. PENDING (Active / Running): Neither reached +10% ROI nor hit SL / closed loss.
+ * 3. PENDING (Active / Running): Neither reached +10% NET ROI nor hit SL / closed loss.
  */
 export function classifyTodayPortfolioSignal(
   sig: CentralSignalRecord,
@@ -263,9 +276,13 @@ export function classifyTodayPortfolioSignal(
     Boolean(sig.slTrailedToBreakeven) ||
     /breakeven|BE\s*✓/i.test(String(sig.slBasisLabel || ''));
 
+  const closeReasonUpper = String((sig as unknown as { closeReason?: unknown }).closeReason || '').toUpperCase();
+  const isClosedBeOnly =
+    status === 'CLOSED BE' || status === 'BE SL HIT' || closeReasonUpper === 'BE_SL_HIT';
   const isClosedBeTp1 = status === 'CLOSED BE TP1' || status === 'TP1 SECURED';
   const isExplicitSlStatus =
-    status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED';
+    !isClosedBeOnly &&
+    (status === 'SL HIT' || status === 'LOSS' || status === 'LOST' || status === 'STOPPED');
   const isExplicitTpHit =
     isClosedBeTp1 ||
     status === 'TP HIT' ||
@@ -275,6 +292,7 @@ export function classifyTodayPortfolioSignal(
     Boolean(sig.tp1Hit);
   const isExplicitClosedStatus =
     isClosedBeTp1 ||
+    isClosedBeOnly ||
     status === 'CLOSED' ||
     status === 'COMPLETED' ||
     status === 'EXPIRED' ||
@@ -287,12 +305,12 @@ export function classifyTodayPortfolioSignal(
     ? originalStopLoss
     : 0;
 
-  // Verify any explicit SL_HIT actually crossed the real Stop-Loss price when slHitPrice is present
+  // Verify any explicit SL_HIT actually exited on the loss side of entry price
   const slHitCrossedRealSl = !(
     typeof sig.slHitPrice === 'number' &&
     sig.slHitPrice > 0 &&
-    realStopLoss > 0 &&
-    (isLong ? false : false)
+    entry > 0 &&
+    (isLong ? sig.slHitPrice >= entry : sig.slHitPrice <= entry)
   );
   const validExplicitSlHit = isExplicitSlStatus && !isBreakevenActive && slHitCrossedRealSl;
 
@@ -318,16 +336,30 @@ export function classifyTodayPortfolioSignal(
     entry > 0 ? (isLong ? (evalPrice - entry) / entry : (entry - evalPrice) / entry) : 0;
   const roiPct = lockedFinalRoi !== null && (isClosedBeTp1 || validExplicitSlHit)
     ? lockedFinalRoi
-    : spotDeltaRatio * leverage * 100;
+    : computeNetRoiPct(spotDeltaRatio, leverage);
 
   const liveSpotDeltaRatio =
     entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-  const liveRoiPct = liveSpotDeltaRatio * leverage * 100;
+  const liveRoiPct = computeNetRoiPct(liveSpotDeltaRatio, leverage);
 
-  const mfeRoiPct =
+  const mfeSpotRatio =
     typeof sig.maxFavorableExcursionPct === 'number' && Number.isFinite(sig.maxFavorableExcursionPct)
-      ? sig.maxFavorableExcursionPct * leverage
+      ? Math.max(0, sig.maxFavorableExcursionPct) / 100
       : 0;
+  const highSince = Number(sig.highSinceSignal) || 0;
+  const lowSince = Number(sig.lowSinceSignal) || 0;
+  const extremeFavRatio =
+    entry > 0
+      ? isLong
+        ? highSince > entry
+          ? (highSince - entry) / entry
+          : 0
+        : lowSince > 0 && lowSince < entry
+        ? (entry - lowSince) / entry
+        : 0
+      : 0;
+  const bestFavSpotRatio = Math.max(mfeSpotRatio, extremeFavRatio);
+  const mfeRoiPct = bestFavSpotRatio > 0 ? computeNetRoiPct(bestFavSpotRatio, leverage) : 0;
   const storedPeakRoiPct =
     typeof sig.peakRoiPct === 'number' && Number.isFinite(sig.peakRoiPct) ? sig.peakRoiPct : 0;
 
@@ -347,7 +379,7 @@ export function classifyTodayPortfolioSignal(
       typeof t.leveragedRoiPct === 'number' && Number.isFinite(t.leveragedRoiPct)
         ? t.leveragedRoiPct
         : entry > 0 && tPrice > 0
-        ? (Math.abs(tPrice - entry) / entry) * leverage * 100
+        ? computeNetRoiPct(Math.abs(tPrice - entry) / entry, leverage)
         : idx === 0
         ? 10
         : 0;
@@ -369,18 +401,19 @@ export function classifyTodayPortfolioSignal(
         typeof t.leveragedRoiPct === 'number' && Number.isFinite(t.leveragedRoiPct)
           ? t.leveragedRoiPct
           : entry > 0 && tPrice > 0
-          ? (Math.abs(tPrice - entry) / entry) * leverage * 100
+          ? computeNetRoiPct(Math.abs(tPrice - entry) / entry, leverage)
           : idx === 0
           ? 10
           : 0;
       return tRoi >= 10 || idx === 0;
     });
 
-  // Never discard a previously recorded +10% peak ROI on a later SL/BE update:
-  // once locked into 10%+ ROI, a signal permanently remains in WIN_10.
-  const peakRoiPct = validExplicitSlHit
-    ? Math.max(roiPct, mfeRoiPct, storedPeakRoiPct)
-    : Math.max(roiPct, liveRoiPct, mfeRoiPct, storedPeakRoiPct);
+  // Never latch WIN_10 on raw gross storedPeakRoiPct >= 10; use fee-adjusted NET ROI values only.
+  // Explicit server-locked `roi10Hit` / `tp1Hit` flags always preserve WIN_10 permanently.
+  const netPeakRoiPct = validExplicitSlHit
+    ? Math.max(roiPct, mfeRoiPct)
+    : Math.max(roiPct, liveRoiPct, mfeRoiPct);
+  const peakRoiPct = Math.max(netPeakRoiPct, storedPeakRoiPct);
 
   // Only mark live SL breach if BE is NOT active and price actually crossed realStopLoss
   const liveSlBreached =
@@ -390,17 +423,17 @@ export function classifyTodayPortfolioSignal(
     livePrice > 0 &&
     (isLong ? livePrice <= realStopLoss : livePrice >= realStopLoss);
 
-  const reached10Pct = explicitRoi10Locked || tp10Hit || peakRoiPct >= 10;
-  const slHit = !reached10Pct && (validExplicitSlHit || liveSlBreached);
+  const reached10Pct = !isClosedBeOnly && (explicitRoi10Locked || tp10Hit || netPeakRoiPct >= 10);
+  const slHit = !reached10Pct && !isClosedBeOnly && (validExplicitSlHit || liveSlBreached);
 
   if (reached10Pct) {
     const winDisplayRoiPct = isClosedBeTp1
       ? lockedFinalRoi !== null
         ? lockedFinalRoi
-        : Math.max(highestHitTpRoiPct, storedPeakRoiPct, 10)
+        : 0
       : tp10Hit
       ? Math.max(liveRoiPct, highestHitTpRoiPct, 10)
-      : Math.max(liveRoiPct, peakRoiPct);
+      : Math.max(liveRoiPct, netPeakRoiPct);
     const outcomeLabel = isClosedBeTp1
       ? status === 'TP1 SECURED'
         ? 'TP1 SECURED (BE)'
@@ -452,6 +485,24 @@ export function classifyTodayPortfolioSignal(
       highestTpLevel: 0,
       outcomeLabel: slHit ? 'SL HIT (Loss)' : 'CLOSED (Loss)',
       sparklinePath: 'M 0 10 L 18 14 L 36 11 L 56 22 L 80 27',
+      livePrice,
+    };
+  }
+
+  if (isClosedBeOnly) {
+    const beFinalRoi = lockedFinalRoi !== null ? lockedFinalRoi : roiPct;
+    return {
+      bucket: 'PENDING',
+      roiPct: beFinalRoi,
+      displayRoiPct: Number(beFinalRoi.toFixed(1)),
+      peakRoiPct,
+      tp10Hit: false,
+      slHit: false,
+      isClosedLoss: false,
+      isBreakeven: true,
+      highestTpLevel: 0,
+      outcomeLabel: 'CLOSED (BE ✓)',
+      sparklinePath: 'M 0 18 L 20 12 L 42 15 L 62 16 L 80 16',
       livePrice,
     };
   }

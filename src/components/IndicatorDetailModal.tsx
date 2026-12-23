@@ -1095,7 +1095,7 @@ export const IndicatorDetailModal: React.FC<IndicatorDetailModalProps> = ({
                       {previewBacktest.netPnlPct >= 0 ? '+' : ''}
                       {previewBacktest.netPnlPct.toFixed(2)}%
                     </div>
-                    <div className="text-[10px] text-slate-500">Net of 0.08% fees</div>
+                    <div className="text-[10px] text-slate-500">Net of 0.10% fees</div>
                   </div>
                   <div className="p-3 rounded-xl bg-[#0A0F1A] border border-white/[0.07]">
                     <div className="text-[10px] text-slate-400">PROFIT FACTOR</div>

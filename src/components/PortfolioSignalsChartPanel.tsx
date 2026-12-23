@@ -17,7 +17,9 @@ import {
 import { CentralSignalRecord, formatDhakaTimestamp, formatSignalPrice } from '../utils/signalCenterStore';
 import { DiscoveredPair } from '../services/multiExchangeFeed';
 import {
+  computeNetRoiPct,
   partitionTodayPortfolioSignals,
+  ROUND_TRIP_FEE_PCT,
   TodayPortfolioClassification,
 } from '../services/globalPortfolioSync';
 import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
@@ -972,24 +974,31 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
 
             // Evaluate TP1-TP8 and SL / BE Closure Hit States
             const normalizedStatus = String(sig.signalStatus || '').toUpperCase().replace(/[_-]+/g, ' ').trim();
+            const closeReasonUpper = String(sig.closeReason || '').toUpperCase();
+            const isClosedBeOnly =
+              normalizedStatus === 'CLOSED BE' ||
+              normalizedStatus === 'BE SL HIT' ||
+              closeReasonUpper === 'BE_SL_HIT';
             const isClosedBeTp1 =
               normalizedStatus === 'CLOSED BE TP1' || normalizedStatus === 'TP1 SECURED';
             const canonicalInfo = filterStats.classifications[sig.id];
             const slHit =
-              Boolean(canonicalInfo?.slHit) ||
-              normalizedStatus === 'SL HIT' ||
-              normalizedStatus === 'STOPPED';
+              !isClosedBeOnly &&
+              (Boolean(canonicalInfo?.slHit) ||
+                normalizedStatus === 'SL HIT' ||
+                normalizedStatus === 'STOPPED');
             const isClosedNonWin =
               !slHit &&
               !isClosedBeTp1 &&
+              !isClosedBeOnly &&
               Boolean(canonicalInfo?.isClosedLoss);
             const isClosedSignal =
-              isClosedBeTp1 || slHit || isClosedNonWin || normalizedStatus === 'EXPIRED';
+              isClosedBeTp1 || isClosedBeOnly || slHit || isClosedNonWin || normalizedStatus === 'EXPIRED';
 
             const tpList = (sig.tpTargets || []).slice(0, 8).map((tp, idx) => {
               const tpPrice = Number(tp.price);
               const targetRoiPct =
-                entry > 0 ? (Math.abs(tpPrice - entry) / entry) * leverage * 100 : 0;
+                entry > 0 ? computeNetRoiPct(Math.abs(tpPrice - entry) / entry, leverage) : 0;
               const hit =
                 Boolean(tp.hit) ||
                 ((normalizedStatus === 'TP HIT' || isClosedBeTp1 || Boolean(sig.tp1Hit)) && idx === 0) ||
@@ -1005,7 +1014,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               };
             });
 
-            // Exact ROI & PnL Math — freeze strictly to locked finalRoiPct/closedPrice once signal is closed!
+            // Fee-adjusted NET ROI & PnL Math (0.10% round-trip fee) — freeze strictly to locked finalRoiPct once closed!
             const marginUsd =
               sig.sizing?.margin && Number(sig.sizing.margin) > 0 ? Number(sig.sizing.margin) : 50;
             const positionSizeUsd = marginUsd * leverage;
@@ -1025,15 +1034,17 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               ? typeof sig.finalRoiPct === 'number' && Number.isFinite(sig.finalRoiPct)
                 ? sig.finalRoiPct
                 : isClosedBeTp1
-                ? Math.max(10, Number(sig.roiPct ?? 10))
+                ? 0
                 : typeof sig.roiPct === 'number' && Number.isFinite(sig.roiPct)
                 ? sig.roiPct
-                : spotDeltaRatio * leverage * 100
-              : spotDeltaRatio * leverage * 100;
+                : computeNetRoiPct(spotDeltaRatio, leverage)
+              : computeNetRoiPct(spotDeltaRatio, leverage);
             const pnlUsd = (marginUsd * roiPct) / 100;
 
             const slRoiPct =
-              entry > 0 ? -Math.abs(((stopLoss - entry) / entry) * leverage * 100) : 0;
+              entry > 0
+                ? Math.min(0, computeNetRoiPct(-Math.abs(stopLoss - entry) / entry, leverage))
+                : 0;
             const highestTpHit = tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
 
             const entryZoneStart = Math.min(entry, sig.entryStart ?? entry * 0.9985);
@@ -1064,6 +1075,8 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               ? normalizedStatus === 'TP1 SECURED'
                 ? 'TP1 SECURED'
                 : 'CLOSED (BE/TP1)'
+              : isClosedBeOnly
+              ? 'CLOSED (BE)'
               : slHit
               ? 'SL HIT'
               : isClosedNonWin
@@ -1079,7 +1092,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
             const statusBadgeClass =
               slHit || isClosedNonWin
                 ? 'bg-rose-950/70 border-rose-500/50 text-rose-400'
-                : isClosedBeTp1
+                : isClosedBeTp1 || isClosedBeOnly
                 ? 'bg-sky-950/70 border-sky-400/60 text-sky-300'
                 : highestTpHit > 0
                 ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-400'
@@ -1153,7 +1166,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 text-xs font-mono text-emerald-400">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                    <span>Asraful Bot Live Feed</span>
+                    <span>Amtola Crypto Signal Bot(ACSB) Live Feed</span>
                   </div>
 
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#101C33] border border-blue-500/35 text-sky-300 text-xs font-mono font-semibold tabular-nums">
@@ -1412,6 +1425,192 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     </span>
                   </div>
 
+                  {/* Live Horizontal Price Progress Bar (SL → EP → TP1 → TP2) + MAE / MFE */}
+                  {(() => {
+                    const safeLev = Number.isFinite(leverage) && leverage > 0 ? leverage : 1;
+                    const safeMargin = Number.isFinite(marginUsd) && marginUsd > 0 ? marginUsd : 50;
+                    const validEntry = Number.isFinite(entry) && entry > 0 ? entry : livePrice || 1;
+                    const origSlCandidate = Number(sig.originalStopLoss);
+                    const hasValidOrigSl =
+                      Number.isFinite(origSlCandidate) &&
+                      origSlCandidate > 0 &&
+                      (isLong ? origSlCandidate < validEntry : origSlCandidate > validEntry);
+                    const hasValidCurrSl =
+                      Number.isFinite(stopLoss) &&
+                      stopLoss > 0 &&
+                      (isLong ? stopLoss < validEntry : stopLoss > validEntry);
+                    const slAxisPrice = hasValidOrigSl
+                      ? origSlCandidate
+                      : hasValidCurrSl
+                      ? stopLoss
+                      : isLong
+                      ? validEntry * (1 - 0.1 / safeLev)
+                      : validEntry * (1 + 0.1 / safeLev);
+                    const slDisplayPrice = hasValidOrigSl ? origSlCandidate : stopLoss;
+
+                    const tp1Candidate = Number(tpList[0]?.price);
+                    const tp1Price =
+                      Number.isFinite(tp1Candidate) &&
+                      tp1Candidate > 0 &&
+                      (isLong ? tp1Candidate > validEntry : tp1Candidate < validEntry)
+                        ? tp1Candidate
+                        : isLong
+                        ? validEntry * (1 + 0.1 / safeLev + ROUND_TRIP_FEE_PCT / 100)
+                        : Math.max(0.00001, validEntry * (1 - 0.1 / safeLev - ROUND_TRIP_FEE_PCT / 100));
+
+                    const tp2Candidate = Number(tpList[1]?.price);
+                    const tp2Price =
+                      Number.isFinite(tp2Candidate) &&
+                      tp2Candidate > 0 &&
+                      (isLong ? tp2Candidate > tp1Price : tp2Candidate < tp1Price)
+                        ? tp2Candidate
+                        : isLong
+                        ? validEntry * (1 + 0.2 / safeLev + ROUND_TRIP_FEE_PCT / 100)
+                        : Math.max(0.00001, validEntry * (1 - 0.2 / safeLev - ROUND_TRIP_FEE_PCT / 100));
+
+                    const markerPriceRaw = isClosedSignal ? displayPriceForRoi : livePrice;
+                    const markerPrice =
+                      Number.isFinite(markerPriceRaw) && markerPriceRaw > 0
+                        ? markerPriceRaw
+                        : validEntry;
+
+                    const totalSpan = isLong ? tp2Price - slAxisPrice : slAxisPrice - tp2Price;
+                    const toPct = (price: number): number => {
+                      if (!Number.isFinite(totalSpan) || totalSpan <= 0 || !Number.isFinite(price)) {
+                        return 0;
+                      }
+                      const raw = ((isLong ? price - slAxisPrice : slAxisPrice - price) / totalSpan) * 100;
+                      return Math.max(0, Math.min(100, raw));
+                    };
+
+                    const epPct = totalSpan > 0 ? toPct(validEntry) : 33;
+                    const tp1Pct = totalSpan > 0 ? toPct(tp1Price) : 67;
+                    const markerPct = totalSpan > 0 ? toPct(markerPrice) : epPct;
+                    const inProfit = markerPct >= epPct;
+                    const fillLeft = inProfit ? epPct : markerPct;
+                    const fillWidth = Math.abs(markerPct - epPct);
+
+                    // Real MAE / MFE from live + historical high/low extremes since entry
+                    const exitAnchor =
+                      isClosedSignal && Number.isFinite(displayPriceForRoi) && displayPriceForRoi > 0
+                        ? displayPriceForRoi
+                        : markerPrice;
+                    const adversePrice = isLong
+                      ? Math.min(validEntry, lowSinceSignal > 0 ? lowSinceSignal : validEntry, exitAnchor)
+                      : Math.max(validEntry, highSinceSignal > 0 ? highSinceSignal : validEntry, exitAnchor);
+                    const favorablePrice = isLong
+                      ? Math.max(validEntry, highSinceSignal > 0 ? highSinceSignal : validEntry, exitAnchor)
+                      : Math.min(validEntry, lowSinceSignal > 0 ? lowSinceSignal : validEntry, exitAnchor);
+
+                    const rawMaeRatio = isLong
+                      ? (adversePrice - validEntry) / validEntry
+                      : (validEntry - adversePrice) / validEntry;
+                    const computedMaePct = Math.min(
+                      0,
+                      Number.isFinite(rawMaeRatio) ? computeNetRoiPct(rawMaeRatio, safeLev) : 0
+                    );
+                    const maePct = isClosedSignal && roiPct < 0 ? Math.min(computedMaePct, roiPct) : computedMaePct;
+                    const maeUsd = (safeMargin * maePct) / 100;
+
+                    const rawMfeRatio = isLong
+                      ? (favorablePrice - validEntry) / validEntry
+                      : (validEntry - favorablePrice) / validEntry;
+                    const computedMfePct = Math.max(
+                      0,
+                      Number.isFinite(rawMfeRatio) ? computeNetRoiPct(rawMfeRatio, safeLev) : 0
+                    );
+                    const persistedMfeRoi =
+                      typeof sig.maxFavorableExcursionPct === 'number' &&
+                      Number.isFinite(sig.maxFavorableExcursionPct)
+                        ? Math.max(0, computeNetRoiPct(sig.maxFavorableExcursionPct / 100, safeLev))
+                        : 0;
+                    const mfePct = Math.max(
+                      computedMfePct,
+                      persistedMfeRoi,
+                      roiPct > 0 ? roiPct : 0
+                    );
+                    const mfeUsd = (safeMargin * mfePct) / 100;
+
+                    const dotColorClass = slHit
+                      ? 'bg-rose-400 border-rose-200 shadow-[0_0_8px_rgba(244,63,94,0.9)]'
+                      : inProfit
+                      ? 'bg-emerald-400 border-emerald-100 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                      : 'bg-rose-400 border-rose-100 shadow-[0_0_8px_rgba(251,113,133,0.85)]';
+
+                    return (
+                      <div className="pt-2.5 border-t border-slate-800/70 space-y-1.5 font-mono tabular-nums">
+                        {/* Price Labels Above Bar (responsive 4-column strip prevents mobile overlap) */}
+                        <div className="grid grid-cols-4 gap-1 text-[9px] sm:text-[10px] leading-tight">
+                          <div className="text-left min-w-0">
+                            <span className="text-rose-400 font-bold block">SL</span>
+                            <span className="text-rose-300/95 truncate block whitespace-nowrap">
+                              ${formatSignalPrice(slDisplayPrice)}
+                            </span>
+                          </div>
+                          <div className="text-center min-w-0">
+                            <span className="text-sky-400 font-bold block">EP</span>
+                            <span className="text-sky-300/95 truncate block whitespace-nowrap">
+                              ${formatSignalPrice(validEntry)}
+                            </span>
+                          </div>
+                          <div className="text-center min-w-0">
+                            <span className="text-emerald-400 font-bold block">TP1</span>
+                            <span className="text-emerald-300/95 truncate block whitespace-nowrap">
+                              ${formatSignalPrice(tp1Price)}
+                            </span>
+                          </div>
+                          <div className="text-right min-w-0">
+                            <span className="text-emerald-300 font-bold block">TP2</span>
+                            <span className="text-emerald-200/95 truncate block whitespace-nowrap">
+                              ${formatSignalPrice(tp2Price)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Horizontal Progress Track (SL → EP → TP1 → TP2) */}
+                        <div className="relative h-3 flex items-center">
+                          <div className="w-full h-2 rounded-full bg-slate-900 border border-slate-800/90 relative overflow-hidden">
+                            {/* Active Fill from EP toward TP2 (profit) or SL (drawdown) */}
+                            <div
+                              className={`absolute top-0 bottom-0 transition-all duration-300 ${
+                                inProfit
+                                  ? 'bg-gradient-to-r from-emerald-600/85 to-emerald-400'
+                                  : 'bg-gradient-to-l from-rose-600/85 to-rose-400'
+                              }`}
+                              style={{ left: `${fillLeft}%`, width: `${fillWidth}%` }}
+                            />
+                            {/* Subtle structural tick markers */}
+                            <div
+                              className="absolute top-0 bottom-0 w-px bg-sky-300/80"
+                              style={{ left: `${epPct}%` }}
+                            />
+                            <div
+                              className="absolute top-0 bottom-0 w-px bg-emerald-300/65"
+                              style={{ left: `${tp1Pct}%` }}
+                            />
+                          </div>
+
+                          {/* Live / Closed Price Marker Dot */}
+                          <span
+                            className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full border-2 transition-all duration-300 ${dotColorClass}`}
+                            style={{ left: `${markerPct}%` }}
+                            title={`${isClosedSignal ? 'Exit' : 'Live'}: $${formatSignalPrice(markerPrice)}`}
+                          />
+                        </div>
+
+                        {/* MAE / MFE Row */}
+                        <div className="flex items-center justify-between gap-2 text-[10px] sm:text-[11px] pt-0.5">
+                          <span className="text-rose-400/90 font-semibold whitespace-nowrap truncate">
+                            MAE: -{Math.abs(maePct).toFixed(1)}% (-${Math.abs(maeUsd).toFixed(2)})
+                          </span>
+                          <span className="text-emerald-400 font-semibold whitespace-nowrap truncate text-right">
+                            MFE: +{Math.abs(mfePct).toFixed(1)}% (+${Math.abs(mfeUsd).toFixed(2)})
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Quick Signal Summary Strip: Leverage, Entry, TP1 (+10% ROI), Structural SL */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800/60 text-[10px] font-mono tabular-nums">
                     <div>
@@ -1423,7 +1622,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                       <span className="text-white font-bold">${formatSignalPrice(entry)}</span>
                     </div>
                     <div>
-                      <span className="text-emerald-300 block">TP1 (+10% ROI)</span>
+                      <span className="text-emerald-300 block">TP1 (+10% NET)</span>
                       <span className="text-emerald-400 font-bold">${formatSignalPrice(tpList[0]?.price ?? entry)}</span>
                     </div>
                     <div>

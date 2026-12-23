@@ -819,7 +819,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
         <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 font-mono">
             <div className="bg-[#121722] border border-slate-800 p-5 rounded-2xl">
-              <div className="text-[11px] text-slate-400 font-sans">Profit Factor (ROI)</div>
+              <div className="text-[11px] text-slate-400 font-sans">Profit Factor (NET ROI)</div>
               <div className="text-2xl font-black text-emerald-400 mt-1">
                 {insightsData.profitFactor.toFixed(2)}
               </div>
@@ -830,7 +830,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
               <div className={`text-2xl font-black mt-1 ${insightsData.expectancy >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                 {insightsData.expectancy >= 0 ? '+' : ''}{insightsData.expectancy.toFixed(1)}%
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">Average leveraged ROI</div>
+              <div className="text-[11px] text-slate-500 mt-1">Average leveraged NET ROI (0.10% fee)</div>
             </div>
             <div className="bg-[#121722] border border-slate-800 p-5 rounded-2xl">
               <div className="text-[11px] text-slate-400 font-sans">LONG Win Rate</div>

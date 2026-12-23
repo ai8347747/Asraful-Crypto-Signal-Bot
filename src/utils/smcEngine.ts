@@ -74,7 +74,7 @@ export function analyzeSMC(candles: { time: number; open: number; high: number; 
 
   for (let i = 10; i < candles.length; i++) {
     const c = candles[i];
-    const availableSwings = swings.filter(s => s.index < i);
+    const availableSwings = swings.filter(s => s.index + lookback <= i);
     const recentHighs = availableSwings.filter(s => s.type === 'HIGH');
     const recentLows = availableSwings.filter(s => s.type === 'LOW');
 
@@ -236,9 +236,11 @@ export function analyzeSMC(candles: { time: number; open: number; high: number; 
     }
   }
 
-  // Mitigation
+  // Mitigation (FVGs form across startIndex..startIndex+2, so scan starts at startIndex+3)
   for (const zone of zones) {
-    for (let k = zone.startIndex + 1; k < candles.length; k++) {
+    const isFvg = zone.type.includes('fvg');
+    const scanStart = isFvg ? zone.startIndex + 3 : zone.startIndex + 1;
+    for (let k = scanStart; k < candles.length; k++) {
       const c = candles[k];
       if (zone.type.includes('bullish')) {
         if (c.low <= zone.bottom) { zone.mitigated = true; break; }

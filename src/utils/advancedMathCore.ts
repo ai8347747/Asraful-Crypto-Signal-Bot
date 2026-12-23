@@ -260,14 +260,17 @@ export function runMonteCarloSlWickStressTest(params: {
 export function computeBayesianAdaptiveMultiplier(params: {
   indicatorId: string;
   historicalWinRate?: number; // 0 to 1
+  sampleCount?: number;
   volatilityRegimeFactor?: number; // e.g. ATR multiplier
 }): number {
-  const { historicalWinRate = 0.65, volatilityRegimeFactor = 1.0 } = params;
-  // Bayesian update: Prior belief weighted with empirical success rate, damped by volatility regime
-  const alpha = 5; // prior pseudocounts
-  const beta = 3;
-  const posteriorWinRate = (alpha * 0.65 + alpha * historicalWinRate) / (alpha + beta);
-  const adaptiveMultiplier = Math.max(0.6, Math.min(1.8, (posteriorWinRate / 0.65) / Math.max(0.7, volatilityRegimeFactor)));
+  const { historicalWinRate = 0.65, sampleCount = 10, volatilityRegimeFactor = 1.0 } = params;
+  // Proper Beta-Binomial conjugate update: prior mean = 0.65 with prior strength = 8 pseudocounts
+  const priorMean = 0.65;
+  const priorStrength = 8;
+  const n = Math.max(0, Number.isFinite(sampleCount) ? sampleCount : 10);
+  const clampedWr = Math.max(0, Math.min(1, Number.isFinite(historicalWinRate) ? historicalWinRate : priorMean));
+  const posteriorWinRate = (priorStrength * priorMean + n * clampedWr) / (priorStrength + n);
+  const adaptiveMultiplier = Math.max(0.6, Math.min(1.6, (posteriorWinRate / priorMean) / Math.max(0.75, volatilityRegimeFactor)));
   return Number(adaptiveMultiplier.toFixed(2));
 }
 
@@ -361,9 +364,9 @@ export function computeHurstExponentRegimeGate(prices: number[]): HurstRegimeRes
 export function computeLinearRegressionSlopeDivergence(
   prices: number[],
   oscillatorSeries: number[]
-): 'BULLISH' | 'BEARISH' | 'DIVERGENCE_WARNING' {
+): 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'DIVERGENCE_WARNING' {
   const n = Math.min(prices.length, oscillatorSeries.length);
-  if (n < 10) return 'BULLISH';
+  if (n < 10) return 'NEUTRAL';
   const pSub = prices.slice(-10);
   const oSub = oscillatorSeries.slice(-10);
 

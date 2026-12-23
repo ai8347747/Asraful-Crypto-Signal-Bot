@@ -70,10 +70,20 @@ function stdDev(arr, avg) {
 function emaSeries(values, period) {
   const n = values.length;
   if (!n) return [];
-  const k = 2 / (period + 1);
+  const p = Math.max(1, Math.min(period, n));
+  const k = 2 / (p + 1);
   const out = new Array(n);
-  out[0] = values[0];
-  for (let i = 1; i < n; i++) out[i] = values[i] * k + out[i - 1] * (1 - k);
+  let seedSum = 0;
+  for (let i = 0; i < p; i++) {
+    seedSum += values[i];
+    out[i] = seedSum / (i + 1);
+  }
+  let ema = seedSum / p;
+  out[p - 1] = ema;
+  for (let i = p; i < n; i++) {
+    ema = values[i] * k + ema * (1 - k);
+    out[i] = ema;
+  }
   return out;
 }
 
@@ -89,19 +99,30 @@ function atrSeries(candles, period = 14) {
     tr[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
   }
   const out = new Array(n);
-  let cur = tr[0];
-  out[0] = cur;
-  const alpha = 1 / period;
-  for (let i = 1; i < n; i++) {
-    cur = cur * (1 - alpha) + tr[i] * alpha;
-    out[i] = cur;
+  const seedLen = Math.min(period, n);
+  let sum = 0;
+  for (let i = 0; i < seedLen; i++) {
+    sum += tr[i];
+    out[i] = sum / (i + 1);
+  }
+  let atr = sum / seedLen;
+  if (n > period) {
+    // True Wilder RMA seed on bars 1..period
+    let wSum = 0;
+    for (let i = 1; i <= period; i++) wSum += tr[i];
+    atr = wSum / period;
+    out[period] = atr;
+    for (let i = period + 1; i < n; i++) {
+      atr = (atr * (period - 1) + tr[i]) / period;
+      out[i] = atr;
+    }
   }
   return out;
 }
 
 function adxAndDi(candles, period = 14) {
   const n = candles.length;
-  if (n < period + 5) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
+  if (n < period * 2 + 1) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
   let trSmooth = 0;
   let plusSmooth = 0;
   let minusSmooth = 0;
@@ -132,9 +153,12 @@ function adxAndDi(candles, period = 14) {
     const denom = plusDi + minusDi;
     dxList.push({ dx: denom > 0 ? (Math.abs(plusDi - minusDi) / denom) * 100 : 0, plusDi, minusDi });
   }
-  if (!dxList.length) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
-  let adx = dxList[0].dx;
-  for (let i = 1; i < dxList.length; i++) {
+  if (dxList.length < period) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
+  // Proper Wilder seed: SMA of first `period` DX values
+  let adxSum = 0;
+  for (let i = 0; i < period; i++) adxSum += dxList[i].dx;
+  let adx = adxSum / period;
+  for (let i = period; i < dxList.length; i++) {
     adx = (adx * (period - 1) + dxList[i].dx) / period;
   }
   const last = dxList[dxList.length - 1];
@@ -150,13 +174,15 @@ function calcSupertrend(candles, period = 10, multiplier = 3) {
   let dir = 1;
   let prevDir = 1;
 
-  for (let i = 0; i < n; i++) {
+  for (let i = period; i < n; i++) {
     const hl2 = (candles[i].high + candles[i].low) / 2;
     const basicUpper = hl2 + multiplier * atrs[i];
     const basicLower = hl2 - multiplier * atrs[i];
-    if (i === 0) {
+    if (i === period) {
       upperBand = basicUpper;
       lowerBand = basicLower;
+      dir = candles[i].close >= hl2 ? 1 : -1;
+      prevDir = dir;
       continue;
     }
     const prevClose = candles[i - 1].close;
@@ -176,18 +202,21 @@ function calcSupertrend(candles, period = 10, multiplier = 3) {
 
 function calcMfi(candles, period = 14) {
   const n = candles.length;
-  if (n < period + 2) return { mfi: 50, ok: false };
-  let pos = 0;
-  let neg = 0;
-  for (let i = n - period; i < n; i++) {
-    const tp = (candles[i].high + candles[i].low + candles[i].close) / 3;
-    const prevTp = (candles[i - 1].high + candles[i - 1].low + candles[i - 1].close) / 3;
-    const mf = tp * Math.max(0, candles[i].volume);
-    if (tp > prevTp) pos += mf;
-    else if (tp < prevTp) neg += mf;
-  }
-  if (neg === 0) return { mfi: pos > 0 ? 100 : 50, ok: true };
-  return { mfi: 100 - 100 / (1 + pos / neg), ok: true };
+  if (n < period + 2) return { mfi: 50, prevMfi: 50, ok: false };
+  const computeAt = (endExclusive) => {
+    let pos = 0;
+    let neg = 0;
+    for (let i = endExclusive - period; i < endExclusive; i++) {
+      const tp = (candles[i].high + candles[i].low + candles[i].close) / 3;
+      const prevTp = (candles[i - 1].high + candles[i - 1].low + candles[i - 1].close) / 3;
+      const mf = tp * Math.max(0, candles[i].volume);
+      if (tp > prevTp) pos += mf;
+      else if (tp < prevTp) neg += mf;
+    }
+    if (neg === 0) return pos > 0 ? 100 : 50;
+    return 100 - 100 / (1 + pos / neg);
+  };
+  return { mfi: computeAt(n), prevMfi: computeAt(n - 1), ok: true };
 }
 
 function calcKer(closes, period = 14) {
@@ -199,18 +228,28 @@ function calcKer(closes, period = 14) {
   return vol > 0 ? change / vol : 0;
 }
 
-function calcRsi14(closes) {
+/**
+ * Exact Wilder's Smoothed RSI (14) — matches TradingView/Binance.
+ */
+function calcRsi14(closes, period = 14) {
   const n = closes.length;
-  if (n < 16) return 50;
-  let gains = 0;
-  let losses = 0;
-  for (let i = n - 14; i < n; i++) {
+  if (n <= period + 1) return 50;
+  let gainSum = 0;
+  let lossSum = 0;
+  for (let i = 1; i <= period; i++) {
     const d = closes[i] - closes[i - 1];
-    if (d > 0) gains += d;
-    else losses -= d;
+    if (d > 0) gainSum += d;
+    else if (d < 0) lossSum -= d;
   }
-  if (losses === 0) return gains > 0 ? 100 : 50;
-  return 100 - 100 / (1 + gains / losses);
+  let avgGain = gainSum / period;
+  let avgLoss = lossSum / period;
+  for (let i = period + 1; i < n; i++) {
+    const d = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + (d > 0 ? d : 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + (d < 0 ? -d : 0)) / period;
+  }
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
 }
 
 function calcZScore(closes, period = 20) {
@@ -236,9 +275,15 @@ function findRecentSwings(candles, lookback = 36) {
       lows.push({ idx: i, price: l });
     }
   }
-  const hiMax = slice.reduce((m, c) => Math.max(m, c.high), -Infinity);
-  const loMin = slice.reduce((m, c) => Math.min(m, c.low), Infinity);
-  return { highs, lows, hiMax, loMin, len: slice.length };
+  let hiMax = -Infinity;
+  let loMin = Infinity;
+  let hiIdx = 0;
+  let loIdx = 0;
+  for (let i = 0; i < slice.length; i++) {
+    if (slice[i].high > hiMax) { hiMax = slice[i].high; hiIdx = i; }
+    if (slice[i].low < loMin) { loMin = slice[i].low; loIdx = i; }
+  }
+  return { highs, lows, hiMax, loMin, hiIdx, loIdx, len: slice.length };
 }
 
 /**
@@ -412,19 +457,24 @@ export function evaluateUnified20Confluence(input) {
       }
 
       case 'ai_liq_cascade': {
-        // Proximity to major recent liquidity pools + volume expansion
+        // Real liquidity sweep & reclaim aligned with EMA20 (never blindly catches falling knives)
+        const priorSlice = candles.slice(-Math.min(25, n), -1);
+        const pLow = priorSlice.length ? priorSlice.reduce((m, c) => Math.min(m, c.low), Infinity) : swings.loMin;
+        const pHigh = priorSlice.length ? priorSlice.reduce((m, c) => Math.max(m, c.high), -Infinity) : swings.hiMax;
+        const bullSweep = Boolean(last && last.low < pLow && last.close > pLow && last.close > last.open && volRatio >= 1.1 && lastClose >= ema20[n - 1] * 0.996);
+        const bearSweep = Boolean(last && last.high > pHigh && last.close < pHigh && last.close < last.open && volRatio >= 1.1 && lastClose <= ema20[n - 1] * 1.004);
         const distHigh = swings.hiMax > 0 ? (swings.hiMax - lastClose) / lastClose : 1;
         const distLow = swings.loMin > 0 ? (lastClose - swings.loMin) / lastClose : 1;
-        if (distLow < 0.012 && last && last.close > last.open && volRatio >= 1.05) {
-          indicators.push(makeResult(def, 'LONG', clamp(0.45 + (volRatio - 1) * 0.35, 0.45, 0.95), true, 'Sell-side liquidity reclaim', { effectiveWeight: effWeight }));
-        } else if (distHigh < 0.012 && last && last.close < last.open && volRatio >= 1.05) {
-          indicators.push(makeResult(def, 'SHORT', clamp(0.45 + (volRatio - 1) * 0.35, 0.45, 0.95), true, 'Buy-side liquidity rejection', { effectiveWeight: effWeight }));
-        } else if (distHigh > distLow * 1.6 && last && last.close > ema20[n - 1]) {
-          indicators.push(makeResult(def, 'LONG', 0.45, true, 'Open upside liquidity magnet', { effectiveWeight: effWeight }));
-        } else if (distLow > distHigh * 1.6 && last && last.close < ema20[n - 1]) {
-          indicators.push(makeResult(def, 'SHORT', 0.45, true, 'Open downside liquidity magnet', { effectiveWeight: effWeight }));
+        if (bullSweep) {
+          indicators.push(makeResult(def, 'LONG', clamp(0.6 + (volRatio - 1) * 0.25, 0.6, 0.95), true, 'Sell-side sweep & EMA20 reclaim', { effectiveWeight: effWeight }));
+        } else if (bearSweep) {
+          indicators.push(makeResult(def, 'SHORT', clamp(0.6 + (volRatio - 1) * 0.25, 0.6, 0.95), true, 'Buy-side sweep & EMA20 rejection', { effectiveWeight: effWeight }));
+        } else if (distHigh > Math.max(0.015, distLow * 1.6) && last && last.close > ema20[n - 1] && ema20[n - 1] > ema50[n - 1]) {
+          indicators.push(makeResult(def, 'LONG', 0.5, true, 'Open upside liquidity runway', { effectiveWeight: effWeight }));
+        } else if (distLow > Math.max(0.015, distHigh * 1.6) && last && last.close < ema20[n - 1] && ema20[n - 1] < ema50[n - 1]) {
+          indicators.push(makeResult(def, 'SHORT', 0.5, true, 'Open downside liquidity runway', { effectiveWeight: effWeight }));
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Balanced liquidity distance', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Balanced liquidity / no confirmed sweep', { effectiveWeight: effWeight }));
         }
         break;
       }
@@ -458,7 +508,7 @@ export function evaluateUnified20Confluence(input) {
       }
 
       case 'ai_gex_max_pain': {
-        // Value-area POC proxy using typical-price volume-weighted mean over last 40 bars
+        // Value-area POC acceptance & reclaim proxy using 40-bar volume-weighted mean
         const slice = candles.slice(-Math.min(40, n));
         let pv = 0;
         let vSum = 0;
@@ -470,12 +520,16 @@ export function evaluateUnified20Confluence(input) {
         }
         const poc = vSum > 0 ? pv / vSum : lastClose;
         const distPct = poc > 0 ? ((lastClose - poc) / poc) * 100 : 0;
-        if (distPct < -0.5 && last && last.close > last.open) {
-          indicators.push(makeResult(def, 'LONG', clamp(Math.abs(distPct) / 3, 0.35, 0.85), true, `Discount to value area (${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
-        } else if (distPct > 0.5 && last && last.close < last.open) {
-          indicators.push(makeResult(def, 'SHORT', clamp(Math.abs(distPct) / 3, 0.35, 0.85), true, `Premium to value area (+${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
+        if (distPct >= 0.1 && distPct <= 2.2 && last && last.close > last.open && ema20[n - 1] >= ema50[n - 1]) {
+          indicators.push(makeResult(def, 'LONG', clamp(0.45 + distPct / 4, 0.45, 0.85), true, `Accepted above value-area POC (+${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
+        } else if (distPct <= -0.1 && distPct >= -2.2 && last && last.close < last.open && ema20[n - 1] <= ema50[n - 1]) {
+          indicators.push(makeResult(def, 'SHORT', clamp(0.45 + Math.abs(distPct) / 4, 0.45, 0.85), true, `Accepted below value-area POC (${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
+        } else if (distPct < -0.5 && last && last.close > last.open && last.close >= ema20[n - 1]) {
+          indicators.push(makeResult(def, 'LONG', clamp(Math.abs(distPct) / 3, 0.35, 0.8), true, `Discount reclaim toward POC (${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
+        } else if (distPct > 0.5 && last && last.close < last.open && last.close <= ema20[n - 1]) {
+          indicators.push(makeResult(def, 'SHORT', clamp(Math.abs(distPct) / 3, 0.35, 0.8), true, `Premium rejection toward POC (+${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, `Near value area (${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, `At/extended from value area (${distPct.toFixed(2)}%)`, { effectiveWeight: effWeight }));
         }
         break;
       }
@@ -559,38 +613,71 @@ export function evaluateUnified20Confluence(input) {
       }
 
       case 'check_fvg_breaker': {
-        let bullFvg = false;
-        let bearFvg = false;
-        for (let i = Math.max(2, n - 12); i < n; i++) {
-          if (candles[i].low > candles[i - 2].high) bullFvg = true;
-          if (candles[i].high < candles[i - 2].low) bearFvg = true;
+        // Strictly check UNMITIGATED FVGs formed in last 20 bars and prefer the most recent active zone
+        let bullIdx = -1;
+        let bearIdx = -1;
+        const start = Math.max(2, n - 20);
+        for (let i = n - 1; i >= start; i--) {
+          if (bullIdx === -1 && candles[i].low > candles[i - 2].high * 1.0005) {
+            let filled = false;
+            for (let k = i + 1; k < n; k++) {
+              if (candles[k].low <= candles[i - 2].high) { filled = true; break; }
+            }
+            if (!filled) bullIdx = i;
+          }
+          if (bearIdx === -1 && candles[i].high < candles[i - 2].low * 0.9995) {
+            let filled = false;
+            for (let k = i + 1; k < n; k++) {
+              if (candles[k].high >= candles[i - 2].low) { filled = true; break; }
+            }
+            if (!filled) bearIdx = i;
+          }
+          if (bullIdx !== -1 && bearIdx !== -1) break;
         }
-        if (bullFvg && !bearFvg && lastClose >= ema20[n - 1] * 0.996) {
-          indicators.push(makeResult(def, 'LONG', 0.8, true, 'Recent bullish FVG support', { effectiveWeight: effWeight }));
-        } else if (bearFvg && !bullFvg && lastClose <= ema20[n - 1] * 1.004) {
-          indicators.push(makeResult(def, 'SHORT', 0.8, true, 'Recent bearish FVG resistance', { effectiveWeight: effWeight }));
-        } else if (bullFvg && bearFvg) {
-          const v = lastClose > ema20[n - 1] ? 'LONG' : 'SHORT';
-          indicators.push(makeResult(def, v, 0.4, true, 'Competing FVGs — bias by EMA20', { effectiveWeight: effWeight }));
+        const activeBullFvg = bullIdx !== -1;
+        const activeBearFvg = bearIdx !== -1;
+        const trendUp = ema20[n - 1] >= ema50[n - 1];
+        const trendDown = ema20[n - 1] <= ema50[n - 1];
+        if (activeBullFvg && !activeBearFvg && trendUp && lastClose >= ema20[n - 1]) {
+          indicators.push(makeResult(def, 'LONG', 0.82, true, 'Trend-aligned unmitigated bullish FVG support', { effectiveWeight: effWeight }));
+        } else if (activeBearFvg && !activeBullFvg && trendDown && lastClose <= ema20[n - 1]) {
+          indicators.push(makeResult(def, 'SHORT', 0.82, true, 'Trend-aligned unmitigated bearish FVG resistance', { effectiveWeight: effWeight }));
+        } else if (activeBullFvg && activeBearFvg) {
+          if (bullIdx > bearIdx && trendUp && lastClose >= ema20[n - 1]) {
+            indicators.push(makeResult(def, 'LONG', 0.62, true, 'More recent trend-aligned bullish FVG', { effectiveWeight: effWeight }));
+          } else if (bearIdx > bullIdx && trendDown && lastClose <= ema20[n - 1]) {
+            indicators.push(makeResult(def, 'SHORT', 0.62, true, 'More recent trend-aligned bearish FVG', { effectiveWeight: effWeight }));
+          } else {
+            indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Conflicting / counter-trend FVGs — neutral', { effectiveWeight: effWeight }));
+          }
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'No active FVG in last 12 bars', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'No trend-aligned unmitigated FVG', { effectiveWeight: effWeight }));
         }
         break;
       }
 
       case 'check_fib_golden_pocket': {
+        // Impulse-direction-aware 0.382–0.65 trend-pullback Fib zone with candle confirmation
         const range = swings.hiMax - swings.loMin;
         if (range <= 0) {
           indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Zero swing range', { effectiveWeight: effWeight }));
           break;
         }
-        const pos = (lastClose - swings.loMin) / range; // 0 = low, 1 = high
-        if (pos >= 0.30 && pos <= 0.45 && last && last.close >= last.open) {
-          indicators.push(makeResult(def, 'LONG', 0.78, true, `Bullish Fib golden pocket (retrace ${(1 - pos).toFixed(2)})`, { effectiveWeight: effWeight }));
-        } else if (pos >= 0.55 && pos <= 0.70 && last && last.close <= last.open) {
-          indicators.push(makeResult(def, 'SHORT', 0.78, true, `Bearish Fib golden pocket (retrace ${pos.toFixed(2)})`, { effectiveWeight: effWeight }));
+        const impulseUp = swings.loIdx < swings.hiIdx;
+        if (impulseUp) {
+          const retrace = (swings.hiMax - lastClose) / range;
+          if (retrace >= 0.382 && retrace <= 0.68 && last && last.close >= last.open && lastClose >= ema50[n - 1] * 0.996) {
+            indicators.push(makeResult(def, 'LONG', retrace >= 0.5 ? 0.82 : 0.62, true, `Bullish Fib pullback bounce (${(retrace * 100).toFixed(0)}%)`, { effectiveWeight: effWeight }));
+          } else {
+            indicators.push(makeResult(def, 'NEUTRAL', 0, true, `Outside bull Fib zone (${(retrace * 100).toFixed(0)}%)`, { effectiveWeight: effWeight }));
+          }
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, `Outside golden pocket (${(pos * 100).toFixed(0)}% of range)`, { effectiveWeight: effWeight }));
+          const retrace = (lastClose - swings.loMin) / range;
+          if (retrace >= 0.382 && retrace <= 0.68 && last && last.close <= last.open && lastClose <= ema50[n - 1] * 1.004) {
+            indicators.push(makeResult(def, 'SHORT', retrace >= 0.5 ? 0.82 : 0.62, true, `Bearish Fib pullback reject (${(retrace * 100).toFixed(0)}%)`, { effectiveWeight: effWeight }));
+          } else {
+            indicators.push(makeResult(def, 'NEUTRAL', 0, true, `Outside bear Fib zone (${(retrace * 100).toFixed(0)}%)`, { effectiveWeight: effWeight }));
+          }
         }
         break;
       }
@@ -600,17 +687,19 @@ export function evaluateUnified20Confluence(input) {
           indicators.push(makeResult(def, 'NEUTRAL', 0, false, 'Insufficient bars', { effectiveWeight: effWeight }));
           break;
         }
-        const priorSlice = candles.slice(-Math.min(35, n), -2);
+        const priorSlice = candles.slice(-Math.min(25, n), -2);
         const priorLow = priorSlice.reduce((m, c) => Math.min(m, c.low), Infinity);
         const priorHigh = priorSlice.reduce((m, c) => Math.max(m, c.high), -Infinity);
-        const spring = (last.low < priorLow && last.close > priorLow) || (prev.low < priorLow && last.close > priorLow);
-        const utad = (last.high > priorHigh && last.close < priorHigh) || (prev.high > priorHigh && last.close < priorHigh);
-        if (spring && !utad) {
+        const spring = ((last.low < priorLow && last.close > priorLow) || (prev.low < priorLow && last.close > priorLow)) && last.close > last.open;
+        const utad = ((last.high > priorHigh && last.close < priorHigh) || (prev.high > priorHigh && last.close < priorHigh)) && last.close < last.open;
+        const strongBear = regime === 'TRENDING' && regimeInfo.adx >= 25 && ema20[n - 1] < ema50[n - 1];
+        const strongBull = regime === 'TRENDING' && regimeInfo.adx >= 25 && ema20[n - 1] > ema50[n - 1];
+        if (spring && !utad && !strongBear) {
           indicators.push(makeResult(def, 'LONG', 0.88, true, 'Wyckoff Spring sweep & reclaim', { effectiveWeight: effWeight }));
-        } else if (utad && !spring) {
+        } else if (utad && !spring && !strongBull) {
           indicators.push(makeResult(def, 'SHORT', 0.88, true, 'Wyckoff UTAD sweep & rejection', { effectiveWeight: effWeight }));
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'No Spring/UTAD trigger', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'No aligned Spring/UTAD trigger', { effectiveWeight: effWeight }));
         }
         break;
       }
@@ -623,12 +712,15 @@ export function evaluateUnified20Confluence(input) {
         const z = zInfo.z;
         const extremeLong = z >= gatesCfg.zscoreExtremeAbs;
         const extremeShort = z <= -gatesCfg.zscoreExtremeAbs;
+        // Regime-aware role: in TRENDING markets, moderate Z (+0.9..+2.0) is healthy momentum — do NOT counter-vote trend!
         let v = 'NEUTRAL';
         let str = 0;
-        if (z <= -0.9 && !extremeShort) { v = 'LONG'; str = clamp(Math.abs(z) / 2.2, 0.35, 0.85); }
-        else if (z >= 0.9 && !extremeLong) { v = 'SHORT'; str = clamp(Math.abs(z) / 2.2, 0.35, 0.85); }
+        if (regime === 'RANGING') {
+          if (z <= -1.0 && !extremeShort) { v = 'LONG'; str = clamp(Math.abs(z) / 2.2, 0.35, 0.85); }
+          else if (z >= 1.0 && !extremeLong) { v = 'SHORT'; str = clamp(Math.abs(z) / 2.2, 0.35, 0.85); }
+        }
         indicators.push(
-          makeResult(def, v, str, true, `Z-Score(20)=${z.toFixed(2)}${extremeLong ? ' [anti-chase LONG]' : extremeShort ? ' [anti-chase SHORT]' : ''}`, {
+          makeResult(def, v, str, true, `Z-Score(20)=${z.toFixed(2)} [${regime}]${extremeLong ? ' [anti-chase LONG]' : extremeShort ? ' [anti-chase SHORT]' : ''}`, {
             effectiveWeight: effWeight,
             hardGateBlocked: extremeLong || extremeShort,
             blockDirection: extremeLong ? 'LONG' : extremeShort ? 'SHORT' : null,
@@ -638,19 +730,33 @@ export function evaluateUnified20Confluence(input) {
       }
 
       case 'ttm_squeeze': {
-        const bbSlice = closes.slice(-20);
-        const bbMean = mean(bbSlice);
-        const bbSd = stdDev(bbSlice, bbMean);
-        const bbWidth = bbSd * 4;
-        const kcWidth = atr14 * 3.0;
-        const squeezing = bbWidth <= kcWidth && kcWidth > 0;
-        const mom = n >= 13 ? lastClose - closes[n - 13] : 0;
-        if (mom > 0 && (squeezing || volRatio >= 1.1)) {
-          indicators.push(makeResult(def, 'LONG', squeezing ? 0.85 : 0.55, true, squeezing ? 'Squeeze fired/coiled bullish' : 'Bullish momentum', { effectiveWeight: effWeight }));
-        } else if (mom < 0 && (squeezing || volRatio >= 1.1)) {
-          indicators.push(makeResult(def, 'SHORT', squeezing ? 0.85 : 0.55, true, squeezing ? 'Squeeze fired/coiled bearish' : 'Bearish momentum', { effectiveWeight: effWeight }));
+        // True TTM Squeeze: BB(20,2) vs KC(EMA20, 1.5*Wilder ATR20) with release check
+        const atr20Arr = atrSeries(candles, 20);
+        const isSqueezedAt = (endIdx) => {
+          if (endIdx < 20) return false;
+          const bbS = closes.slice(endIdx - 19, endIdx + 1);
+          const m = mean(bbS);
+          const sd = stdDev(bbS, m);
+          const atrVal = atr20Arr[endIdx] || atr14;
+          return sd * 4.0 < atrVal * 3.0 && atrVal > 0;
+        };
+        const sqzNow = isSqueezedAt(n - 1);
+        const sqzFired = !sqzNow && (isSqueezedAt(n - 2) || isSqueezedAt(n - 3) || isSqueezedAt(n - 4));
+        const momNow = n >= 13 ? lastClose - closes[n - 13] : 0;
+        const momPrev = n >= 14 ? closes[n - 2] - closes[n - 14] : momNow;
+        const momRising = momNow > momPrev;
+        if (sqzNow) {
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Squeeze coiled (awaiting breakout release)', { effectiveWeight: effWeight }));
+        } else if (sqzFired && momNow > 0 && momRising) {
+          indicators.push(makeResult(def, 'LONG', 0.9, true, 'TTM Squeeze fired bullish', { effectiveWeight: effWeight }));
+        } else if (sqzFired && momNow < 0 && !momRising) {
+          indicators.push(makeResult(def, 'SHORT', 0.9, true, 'TTM Squeeze fired bearish', { effectiveWeight: effWeight }));
+        } else if (momNow > 0 && momRising && volRatio >= 1.05) {
+          indicators.push(makeResult(def, 'LONG', 0.55, true, 'Expanding bullish momentum', { effectiveWeight: effWeight }));
+        } else if (momNow < 0 && !momRising && volRatio >= 1.05) {
+          indicators.push(makeResult(def, 'SHORT', 0.55, true, 'Expanding bearish momentum', { effectiveWeight: effWeight }));
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'No active squeeze momentum', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'No active squeeze expansion', { effectiveWeight: effWeight }));
         }
         break;
       }
@@ -661,14 +767,16 @@ export function evaluateUnified20Confluence(input) {
           break;
         }
         const mfi = mfiInfo.mfi;
-        if (mfi >= 53 && mfi <= 78) {
+        const mfiRising = mfi >= mfiInfo.prevMfi;
+        // Require turn confirmation at extremes — never blindly fade strong momentum breakouts
+        if (mfi >= 53 && mfi <= 78 && (mfiRising || mfi >= 60)) {
           indicators.push(makeResult(def, 'LONG', clamp((mfi - 50) / 25, 0.35, 0.85), true, `MFI inflow (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
-        } else if (mfi <= 47 && mfi >= 22) {
+        } else if (mfi <= 47 && mfi >= 22 && (!mfiRising || mfi <= 40)) {
           indicators.push(makeResult(def, 'SHORT', clamp((50 - mfi) / 25, 0.35, 0.85), true, `MFI outflow (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
-        } else if (mfi < 22) {
-          indicators.push(makeResult(def, 'LONG', 0.7, true, `MFI oversold rebound (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
-        } else if (mfi > 78) {
-          indicators.push(makeResult(def, 'SHORT', 0.7, true, `MFI overbought pullback (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
+        } else if (mfi < 22 && mfiRising && last && last.close > last.open) {
+          indicators.push(makeResult(def, 'LONG', 0.65, true, `MFI oversold turn up (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
+        } else if (mfi > 78 && !mfiRising && last && last.close < last.open) {
+          indicators.push(makeResult(def, 'SHORT', 0.65, true, `MFI overbought turn down (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
         } else {
           indicators.push(makeResult(def, 'NEUTRAL', 0, true, `MFI neutral (${mfi.toFixed(1)})`, { effectiveWeight: effWeight }));
         }
@@ -681,7 +789,7 @@ export function evaluateUnified20Confluence(input) {
           break;
         }
         indicators.push(
-          makeResult(def, stInfo.dir, stInfo.flip ? 0.95 : 0.75, true, `Supertrend ${stInfo.dir}${stInfo.flip ? ' (FRESH FLIP)' : ''}`, {
+          makeResult(def, stInfo.dir, stInfo.flip ? 0.95 : 0.78, true, `Supertrend ${stInfo.dir}${stInfo.flip ? ' (FRESH FLIP)' : ''}`, {
             effectiveWeight: effWeight,
           })
         );
@@ -708,18 +816,19 @@ export function evaluateUnified20Confluence(input) {
       }
 
       case 'smc_structure': {
+        // Use latest CONFIRMED swing high/low for BOS (not stale second-to-last swing)
         const lastHigh = swings.highs.length ? swings.highs[swings.highs.length - 1].price : swings.hiMax;
         const lastLow = swings.lows.length ? swings.lows[swings.lows.length - 1].price : swings.loMin;
         const prevHigh = swings.highs.length >= 2 ? swings.highs[swings.highs.length - 2].price : lastHigh;
         const prevLow = swings.lows.length >= 2 ? swings.lows[swings.lows.length - 2].price : lastLow;
-        const bosBull = lastClose > prevHigh && lastClose > ema20[n - 1];
-        const bosBear = lastClose < prevLow && lastClose < ema20[n - 1];
-        const hhhl = lastHigh > prevHigh && lastLow >= prevLow * 0.998;
-        const lllh = lastLow < prevLow && lastHigh <= prevHigh * 1.002;
+        const bosBull = lastClose > lastHigh && last && last.close > last.open && lastClose > ema20[n - 1];
+        const bosBear = lastClose < lastLow && last && last.close < last.open && lastClose < ema20[n - 1];
+        const hhhl = lastHigh > prevHigh && lastLow >= prevLow * 0.998 && lastClose >= ema20[n - 1];
+        const lllh = lastLow < prevLow && lastHigh <= prevHigh * 1.002 && lastClose <= ema20[n - 1];
         if (bosBull || hhhl) {
-          indicators.push(makeResult(def, 'LONG', bosBull ? 0.9 : 0.65, true, bosBull ? 'Bullish BOS' : 'Bullish HH/HL structure', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'LONG', bosBull ? 0.92 : 0.65, true, bosBull ? 'Bullish BOS close' : 'Bullish HH/HL structure', { effectiveWeight: effWeight }));
         } else if (bosBear || lllh) {
-          indicators.push(makeResult(def, 'SHORT', bosBear ? 0.9 : 0.65, true, bosBear ? 'Bearish BOS' : 'Bearish LL/LH structure', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'SHORT', bosBear ? 0.92 : 0.65, true, bosBear ? 'Bearish BOS close' : 'Bearish LL/LH structure', { effectiveWeight: effWeight }));
         } else {
           indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Ranging market structure', { effectiveWeight: effWeight }));
         }
@@ -727,7 +836,7 @@ export function evaluateUnified20Confluence(input) {
       }
 
       case 'ai_gaf_matrix': {
-        // Gramian-inspired normalized angular return symmetry across last 12 bars
+        // Gramian-inspired directional symmetry — rewards steady trend continuation, NOT parabolic 10/12 climax chasing
         const retSlice = [];
         for (let i = Math.max(1, n - 12); i < n; i++) {
           retSlice.push(closes[i - 1] > 0 ? (closes[i] - closes[i - 1]) / closes[i - 1] : 0);
@@ -735,12 +844,14 @@ export function evaluateUnified20Confluence(input) {
         const avgR = mean(retSlice);
         const posCount = retSlice.filter((r) => r > 0).length;
         const negCount = retSlice.filter((r) => r < 0).length;
-        if (avgR > 0.0008 && posCount >= 7) {
-          indicators.push(makeResult(def, 'LONG', clamp(posCount / 12, 0.4, 0.85), true, `Bullish pattern symmetry (${posCount}/12 up)`, { effectiveWeight: effWeight }));
-        } else if (avgR < -0.0008 && negCount >= 7) {
-          indicators.push(makeResult(def, 'SHORT', clamp(negCount / 12, 0.4, 0.85), true, `Bearish pattern symmetry (${negCount}/12 down)`, { effectiveWeight: effWeight }));
+        const notClimaxUp = posCount <= 9 && avgR <= 0.008;
+        const notClimaxDn = negCount <= 9 && avgR >= -0.008;
+        if (avgR > 0.0005 && posCount >= 6 && notClimaxUp && lastClose >= ema20[n - 1]) {
+          indicators.push(makeResult(def, 'LONG', clamp(posCount / 11, 0.4, 0.82), true, `Steady bullish symmetry (${posCount}/12 up)`, { effectiveWeight: effWeight }));
+        } else if (avgR < -0.0005 && negCount >= 6 && notClimaxDn && lastClose <= ema20[n - 1]) {
+          indicators.push(makeResult(def, 'SHORT', clamp(negCount / 11, 0.4, 0.82), true, `Steady bearish symmetry (${negCount}/12 down)`, { effectiveWeight: effWeight }));
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, true, 'Mixed candle pattern matrix', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, true, posCount > 9 || negCount > 9 ? 'Climax streak — avoid chasing' : 'Mixed candle pattern matrix', { effectiveWeight: effWeight }));
         }
         break;
       }
@@ -762,6 +873,14 @@ export function evaluateUnified20Confluence(input) {
   }
 
   // Correlation-deduplicated cluster aggregation
+  // Sparse event indicators must not dilute clean trend breakouts when neutral
+  const EVENT_INDICATOR_IDS = new Set([
+    'check_wyckoff',
+    'check_fib_golden_pocket',
+    'check_fvg_breaker',
+    'ai_liq_cascade',
+    'ai_gex_max_pain',
+  ]);
   const clusterCaps = TOP_20_CONFIG.clusterCaps;
   const clusterLongRaw = {};
   const clusterShortRaw = {};
@@ -771,6 +890,8 @@ export function evaluateUnified20Confluence(input) {
     if (!ind.dataQualityOk || ind.effectiveWeight <= 0) continue;
     // Safety gates block unsafe setups when triggered; when clean & neutral they must not dilute evidence score
     if (ind.role === 'GATE' && ind.vote === 'NEUTRAL') continue;
+    // Rare event triggers only contribute when firing; neutral absence does not penalize trend breakouts
+    if (EVENT_INDICATOR_IDS.has(ind.id) && ind.vote === 'NEUTRAL') continue;
     const cl = ind.cluster;
     clusterMaxPossible[cl] = (clusterMaxPossible[cl] || 0) + ind.effectiveWeight;
     if (ind.vote === 'LONG') clusterLongRaw[cl] = (clusterLongRaw[cl] || 0) + ind.effectiveWeight * ind.strength;
@@ -803,7 +924,7 @@ export function evaluateUnified20Confluence(input) {
     };
   }
 
-  // Normalize to 0–100 + modest HTF & Volume confirmation bonuses
+  // Normalize to 0–100 + modest HTF, Volume, and Pullback-to-EMA20 continuation bonuses
   let longScore = totalCapWeight > 0 ? (longWeightedSum / totalCapWeight) * 100 : 0;
   let shortScore = totalCapWeight > 0 ? (shortWeightedSum / totalCapWeight) * 100 : 0;
 
@@ -812,6 +933,18 @@ export function evaluateUnified20Confluence(input) {
   if (volRatio >= 1.15 && last) {
     if (last.close > last.open) longScore = clamp(longScore + 4, 0, 100);
     else if (last.close < last.open) shortScore = clamp(shortScore + 4, 0, 100);
+  }
+
+  const ema20Now = ema20[n - 1] || lastClose;
+  const ema50Now = ema50[n - 1] || lastClose;
+  const ema20StretchPct = ema20Now > 0 ? (Math.abs(lastClose - ema20Now) / ema20Now) * 100 : 0;
+  const cleanPullbackZone = ema20StretchPct >= 0.15 && ema20StretchPct <= 0.85 && volRatio >= 1.0 && last;
+  if (cleanPullbackZone) {
+    if (ema20Now > ema50Now && lastClose >= ema20Now && last.close > last.open && (htfBias === 'LONG' || htfBias === 'NEUTRAL')) {
+      longScore = clamp(longScore + 5, 0, 100);
+    } else if (ema20Now < ema50Now && lastClose <= ema20Now && last.close < last.open && (htfBias === 'SHORT' || htfBias === 'NEUTRAL')) {
+      shortScore = clamp(shortScore + 5, 0, 100);
+    }
   }
 
   const dataQualityCount = indicators.filter((i) => i.dataQualityOk).length;
@@ -825,6 +958,9 @@ export function evaluateUnified20Confluence(input) {
   const direction = longScore >= shortScore ? 'LONG' : 'SHORT';
   const activeScore = direction === 'LONG' ? longScore : shortScore;
   const opposingScore = direction === 'LONG' ? shortScore : longScore;
+  const activeDirectionalCount = indicators.filter(
+    (i) => i.dataQualityOk && i.effectiveWeight > 0 && i.vote === direction
+  ).length;
   const activeHardBlocks = direction === 'LONG' ? hardBlocksLong : hardBlocksShort;
   const regimeMinScores = TOP_20_CONFIG.scoring.minConfluenceByRegime || {};
   const explicitMinScore =
@@ -840,13 +976,12 @@ export function evaluateUnified20Confluence(input) {
   const dataQualityOk = dataQualityCount >= TOP_20_CONFIG.scoring.minDataQualityIndicators;
 
   const rsi14Now = calcRsi14(closes);
-  const ema20Now = ema20[n - 1] || lastClose;
-  const ema50Now = ema50[n - 1] || lastClose;
-  const ema20StretchPct = ema20Now > 0 ? (Math.abs(lastClose - ema20Now) / ema20Now) * 100 : 0;
 
+  const minDirCount = TOP_20_CONFIG.entryTiming?.minActiveDirectionalCount ?? 4;
   const rejectionReasons = [];
   if (!dataQualityOk) rejectionReasons.push(`data_quality(${dataQualityCount}/${TOP_20_CONFIG.scoring.minDataQualityIndicators})`);
   if (activeHardBlocks.length > 0) rejectionReasons.push(...activeHardBlocks);
+  if (activeDirectionalCount < minDirCount) rejectionReasons.push(`weak_directional_evidence(${activeDirectionalCount}/${minDirCount})`);
   if (activeScore < minScore) rejectionReasons.push(`score_below_min(${activeScore.toFixed(1)}<${minScore})`);
   if (activeScore - opposingScore < minLead) rejectionReasons.push(`weak_directional_lead(${(activeScore - opposingScore).toFixed(1)}<${minLead})`);
 
@@ -854,6 +989,21 @@ export function evaluateUnified20Confluence(input) {
   const timingCfg = TOP_20_CONFIG.entryTiming;
   if (timingCfg && input?.policyConfig?.disableEntryTiming !== true && last) {
     const isLong = direction === 'LONG';
+    if (timingCfg.blockRangingChop && regime === 'RANGING') {
+      rejectionReasons.push(`ranging_chop_blocked(ADX=${regimeInfo.adx.toFixed(1)})`);
+    }
+    if (timingCfg.requireSupertrendAlign) {
+      const stInd = indicators.find((i) => i.id === 'supertrend');
+      if (stInd && stInd.dataQualityOk && stInd.vote !== direction) {
+        rejectionReasons.push(`supertrend_mismatch(${stInd.vote})`);
+      }
+    }
+    if (timingCfg.blockMfiOpposing) {
+      const mfiInd = indicators.find((i) => i.id === 'mfi_14');
+      if (mfiInd && mfiInd.dataQualityOk && mfiInd.vote !== 'NEUTRAL' && mfiInd.vote !== direction) {
+        rejectionReasons.push(`mfi_opposing(${mfiInd.vote})`);
+      }
+    }
     if (timingCfg.requireHtfAlign && htfBias !== 'NEUTRAL' && htfBias !== direction) {
       rejectionReasons.push(`htf_counter_trend(${htfBias})`);
     }
@@ -865,11 +1015,27 @@ export function evaluateUnified20Confluence(input) {
       if (isLong && last.close <= last.open) rejectionReasons.push('candle_not_bullish_confirm');
       if (!isLong && last.close >= last.open) rejectionReasons.push('candle_not_bearish_confirm');
     }
-    if (timingCfg.maxEma20StretchPct && ema20StretchPct > timingCfg.maxEma20StretchPct) {
-      rejectionReasons.push(`ema20_extended(${ema20StretchPct.toFixed(2)}%>${timingCfg.maxEma20StretchPct}%)`);
+    // ATR-normalized EMA20 stretch limit (avoids blocking normal volatile crypto breakouts)
+    const maxStretchDynamic = timingCfg.maxEma20StretchPct
+      ? Math.min(
+          timingCfg.maxEma20StretchCapPct ?? 3.0,
+          Math.max(timingCfg.maxEma20StretchPct, regimeInfo.atrPct * (timingCfg.maxEma20StretchAtrMult ?? 1.8))
+        )
+      : 0;
+    if (maxStretchDynamic > 0 && ema20StretchPct > maxStretchDynamic) {
+      rejectionReasons.push(`ema20_extended(${ema20StretchPct.toFixed(2)}%>${maxStretchDynamic.toFixed(2)}%)`);
     }
-    if (regime === 'TRENDING' && timingCfg.minAdxForTrendEntry && regimeInfo.adx < timingCfg.minAdxForTrendEntry) {
+    if (timingCfg.minAdxForTrendEntry && regimeInfo.adx < timingCfg.minAdxForTrendEntry) {
       rejectionReasons.push(`weak_trend_adx(${regimeInfo.adx.toFixed(1)}<${timingCfg.minAdxForTrendEntry})`);
+    }
+    const tfNorm = String(input?.timeframe || '15m').toLowerCase();
+    if (tfNorm === '1h') {
+      if (htfBias !== direction) {
+        rejectionReasons.push(`1h_requires_4h_htf_align(${htfBias})`);
+      }
+      if (regimeInfo.adx < 28) {
+        rejectionReasons.push(`1h_weak_adx(${regimeInfo.adx.toFixed(1)}<28)`);
+      }
     }
     if (isLong && timingCfg.maxLongRsi && rsi14Now > timingCfg.maxLongRsi) {
       rejectionReasons.push(`rsi_chasing_long(${rsi14Now.toFixed(1)}>${timingCfg.maxLongRsi})`);
@@ -993,10 +1159,14 @@ export function computeBalancedRiskPlan({
   );
   const slRoiPct = slDistancePct * leverage;
 
-  // Exact +10% ROI TP1 target (10 / leverage)
-  const tp1MovePct = riskPolicy.tp1RoiPct / leverage;
-  const tp2MovePct = tp1MovePct * riskPolicy.tp2MultipleOfTp1;
-  const tp3MovePct = tp1MovePct * riskPolicy.tp3MultipleOfTp1;
+  // Fee-adjusted NET +10% / +20% / +30% ROI targets (round-trip fee = 2 * feePctPerSide, default 0.10%)
+  const roundTripFeePct = Number.isFinite(Number(riskPolicy.feePctPerSide))
+    ? Number(riskPolicy.feePctPerSide) * 2
+    : 0.10;
+  const tp1NetMovePct = riskPolicy.tp1RoiPct / leverage;
+  const tp1MovePct = tp1NetMovePct + roundTripFeePct;
+  const tp2MovePct = tp1NetMovePct * riskPolicy.tp2MultipleOfTp1 + roundTripFeePct;
+  const tp3MovePct = tp1NetMovePct * riskPolicy.tp3MultipleOfTp1 + roundTripFeePct;
 
   const tp1 = roundPrice(isLong ? entry * (1 + tp1MovePct / 100) : Math.max(0.00001, entry * (1 - tp1MovePct / 100)), tickSize);
   const tp2 = roundPrice(isLong ? entry * (1 + tp2MovePct / 100) : Math.max(0.00001, entry * (1 - tp2MovePct / 100)), tickSize);
@@ -1018,9 +1188,9 @@ export function computeBalancedRiskPlan({
     };
   }
 
-  const tp1RoiPct = Number((tp1MovePct * leverage).toFixed(1));
-  const tp2RoiPct = Number((tp2MovePct * leverage).toFixed(1));
-  const tp3RoiPct = Number((tp3MovePct * leverage).toFixed(1));
+  const tp1RoiPct = Number(((tp1MovePct - roundTripFeePct) * leverage).toFixed(1));
+  const tp2RoiPct = Number(((tp2MovePct - roundTripFeePct) * leverage).toFixed(1));
+  const tp3RoiPct = Number(((tp3MovePct - roundTripFeePct) * leverage).toFixed(1));
 
   const tp1Rr = tp1RoiPct / Math.max(0.01, slRoiPct);
   const plannedRr = tp2RoiPct / Math.max(0.01, slRoiPct); // planned target R:R at TP2
@@ -1045,6 +1215,14 @@ export function computeBalancedRiskPlan({
     };
   }
 
+  const tp1DistPrice = Math.abs(tp1 - roundedEntry);
+  let roomToSwingRatio = 1;
+  if (isLong && Number.isFinite(swingHigh) && swingHigh > roundedEntry && tp1DistPrice > 0) {
+    roomToSwingRatio = (swingHigh - roundedEntry) / tp1DistPrice;
+  } else if (!isLong && Number.isFinite(swingLow) && swingLow > 0 && swingLow < roundedEntry && tp1DistPrice > 0) {
+    roomToSwingRatio = (roundedEntry - swingLow) / tp1DistPrice;
+  }
+
   return {
     valid: true,
     direction: dir,
@@ -1061,6 +1239,7 @@ export function computeBalancedRiskPlan({
     tp3RoiPct,
     tp1Rr: Number(tp1Rr.toFixed(2)),
     plannedRr: Number(plannedRr.toFixed(2)),
+    roomToSwingRatio: Number(clamp(roomToSwingRatio, 0, 5).toFixed(2)),
     riskRewardRatio: `1:${plannedRr.toFixed(2)}`,
     timeStopBars: riskPolicy.timeStopBars,
   };

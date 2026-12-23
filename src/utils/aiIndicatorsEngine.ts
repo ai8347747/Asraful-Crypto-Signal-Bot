@@ -200,14 +200,14 @@ function computeRsiSeries(closes: number[], period = 14): number[] {
   }
   avgGain /= period;
   avgLoss /= period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  out[period] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
   for (let i = period + 1; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
     const g = diff > 0 ? diff : 0;
     const l = diff < 0 ? -diff : 0;
     avgGain = (avgGain * (period - 1) + g) / period;
     avgLoss = (avgLoss * (period - 1) + l) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    out[i] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
 }
@@ -231,8 +231,8 @@ function computeCciSeries(candles: AiEngineCandle[], period = 20): number[] {
 
 function computeAdxSeries(candles: AiEngineCandle[], period = 14): number[] {
   const n = candles.length;
-  const out = new Array(n).fill(20);
-  if (n <= period + 1) return out;
+  const out = new Array(n).fill(0);
+  if (n < period * 2 + 1) return out;
   const tr: number[] = [0];
   const plusDm: number[] = [0];
   const minusDm: number[] = [0];
@@ -252,21 +252,27 @@ function computeAdxSeries(candles: AiEngineCandle[], period = 14): number[] {
   let sTr = 0;
   let sPlus = 0;
   let sMinus = 0;
-  for (let i = 1; i <= period; i++) {
-    sTr += tr[i];
-    sPlus += plusDm[i];
-    sMinus += minusDm[i];
-  }
-  let adxVal = 20;
-  for (let i = period + 1; i < n; i++) {
-    sTr = sTr - sTr / period + tr[i];
-    sPlus = sPlus - sPlus / period + plusDm[i];
-    sMinus = sMinus - sMinus / period + minusDm[i];
+  const dxBuf: number[] = [];
+  for (let i = 1; i < n; i++) {
+    if (i <= period) {
+      sTr += tr[i];
+      sPlus += plusDm[i];
+      sMinus += minusDm[i];
+      if (i < period) continue;
+    } else {
+      sTr = sTr - sTr / period + tr[i];
+      sPlus = sPlus - sPlus / period + plusDm[i];
+      sMinus = sMinus - sMinus / period + minusDm[i];
+    }
     const pdi = sTr > 1e-9 ? (100 * sPlus) / sTr : 0;
     const mdi = sTr > 1e-9 ? (100 * sMinus) / sTr : 0;
     const dx = pdi + mdi > 1e-9 ? (100 * Math.abs(pdi - mdi)) / (pdi + mdi) : 0;
-    adxVal = (adxVal * (period - 1) + dx) / period;
-    out[i] = clamp(adxVal, 5, 85);
+    dxBuf.push(dx);
+    if (dxBuf.length === period) {
+      out[i] = clamp(dxBuf.reduce((a, b) => a + b, 0) / period, 0, 85);
+    } else if (dxBuf.length > period) {
+      out[i] = clamp((out[i - 1] * (period - 1) + dx) / period, 0, 85);
+    }
   }
   return out;
 }
@@ -548,9 +554,12 @@ export function computeAiIndicatorSuite(params: {
       const absRet = Math.abs(ret);
       volAvg = volAvg * 0.85 + absRet * 0.15;
       const normRet = clamp(ret / Math.max(0.0008, volAvg), -3, 3);
-      // Update gate z_t responds to volume impulse
-      const prevVol = candles[i - 1].volume || 1;
-      const volRatio = clamp(candles[i].volume / prevVol, 0.3, 3.0);
+      // Update gate z_t responds to smoothed volume impulse (avoids single-bar spike distortion)
+      const vStart = Math.max(0, i - 10);
+      let vSum = 0;
+      for (let vi = vStart; vi < i; vi++) vSum += candles[vi].volume || 0;
+      const baseVol = i > vStart && vSum > 0 ? vSum / (i - vStart) : candles[i - 1].volume || 1;
+      const volRatio = clamp((candles[i].volume || 0) / Math.max(1e-9, baseVol), 0.3, 3.0);
       const zGate = 1 / (1 + Math.exp(-(0.45 * volRatio - 0.3)));
       const candidate = Math.tanh(0.68 * normRet + 0.32 * hState);
       hState = (1 - zGate) * hState + zGate * candidate;
@@ -578,7 +587,7 @@ export function computeAiIndicatorSuite(params: {
     pErr = (1 - kGain) * pErr;
   }
   const kalmanSlopePct = Number(
-    (kalmanEst > 0 ? ((lastPrice - kalmanEst) / kalmanEst) * 100 + ((kalmanEst - prevKalman) / Math.max(1e-9, prevKalman)) * 180 : 0).toFixed(2)
+    (kalmanEst > 0 ? ((lastPrice - kalmanEst) / kalmanEst) * 100 + ((kalmanEst - prevKalman) / Math.max(1e-9, prevKalman)) * 60 : 0).toFixed(2)
   );
   const kalmanDir: 'BULL' | 'BEAR' = kalmanSlopePct >= 0 ? 'BULL' : 'BEAR';
   const kalmanVote: AiVote =
@@ -912,10 +921,12 @@ export function computeAiIndicatorSuite(params: {
       ? 'COMPRESSION'
       : 'NORMAL';
 
-  const biasLong = mtfVote === 'BULL' || (mtfVote === 'NEUTRAL' && kalmanDir === 'BULL');
-  const liq50xTarget = biasLong ? lastPrice * 1.019 : lastPrice * 0.981;
-  const liq100xTarget = biasLong ? lastPrice * 1.0095 : lastPrice * 0.9905;
-  const volLiqVote: AiVote = volState === 'EXPANSION' ? (biasLong ? 'BULL' : 'BEAR') : 'NEUTRAL';
+  const biasLong = mtfVote === 'BULL' || (mtfVote === 'NEUTRAL' && kalmanVote === 'BULL');
+  const biasShort = mtfVote === 'BEAR' || (mtfVote === 'NEUTRAL' && kalmanVote === 'BEAR');
+  const liq50xTarget = biasLong ? lastPrice * 1.019 : biasShort ? lastPrice * 0.981 : lastPrice;
+  const liq100xTarget = biasLong ? lastPrice * 1.0095 : biasShort ? lastPrice * 0.9905 : lastPrice;
+  const volLiqVote: AiVote =
+    volState === 'EXPANSION' ? (biasLong ? 'BULL' : biasShort ? 'BEAR' : 'NEUTRAL') : 'NEUTRAL';
 
   // =========================================================================
   // MODULE 10: Gemini Deep AI / Live Macro & Crowd Intelligence Cross-Check
@@ -951,7 +962,7 @@ export function computeAiIndicatorSuite(params: {
     liveMacroTilt += crowdPenalty;
     crossFactors.push(`Funding ${fmtSigned(resolvedFundingPct, 3)}%`);
   }
-  const ensembleSign = mtfVote === 'BULL' ? 1 : mtfVote === 'BEAR' ? -1 : kalmanDir === 'BULL' ? 0.5 : -0.5;
+  const ensembleSign = mtfVote === 'BULL' ? 1 : mtfVote === 'BEAR' ? -1 : kalmanVote === 'BULL' ? 0.5 : kalmanVote === 'BEAR' ? -0.5 : 0;
   const rawAutoCrossScore = clamp(
     Math.round(50 + liveMacroTilt + ensembleSign * 8 - noisePenalty * 0.5),
     15,

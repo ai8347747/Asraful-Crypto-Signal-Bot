@@ -44,6 +44,7 @@ export interface EmaRibbonGuardInput {
   sma20: number;
   stdDev20: number;
   adx14: number;
+  atrPct?: number;
   direction?: TechnicalDirection;
 }
 
@@ -62,10 +63,12 @@ export interface EmaRibbonGuardResult {
   reason: string;
 }
 
-export const EMA_RIBBON_MAX_STRETCH_PCT = 1.2;
-export const EMA_RIBBON_MAX_ZSCORE = 1.5;
-export const EMA_RIBBON_MIN_GAP_PCT = 0.15;
-export const EMA_RIBBON_MIN_ADX = 22;
+export const EMA_RIBBON_MAX_STRETCH_PCT = 1.8;
+export const EMA_RIBBON_MAX_STRETCH_ATR_MULT = 1.8;
+export const EMA_RIBBON_MAX_STRETCH_CAP_PCT = 3.0;
+export const EMA_RIBBON_MAX_ZSCORE = 2.0;
+export const EMA_RIBBON_MIN_GAP_PCT = 0.12;
+export const EMA_RIBBON_MIN_ADX = 18;
 
 export function calcSmaAndStdDev(closes: number[], period = 20): { sma: number; stdDev: number } {
   if (!closes || closes.length === 0) return { sma: 0, stdDev: 0 };
@@ -89,12 +92,17 @@ export function evaluateEmaRibbonGuard(input: EmaRibbonGuardInput): EmaRibbonGua
     sma20,
     stdDev20,
     adx14,
+    atrPct,
     direction,
   } = input;
 
   const ema20StretchPct = ema20 > 0 ? (Math.abs(close - ema20) / ema20) * 100 : 0;
   const ribbonGapPct = ema50 > 0 ? (Math.abs(ema20 - ema50) / ema50) * 100 : 0;
   const zScore = stdDev20 > 0 ? (close - sma20) / stdDev20 : 0;
+  const effectiveMaxStretchPct =
+    typeof atrPct === 'number' && Number.isFinite(atrPct) && atrPct > 0
+      ? Math.min(EMA_RIBBON_MAX_STRETCH_CAP_PCT, Math.max(EMA_RIBBON_MAX_STRETCH_PCT, atrPct * EMA_RIBBON_MAX_STRETCH_ATR_MULT))
+      : EMA_RIBBON_MAX_STRETCH_PCT;
 
   const isTangled = ribbonGapPct < EMA_RIBBON_MIN_GAP_PCT;
   const rawBull =
@@ -121,30 +129,26 @@ export function evaluateEmaRibbonGuard(input: EmaRibbonGuardInput): EmaRibbonGua
       ? 'SHORT'
       : 'WAIT';
 
-  const dirStretchBlocked =
-    (effectiveDir === 'LONG' && close > ema20 && ema20StretchPct > EMA_RIBBON_MAX_STRETCH_PCT) ||
-    (effectiveDir === 'SHORT' && close < ema20 && ema20StretchPct > EMA_RIBBON_MAX_STRETCH_PCT);
-  const anyStretchExceeded = ema20StretchPct > EMA_RIBBON_MAX_STRETCH_PCT;
-  const stretchBlocked = dirStretchBlocked || anyStretchExceeded;
+  const stretchBlocked =
+    effectiveDir === 'LONG'
+      ? close > ema20 && ema20StretchPct > effectiveMaxStretchPct
+      : effectiveDir === 'SHORT'
+      ? close < ema20 && ema20StretchPct > effectiveMaxStretchPct
+      : ema20StretchPct > effectiveMaxStretchPct;
 
-  const dirZScoreBlocked =
-    (effectiveDir === 'LONG' && zScore > EMA_RIBBON_MAX_ZSCORE) ||
-    (effectiveDir === 'SHORT' && zScore < -EMA_RIBBON_MAX_ZSCORE);
-  const anyZScoreExceeded = Math.abs(zScore) > EMA_RIBBON_MAX_ZSCORE;
-  const zScoreBlocked = dirZScoreBlocked || anyZScoreExceeded;
+  const zScoreBlocked =
+    effectiveDir === 'LONG'
+      ? zScore > EMA_RIBBON_MAX_ZSCORE
+      : effectiveDir === 'SHORT'
+      ? zScore < -EMA_RIBBON_MAX_ZSCORE
+      : Math.abs(zScore) > EMA_RIBBON_MAX_ZSCORE;
 
   const lowAdxBlocked = adx14 < EMA_RIBBON_MIN_ADX;
 
   const flags: EmaRibbonGuardFlag[] = [];
-  if (dirStretchBlocked) flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
-  if (dirZScoreBlocked) flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
+  if (stretchBlocked) flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
+  if (zScoreBlocked) flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
   if (isTangled) flags.push('NEUTRAL_TANGLED');
-  if (anyStretchExceeded && !flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
-    flags.push('EMA20_STRETCHED_WAIT_PULLBACK');
-  }
-  if (anyZScoreExceeded && !flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {
-    flags.push('ZSCORE_ANTI_CHASE_BLOCKED');
-  }
   if (lowAdxBlocked) flags.push('LOW_ADX_BLOCKED');
 
   const flag: EmaRibbonGuardFlag = flags.length > 0 ? flags[0] : 'NONE';
@@ -156,7 +160,7 @@ export function evaluateEmaRibbonGuard(input: EmaRibbonGuardInput): EmaRibbonGua
   const reasons: string[] = [];
   if (flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
     reasons.push(
-      `EMA20_STRETCHED_WAIT_PULLBACK (${ema20StretchPct.toFixed(2)}% > ${EMA_RIBBON_MAX_STRETCH_PCT}%)`
+      `EMA20_STRETCHED_WAIT_PULLBACK (${ema20StretchPct.toFixed(2)}% > ${effectiveMaxStretchPct.toFixed(2)}%)`
     );
   }
   if (flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {
@@ -477,18 +481,18 @@ export interface TechnicalConfluenceReport {
 }
 
 export const MIN_CLOSED_CANDLES = 200;
-export const MAX_ALLOWED_ENTROPY_PCT = 74;
-export const ADAPTIVE_MIN_ADX = 22;
-export const MAX_ALLOWED_CHOP = 56;
-export const MIN_CORE_PILLARS_HIGH_PROB = 5;
+export const MAX_ALLOWED_ENTROPY_PCT = 76;
+export const ADAPTIVE_MIN_ADX = 18;
+export const MAX_ALLOWED_CHOP = 60;
+export const MIN_CORE_PILLARS_HIGH_PROB = 4;
 export const MIN_CORE_PILLARS_SNIPER = 5;
 export const MIN_CORE_PILLARS = MIN_CORE_PILLARS_HIGH_PROB;
-export const MIN_PRO_SCORE_HIGH_PROB = 74;
+export const MIN_PRO_SCORE_HIGH_PROB = 66;
 export const MIN_PRO_SCORE_STANDARD = MIN_PRO_SCORE_HIGH_PROB;
-export const MIN_PRO_SCORE_SNIPER = 80;
-export const HIGH_PROB_VOLUME_SPIKE_RATIO = 1.6;
-export const MIN_SIGNAL_VOLUME_RATIO = 1.25;
-export const MIN_RSI_SHORT_STANDARD = 36;
+export const MIN_PRO_SCORE_SNIPER = 76;
+export const HIGH_PROB_VOLUME_SPIKE_RATIO = 1.25;
+export const MIN_SIGNAL_VOLUME_RATIO = 1.05;
+export const MIN_RSI_SHORT_STANDARD = 32;
 export const MIN_RSI_SHORT_EXTREME_VOL = 1.8;
 
 /**
@@ -638,11 +642,11 @@ export function validateHardTechnicalGate(
     failures.push(`DI+ (${report.diPlus14.toFixed(1)}) ≥ DI- (${report.diMinus14.toFixed(1)}) blocks SHORT`);
   }
 
-  // Strict Anti-Chase RSI Sweet-Spot Guard (eliminates buying overbought tops & shorting oversold bottoms)
-  if (dir === 'LONG' && (!Number.isFinite(report.rsi14) || report.rsi14 > 66 || report.rsi14 < 45)) {
-    failures.push(`RSI ${Number.isFinite(report.rsi14) ? report.rsi14.toFixed(1) : 'N/A'} outside LONG profit zone (45–66)`);
-  } else if (dir === 'SHORT' && (!Number.isFinite(report.rsi14) || report.rsi14 < 34 || report.rsi14 > 55)) {
-    failures.push(`RSI ${Number.isFinite(report.rsi14) ? report.rsi14.toFixed(1) : 'N/A'} outside SHORT profit zone (34–55)`);
+  // Balanced Anti-Chase RSI Sweet-Spot Guard (aligned with engine momentum zones)
+  if (dir === 'LONG' && (!Number.isFinite(report.rsi14) || report.rsi14 > 70 || report.rsi14 < 42)) {
+    failures.push(`RSI ${Number.isFinite(report.rsi14) ? report.rsi14.toFixed(1) : 'N/A'} outside LONG profit zone (42–70)`);
+  } else if (dir === 'SHORT' && (!Number.isFinite(report.rsi14) || report.rsi14 < 30 || report.rsi14 > 58)) {
+    failures.push(`RSI ${Number.isFinite(report.rsi14) ? report.rsi14.toFixed(1) : 'N/A'} outside SHORT profit zone (30–58)`);
   }
 
   // Block late parabolic exhaustion spikes (ADX > 54)
@@ -2985,6 +2989,7 @@ export function evaluatePureTechnicalConfluence(params: {
     sma20: sma20Val,
     stdDev20: stdDev20Val,
     adx14,
+    atrPct,
   });
   const emaGuardLong = evaluateEmaRibbonGuard({
     close: closePrice,
@@ -2998,6 +3003,7 @@ export function evaluatePureTechnicalConfluence(params: {
     sma20: sma20Val,
     stdDev20: stdDev20Val,
     adx14,
+    atrPct,
     direction: 'LONG',
   });
   const emaGuardShort = evaluateEmaRibbonGuard({
@@ -3012,6 +3018,7 @@ export function evaluatePureTechnicalConfluence(params: {
     sma20: sma20Val,
     stdDev20: stdDev20Val,
     adx14,
+    atrPct,
     direction: 'SHORT',
   });
 
@@ -3465,7 +3472,7 @@ export function evaluatePureTechnicalConfluence(params: {
     if (emaGuardForDir.flags.includes('EMA20_STRETCHED_WAIT_PULLBACK')) {
       return {
         pass: null,
-        reason: `EMA20_STRETCHED_WAIT_PULLBACK: Price ${emaGuardForDir.ema20StretchPct.toFixed(2)}% from EMA20 (> ${EMA_RIBBON_MAX_STRETCH_PCT}%)`,
+        reason: emaGuardForDir.reason,
       };
     }
     if (emaGuardForDir.flags.includes('ZSCORE_ANTI_CHASE_BLOCKED')) {

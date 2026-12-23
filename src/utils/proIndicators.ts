@@ -43,7 +43,11 @@ export interface ProIndicatorsSnapshot {
   priceActionBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED';
   priceActionLabel: string;
   rsi14: number;
+  rsiSlope?: number;
   mfi14: number;
+  stochRsiKPrev?: number;
+  cciSlope?: number;
+  williamsRPrev?: number;
 }
 
 function calcWma(values: number[], period: number): number[] {
@@ -85,13 +89,13 @@ function calcRsiSeries(closes: number[], period = 14): number[] {
   }
   let avgGain = gain / period;
   let avgLoss = loss / period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  out[period] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
 
   for (let i = period + 1; i < n; i++) {
     const d = closes[i] - closes[i - 1];
     avgGain = (avgGain * (period - 1) + (d > 0 ? d : 0)) / period;
     avgLoss = (avgLoss * (period - 1) + (d < 0 ? Math.abs(d) : 0)) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    out[i] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
 }
@@ -157,47 +161,70 @@ export function computeProIndicators(
     dArr[i] = (kArr[i] + kArr[i - 1] + kArr[i - 2]) / 3;
   }
   const stochRsiK = Number((kArr[n - 1] ?? 50).toFixed(1));
+  const stochRsiKPrev = Number((kArr[Math.max(0, n - 2)] ?? stochRsiK).toFixed(1));
   const stochRsiD = Number((dArr[n - 1] ?? 50).toFixed(1));
+  const kSlope = stochRsiK - stochRsiKPrev;
+  // Require BOTH zone and slope/cross alignment so rolling-over overbought never votes BULLISH
   const stochRsiBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-    stochRsiK >= 96 && stochRsiK < stochRsiD
+    stochRsiK >= 92 && kSlope < 0 && stochRsiK < stochRsiD
       ? 'BLOCKED'
-      : stochRsiK <= 4 && stochRsiK > stochRsiD
+      : stochRsiK <= 8 && kSlope > 0 && stochRsiK > stochRsiD
       ? 'BLOCKED'
-      : stochRsiK > stochRsiD || (stochRsiK > 52 && stochRsiK <= 88)
+      : stochRsiK > stochRsiD && kSlope >= -0.5 && stochRsiK <= 88
       ? 'BULLISH'
-      : stochRsiK < stochRsiD || (stochRsiK < 48 && stochRsiK >= 12)
+      : stochRsiK < stochRsiD && kSlope <= 0.5 && stochRsiK >= 12
+      ? 'BEARISH'
+      : stochRsiK > 55 && kSlope > 1.5 && stochRsiK <= 85
+      ? 'BULLISH'
+      : stochRsiK < 45 && kSlope < -1.5 && stochRsiK >= 15
       ? 'BEARISH'
       : 'NEUTRAL';
 
-  // 3. CCI (20) — Standard Lambert momentum rules (±100 breakout, ±245 extreme climax)
-  let cci20 = 0;
-  if (n >= 20) {
-    const tps = closed.slice(-20).map((c) => (c.high + c.low + c.close) / 3);
+  // 3. CCI (20) — Standard Lambert momentum rules with slope confirmation (prevents calling falling +200 -> +80 BULLISH)
+  const calcCciAt = (endIdx: number): number => {
+    if (endIdx < 19) return 0;
+    const tps: number[] = [];
+    for (let i = endIdx - 19; i <= endIdx; i++) {
+      tps.push((closed[i].high + closed[i].low + closed[i].close) / 3);
+    }
     const smaTp = tps.reduce((a, b) => a + b, 0) / tps.length;
     const meanDev = tps.reduce((a, v) => a + Math.abs(v - smaTp), 0) / tps.length;
-    cci20 = meanDev > 1e-12 ? (tps[tps.length - 1] - smaTp) / (0.015 * meanDev) : 0;
-  }
+    return meanDev > 1e-12 ? (tps[tps.length - 1] - smaTp) / (0.015 * meanDev) : 0;
+  };
+  const cci20 = n >= 20 ? calcCciAt(n - 1) : 0;
+  const cci20Prev = n >= 21 ? calcCciAt(n - 2) : cci20;
+  const cciSlope = Number((cci20 - cci20Prev).toFixed(1));
   const cciBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
     Math.abs(cci20) >= 245
       ? 'BLOCKED'
-      : cci20 >= 25
+      : cci20 >= 25 && (cciSlope >= -15 || cci20 >= 100) && cci20 <= 210
       ? 'BULLISH'
-      : cci20 <= -25
+      : cci20 <= -25 && (cciSlope <= 15 || cci20 <= -100) && cci20 >= -210
       ? 'BEARISH'
       : 'NEUTRAL';
 
-  // 4. Williams %R (14) — Standard midpoint (-50) momentum rules
-  let williamsR14 = -50;
-  if (n >= 14) {
-    const win14 = closed.slice(-14);
-    const hh = Math.max(...win14.map((c) => c.high));
-    const ll = Math.min(...win14.map((c) => c.low));
-    williamsR14 = hh > ll ? ((hh - last.close) / (hh - ll)) * -100 : -50;
-  }
+  // 4. Williams %R (14) — Require directional momentum slope (avoids calling -10 rolling over BULLISH)
+  const calcWrAt = (endIdx: number): number => {
+    if (endIdx < 13) return -50;
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let i = endIdx - 13; i <= endIdx; i++) {
+      if (closed[i].high > hh) hh = closed[i].high;
+      if (closed[i].low < ll) ll = closed[i].low;
+    }
+    return hh > ll ? ((hh - closed[endIdx].close) / (hh - ll)) * -100 : -50;
+  };
+  const williamsR14 = n >= 14 ? calcWrAt(n - 1) : -50;
+  const williamsRPrev = n >= 15 ? calcWrAt(n - 2) : williamsR14;
+  const wrSlope = williamsR14 - williamsRPrev;
   const williamsBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
-    williamsR14 > -48 && williamsR14 <= -4
+    williamsR14 > -48 && williamsR14 <= -10 && wrSlope >= -4
       ? 'BULLISH'
-      : williamsR14 < -52 && williamsR14 >= -96
+      : williamsR14 < -52 && williamsR14 >= -90 && wrSlope <= 4
+      ? 'BEARISH'
+      : williamsR14 <= -80 && wrSlope > 6
+      ? 'BULLISH'
+      : williamsR14 >= -20 && wrSlope < -6
       ? 'BEARISH'
       : 'NEUTRAL';
 
@@ -316,6 +343,8 @@ export function computeProIndicators(
   }
 
   const rsi14 = Number((rsiSeries[n - 1] ?? 50).toFixed(1));
+  const rsiPrev = Number((rsiSeries[Math.max(0, n - 2)] ?? rsi14).toFixed(1));
+  const rsiSlope = Number((rsi14 - rsiPrev).toFixed(2));
   const mfi14 = calcMfi14(closed, 14);
 
   return {
@@ -345,7 +374,11 @@ export function computeProIndicators(
     priceActionBias,
     priceActionLabel,
     rsi14,
+    rsiSlope,
     mfi14,
+    stochRsiKPrev,
+    cciSlope,
+    williamsRPrev: Number(williamsRPrev.toFixed(1)),
   };
 }
 

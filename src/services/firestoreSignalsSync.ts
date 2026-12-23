@@ -99,6 +99,9 @@ export function normalizeFirestoreSignalStatus(
   if (upper === 'CLOSED BE TP1') {
     return 'CLOSED_BE_TP1';
   }
+  if (upper === 'CLOSED BE' || upper === 'BE SL HIT' || upper === 'BREAK EVEN' || upper === 'BREAKEVEN') {
+    return 'CLOSED_BE';
+  }
   if (upper === 'TP1 SECURED') {
     return 'TP1_SECURED';
   }
@@ -266,10 +269,10 @@ export function mapFirestoreDocToSignal(
       Boolean(data.roi10Hit) ||
       Boolean(data.roi_10_hit) ||
       Boolean(data.tp1Hit) ||
+      Boolean(data.tp1HitAt) ||
       normalizedStatus === 'TP HIT' ||
       normalizedStatus === 'CLOSED_BE_TP1' ||
-      normalizedStatus === 'TP1_SECURED' ||
-      (typeof data.peakRoiPct === 'number' && Number.isFinite(data.peakRoiPct) && data.peakRoiPct >= 10),
+      normalizedStatus === 'TP1_SECURED',
     roi10HitAt:
       parseFirestoreEpochMs(data.roi10HitAt ?? data.roi_10_hit_at ?? data.tp1HitAt) ?? undefined,
     closedAt: parseFirestoreEpochMs(data.closedAt) ?? undefined,

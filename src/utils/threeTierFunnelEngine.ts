@@ -228,12 +228,12 @@ function calcRsiSeries(closes: number[], period = 14): number[] {
   }
   avgGain /= period;
   avgLoss /= period;
-  out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  out[period] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
   for (let i = period + 1; i < n; i++) {
     const d = closes[i] - closes[i - 1];
     avgGain = (avgGain * (period - 1) + (d > 0 ? d : 0)) / period;
     avgLoss = (avgLoss * (period - 1) + (d < 0 ? -d : 0)) / period;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    out[i] = avgLoss === 0 ? (avgGain === 0 ? 50 : 100) : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
 }
@@ -329,9 +329,9 @@ function calcAtrAndAdxSeries(candles: FunnelCandle[], period = 14): {
 } {
   const n = candles.length;
   const atr = new Array<number>(n).fill(0);
-  const adx = new Array<number>(n).fill(20);
-  const plusDi = new Array<number>(n).fill(20);
-  const minusDi = new Array<number>(n).fill(20);
+  const adx = new Array<number>(n).fill(0);
+  const plusDi = new Array<number>(n).fill(0);
+  const minusDi = new Array<number>(n).fill(0);
   if (n < period * 2) return { atr, adx, plusDi, minusDi };
 
   const tr = new Array<number>(n).fill(0);
@@ -403,9 +403,10 @@ function calcSupertrendSeries(candles: FunnelCandle[], period = 10, mult = 2.5):
   for (let i = 1; i <= period; i++) atr += tr[i];
   atr /= period;
 
-  let finalUpper = (candles[period].high + candles[period].low) / 2 + mult * atr;
-  let finalLower = (candles[period].high + candles[period].low) / 2 - mult * atr;
-  let dir: 'BULLISH' | 'BEARISH' = candles[period].close >= finalUpper ? 'BULLISH' : 'BEARISH';
+  const initHl2 = (candles[period].high + candles[period].low) / 2;
+  let finalUpper = initHl2 + mult * atr;
+  let finalLower = initHl2 - mult * atr;
+  let dir: 'BULLISH' | 'BEARISH' = candles[period].close >= initHl2 ? 'BULLISH' : 'BEARISH';
   out[period] = dir;
 
   for (let i = period + 1; i < n; i++) {
@@ -929,10 +930,10 @@ export function evaluateThreeTierFunnel(
     const cBody = (closes[i] - opens[i]) / cRng;
     aiModelPreds[30][i] = cBody > 0.32 ? 1 : cBody < -0.32 ? -1 : 0;
 
-    // 31. AI VPVR & VPIN proxy
+    // 31. AI VPVR & VPIN proxy (strictly causal: uses ema20[i] instead of future-peeking full-window POC)
     const buyShear = clamp((closes[i] - lows[i]) / cRng, 0, 1);
     const toxicVpin = Math.abs(2 * buyShear - 1);
-    aiModelPreds[31][i] = toxicVpin < 0.65 ? (closes[i] > recentVpvr.poc ? 1 : -1) : 0;
+    aiModelPreds[31][i] = toxicVpin < 0.65 ? (closes[i] > ema20[i] ? 1 : -1) : 0;
 
     // 32. MTF Momentum Ensemble (1x, 2x, 4x, 8x close deltas)
     const m1 = closes[i] - closes[Math.max(0, i - 1)];

@@ -17,6 +17,8 @@ import {
 import { evaluateThreeTierFunnel } from './src/utils/threeTierFunnelEngine.ts';
 import {
   computeSummaryFromAcsbRows,
+  fetchForensicAuditFromSupabase,
+  fetchPostmortemLogsFromSupabase,
   fetchWeightsFromSupabase,
   getBstDayBoundsServer,
   getServerSupabaseClient,
@@ -25,6 +27,7 @@ import {
   mapAcsbRowToApiSignal,
   mapPortfolioSummaryRow,
   saveDeviceTokenToSupabase,
+  savePostmortemLogToSupabase,
   upsertWeightsToSupabase,
   warnOnceSchemaMissing,
 } from './serverSupabase.ts';
@@ -2779,6 +2782,33 @@ Rules:
     }
     const weights = await fetchWeightsFromSupabase();
     return res.status(200).json({ configured: true, ok: true, weights });
+  });
+
+  // Standalone read-only Supabase Forensic Audit endpoints for AIBot (no live price APIs, no Telegram)
+  app.get('/api/aibot/forensic-data', async (_req, res) => {
+    const result = await fetchForensicAuditFromSupabase();
+    return res.status(result.configured && !result.ok ? 502 : 200).json(result);
+  });
+
+  app.get('/api/aibot/postmortem-logs', async (_req, res) => {
+    const result = await fetchPostmortemLogsFromSupabase();
+    return res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/aibot/postmortem-logs', async (req, res) => {
+    const result = await savePostmortemLogToSupabase({
+      symbol: String(req.body?.symbol || ''),
+      outcome: String(req.body?.outcome || ''),
+      root_cause: String(req.body?.root_cause || ''),
+      full_report: String(req.body?.full_report || ''),
+      intent: typeof req.body?.intent === 'string' ? req.body.intent : undefined,
+      date_filter: typeof req.body?.date_filter === 'string' ? req.body.date_filter : undefined,
+      created_at: typeof req.body?.created_at === 'string' ? req.body.created_at : undefined,
+    });
+    if (result.schemaMissing) {
+      return res.status(503).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.post('/api/push/token', async (req, res) => {

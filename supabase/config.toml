@@ -1,0 +1,7 @@
+# Supabase project configuration for plug-and-play Edge Function publishing.
+# Deploy command: supabase functions deploy asraful_crypto_scanner --no-verify-jwt
+
+[functions.asraful_crypto_scanner]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/acsb-scanner/index.ts"

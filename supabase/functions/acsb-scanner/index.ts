@@ -99,8 +99,13 @@
  *     add column if not exists roi_10_hit_at bigint;
  */
 
-import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
 
 // ============================================================================
 // 1. TYPES & AUTHORITATIVE PHASE 10 TOP 20 CONFIGURATION
@@ -210,6 +215,7 @@ interface RiskPlanValid {
   tp3RoiPct: number;
   tp1Rr: number;
   plannedRr: number;
+  roomToSwingRatio?: number;
   riskRewardRatio: string;
 }
 
@@ -270,6 +276,9 @@ interface AcsbSignalRow {
   close_reason: string | null;
   closed_price: number | null;
   closed_at: number | null;
+  source?: string;
+  owner_id?: string;
+  shared_feed?: boolean;
   created_at_ms: number;
   updated_at?: string;
 }
@@ -290,31 +299,39 @@ interface TodayPortfolioSummary {
   error?: string;
 }
 
+const ROUND_TRIP_FEE_PCT = 0.10; // 0.05% entry + 0.05% exit taker fee
+
 const CONFIG = {
   scoring: {
     minConfluenceByRegime: {
-      TRENDING: 52,
-      RANGING: 56,
-      HIGH_VOL_SHOCK: 60,
+      TRENDING: 58,
+      RANGING: 68,
+      HIGH_VOL_SHOCK: 68,
     } as Record<Regime, number>,
-    minActiveEvidenceScore: 50,
+    minActiveEvidenceScore: 52,
     minDataQualityIndicators: 10,
-    requireDirectionalLeadPct: 8,
+    requireDirectionalLeadPct: 10,
   },
   regimes: {
-    adxTrendingThreshold: 24,
-    adxStrongTrendingThreshold: 28,
-    atrHighVolPctThreshold: 2.2,
-    kerTrendingThreshold: 0.25,
+    adxTrendingThreshold: 20,
+    adxStrongTrendingThreshold: 25,
+    atrHighVolPctThreshold: 2.4,
+    kerTrendingThreshold: 0.22,
   },
   entryTiming: {
     requireCandleCloseConfirm: true,
     requireEmaTrendAlign: true,
     requireHtfAlign: true,
-    maxEma20StretchPct: 1.2,
-    maxLongRsi: 64,
-    minShortRsi: 36,
-    minAdxForTrendEntry: 22,
+    requireSupertrendAlign: true,
+    blockMfiOpposing: true,
+    blockRangingChop: true,
+    minActiveDirectionalCount: 4,
+    maxEma20StretchPct: 1.8,
+    maxEma20StretchAtrMult: 1.8,
+    maxEma20StretchCapPct: 3.0,
+    maxLongRsi: 68,
+    minShortRsi: 32,
+    minAdxForTrendEntry: 24,
   },
   clusterCaps: {
     trend_structure: 26,
@@ -325,21 +342,22 @@ const CONFIG = {
     ai_pattern_advisory: 14,
   } as Record<ClusterId, number>,
   riskPolicy: {
-    minSlDistancePct: 0.60,
-    maxSlDistancePct: 2.6,
-    atrSlMultiplier: 1.45,
-    swingBufferAtrMultiplier: 0.35,
+    minSlDistancePct: 1.05,
+    maxSlDistancePct: 3.2,
+    atrSlMultiplier: 1.95,
+    swingBufferAtrMultiplier: 0.45,
     minLeverage: 3,
     maxLeverage: 15,
-    targetRiskRoiPct: 6.0,
+    targetRiskRoiPct: 10.0,
     tp1RoiPct: 10.0,
     tp2MultipleOfTp1: 2.0,
     tp3MultipleOfTp1: 3.0,
-    minTp1Rr: 0.85,
-    minPlannedRr: 2.0,
+    minTp1Rr: 0.9,
+    minPlannedRr: 1.85,
+    feePctPerSide: 0.05,
   },
   hardGates: {
-    zscoreExtremeAbs: 2.6,
+    zscoreExtremeAbs: 2.35,
     basisDivergenceMaxPct: 0.45,
     manipulationWickBodyRatio: 4.2,
     manipulationRangeAtrMultiple: 3.4,
@@ -371,8 +389,17 @@ const TOP_20_INDICATORS: readonly IndicatorDef[] = [
   { rank: 20, id: "ai_gaf_matrix", name: "Gramian Angular Field (GAF) Pattern Matrix", cluster: "ai_pattern_advisory", role: "SCORED", isHardSafetyGate: false, baseWeight: 0.9, minBars: 40, regimeMultipliers: { TRENDING: 1.0, RANGING: 1.05, HIGH_VOL_SHOCK: 0.85 } },
 ];
 
+const MAX_SINGLE_BAR_SPIKE_RATIO = 1.35; // Reject single-bar anomalous wicks >35% (e.g. ANTHROPIC 140->1321)
+const MAX_LIVE_TICK_DEVIATION_RATIO = 0.35; // Reject bars/ticks >35% from reference close
+
 const EXCLUDED_STABLE_BASES = new Set([
-  "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "USDD", "DAI", "FRAX", "EUR", "GBP", "XAU", "XAG", "PAXG",
+  "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "USDP", "USDD", "USDE", "USD1", "PYUSD", "AEUR", "DAI", "FRAX", "EUR", "GBP",
+  "XAU", "XAG", "PAXG", "XAUT", "GOLD", "SILVER", "CL", "WTI", "BRENT", "BZ", "USOIL", "UKOIL", "OIL",
+  "SPX", "NDX", "DXY", "BTCDOM", "KORU", "SKHYNIX", "SKHY",
+  "TSLA", "NVDA", "AAPL", "AMZN", "MSFT", "GOOG", "GOOGL", "META", "COIN", "MSTR",
+  "ANTHROPIC", "OPENAI", "SPACEX", "SPCX", "SAMSUNG", "MRNA",
+  "SOXS", "QQQ", "SPY", "TQQQ", "SQQQ", "SNDK", "AVGO", "MRVL", "ORCL",
+  "CRWV", "ASTS", "SNXX", "MU", "AMD", "EWY", "NBIS", "AXTI", "ZHIPU", "ZHONGJI", "MINIMAX", "UNITREE",
 ]);
 const SYMBOL_RE = /^[A-Z0-9]{2,20}USDT$/;
 const IDEMPOTENCY_BUCKET_MS = 60 * 60 * 1000;
@@ -708,32 +735,57 @@ function stdDev(arr: number[], avg: number): number {
 function emaSeries(values: number[], period: number): number[] {
   const n = values.length;
   if (!n) return [];
-  const k = 2 / (period + 1);
+  const p = Math.max(1, Math.min(period, n));
+  const k = 2 / (p + 1);
   const out = new Array<number>(n);
-  out[0] = values[0];
-  for (let i = 1; i < n; i++) out[i] = values[i] * k + out[i - 1] * (1 - k);
+  let seedSum = 0;
+  for (let i = 0; i < p; i++) {
+    seedSum += values[i];
+    out[i] = seedSum / (i + 1);
+  }
+  let ema = seedSum / p;
+  out[p - 1] = ema;
+  for (let i = p; i < n; i++) {
+    ema = values[i] * k + ema * (1 - k);
+    out[i] = ema;
+  }
   return out;
 }
 
 function atrSeries(candles: Candle[], period = 14): number[] {
   const n = candles.length;
   if (n < 2) return candles.map((c) => Math.max(0, c.high - c.low));
-  const out = new Array<number>(n);
-  out[0] = Math.max(0, candles[0].high - candles[0].low);
-  const alpha = 1 / period;
+  const tr = new Array<number>(n);
+  tr[0] = Math.max(0, candles[0].high - candles[0].low);
   for (let i = 1; i < n; i++) {
     const h = candles[i].high;
     const l = candles[i].low;
     const pc = candles[i - 1].close;
-    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
-    out[i] = out[i - 1] * (1 - alpha) + tr * alpha;
+    tr[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+  }
+  const out = new Array<number>(n);
+  const seedLen = Math.min(period, n);
+  let sum = 0;
+  for (let i = 0; i < seedLen; i++) {
+    sum += tr[i];
+    out[i] = sum / (i + 1);
+  }
+  if (n > period) {
+    let wSum = 0;
+    for (let i = 1; i <= period; i++) wSum += tr[i];
+    let atr = wSum / period;
+    out[period] = atr;
+    for (let i = period + 1; i < n; i++) {
+      atr = (atr * (period - 1) + tr[i]) / period;
+      out[i] = atr;
+    }
   }
   return out;
 }
 
 function adxAndDi(candles: Candle[], period = 14): { adx: number; plusDi: number; minusDi: number; ok: boolean } {
   const n = candles.length;
-  if (n < period + 5) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
+  if (n < period * 2 + 1) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
   let trSmooth = 0, plusSmooth = 0, minusSmooth = 0;
   const dxList: Array<{ dx: number; plusDi: number; minusDi: number }> = [];
   for (let i = 1; i < n; i++) {
@@ -759,9 +811,11 @@ function adxAndDi(candles: Candle[], period = 14): { adx: number; plusDi: number
     const denom = plusDi + minusDi;
     dxList.push({ dx: denom > 0 ? (Math.abs(plusDi - minusDi) / denom) * 100 : 0, plusDi, minusDi });
   }
-  if (!dxList.length) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
-  let adx = dxList[0].dx;
-  for (let i = 1; i < dxList.length; i++) adx = (adx * (period - 1) + dxList[i].dx) / period;
+  if (dxList.length < period) return { adx: 0, plusDi: 0, minusDi: 0, ok: false };
+  let adxSum = 0;
+  for (let i = 0; i < period; i++) adxSum += dxList[i].dx;
+  let adx = adxSum / period;
+  for (let i = period; i < dxList.length; i++) adx = (adx * (period - 1) + dxList[i].dx) / period;
   const last = dxList[dxList.length - 1];
   return { adx, plusDi: last.plusDi, minusDi: last.minusDi, ok: true };
 }
@@ -771,11 +825,17 @@ function calcSupertrend(candles: Candle[], period = 10, mult = 3): { dir: Vote; 
   if (n < period + 5) return { dir: "NEUTRAL", flip: false, ok: false };
   const atrs = atrSeries(candles, period);
   let upper = 0, lower = 0, dir = 1, prevDir = 1;
-  for (let i = 0; i < n; i++) {
+  for (let i = period; i < n; i++) {
     const hl2 = (candles[i].high + candles[i].low) / 2;
     const bu = hl2 + mult * atrs[i];
     const bl = hl2 - mult * atrs[i];
-    if (i === 0) { upper = bu; lower = bl; continue; }
+    if (i === period) {
+      upper = bu;
+      lower = bl;
+      dir = candles[i].close >= hl2 ? 1 : -1;
+      prevDir = dir;
+      continue;
+    }
     const pc = candles[i - 1].close;
     upper = bu < upper || pc > upper ? bu : upper;
     lower = bl > lower || pc < lower ? bl : lower;
@@ -786,19 +846,22 @@ function calcSupertrend(candles: Candle[], period = 10, mult = 3): { dir: Vote; 
   return { dir: dir === 1 ? "LONG" : "SHORT", flip: dir !== prevDir, ok: true };
 }
 
-function calcMfi(candles: Candle[], period = 14): { mfi: number; ok: boolean } {
+function calcMfi(candles: Candle[], period = 14): { mfi: number; prevMfi: number; ok: boolean } {
   const n = candles.length;
-  if (n < period + 2) return { mfi: 50, ok: false };
-  let pos = 0, neg = 0;
-  for (let i = n - period; i < n; i++) {
-    const tp = (candles[i].high + candles[i].low + candles[i].close) / 3;
-    const prevTp = (candles[i - 1].high + candles[i - 1].low + candles[i - 1].close) / 3;
-    const mf = tp * Math.max(0, candles[i].volume);
-    if (tp > prevTp) pos += mf;
-    else if (tp < prevTp) neg += mf;
-  }
-  if (neg === 0) return { mfi: pos > 0 ? 100 : 50, ok: true };
-  return { mfi: 100 - 100 / (1 + pos / neg), ok: true };
+  if (n < period + 2) return { mfi: 50, prevMfi: 50, ok: false };
+  const computeAt = (endExclusive: number): number => {
+    let pos = 0, neg = 0;
+    for (let i = endExclusive - period; i < endExclusive; i++) {
+      const tp = (candles[i].high + candles[i].low + candles[i].close) / 3;
+      const prevTp = (candles[i - 1].high + candles[i - 1].low + candles[i - 1].close) / 3;
+      const mf = tp * Math.max(0, candles[i].volume);
+      if (tp > prevTp) pos += mf;
+      else if (tp < prevTp) neg += mf;
+    }
+    if (neg === 0) return pos > 0 ? 100 : 50;
+    return 100 - 100 / (1 + pos / neg);
+  };
+  return { mfi: computeAt(n), prevMfi: computeAt(n - 1), ok: true };
 }
 
 function calcKer(closes: number[], period = 14): number {
@@ -810,17 +873,24 @@ function calcKer(closes: number[], period = 14): number {
   return vol > 0 ? change / vol : 0;
 }
 
-function calcRsi14(closes: number[]): number {
+function calcRsi14(closes: number[], period = 14): number {
   const n = closes.length;
-  if (n < 16) return 50;
-  let gains = 0, losses = 0;
-  for (let i = n - 14; i < n; i++) {
+  if (n <= period + 1) return 50;
+  let gainSum = 0, lossSum = 0;
+  for (let i = 1; i <= period; i++) {
     const d = closes[i] - closes[i - 1];
-    if (d > 0) gains += d;
-    else losses -= d;
+    if (d > 0) gainSum += d;
+    else if (d < 0) lossSum -= d;
   }
-  if (losses === 0) return gains > 0 ? 100 : 50;
-  return 100 - 100 / (1 + gains / losses);
+  let avgGain = gainSum / period;
+  let avgLoss = lossSum / period;
+  for (let i = period + 1; i < n; i++) {
+    const d = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + (d > 0 ? d : 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + (d < 0 ? -d : 0)) / period;
+  }
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
 }
 
 function calcZScore(closes: number[], period = 20): { z: number; ok: boolean } {
@@ -840,9 +910,12 @@ function findRecentSwings(candles: Candle[], lookback = 40) {
     if (h >= slice[i - 1].high && h >= slice[i - 2].high && h >= slice[i + 1].high && h >= slice[i + 2].high) highs.push(h);
     if (l <= slice[i - 1].low && l <= slice[i - 2].low && l <= slice[i + 1].low && l <= slice[i + 2].low) lows.push(l);
   }
-  const hiMax = slice.reduce((m, c) => Math.max(m, c.high), -Infinity);
-  const loMin = slice.reduce((m, c) => Math.min(m, c.low), Infinity);
-  return { highs, lows, hiMax, loMin };
+  let hiMax = -Infinity, loMin = Infinity, hiIdx = 0, loIdx = 0;
+  for (let i = 0; i < slice.length; i++) {
+    if (slice[i].high > hiMax) { hiMax = slice[i].high; hiIdx = i; }
+    if (slice[i].low < loMin) { loMin = slice[i].low; loIdx = i; }
+  }
+  return { highs, lows, hiMax, loMin, hiIdx, loIdx };
 }
 
 function detectMarketRegime(candles: Candle[]): RegimeInfo {
@@ -948,12 +1021,17 @@ function evaluateUnified20Confluence(
         break;
       }
       case "ai_liq_cascade": {
+        const priorSlice = candles.slice(-Math.min(25, n), -1);
+        const pLow = priorSlice.length ? priorSlice.reduce((m, c) => Math.min(m, c.low), Infinity) : swings.loMin;
+        const pHigh = priorSlice.length ? priorSlice.reduce((m, c) => Math.max(m, c.high), -Infinity) : swings.hiMax;
+        const bullSweep = last.low < pLow && last.close > pLow && last.close > last.open && volRatio >= 1.1 && lastClose >= ema20[n - 1] * 0.996;
+        const bearSweep = last.high > pHigh && last.close < pHigh && last.close < last.open && volRatio >= 1.1 && lastClose <= ema20[n - 1] * 1.004;
         const dHigh = swings.hiMax > 0 ? (swings.hiMax - lastClose) / lastClose : 1;
         const dLow = swings.loMin > 0 ? (lastClose - swings.loMin) / lastClose : 1;
-        if (dLow < 0.012 && last.close > last.open && volRatio >= 1.05) indicators.push(mkRes(def, "LONG", clamp(0.45 + (volRatio - 1) * 0.35, 0.45, 0.95), true, "Sell-side reclaim", effWeight));
-        else if (dHigh < 0.012 && last.close < last.open && volRatio >= 1.05) indicators.push(mkRes(def, "SHORT", clamp(0.45 + (volRatio - 1) * 0.35, 0.45, 0.95), true, "Buy-side rejection", effWeight));
-        else if (dHigh > dLow * 1.6 && last.close > ema20[n - 1]) indicators.push(mkRes(def, "LONG", 0.45, true, "Upside liquidity magnet", effWeight));
-        else if (dLow > dHigh * 1.6 && last.close < ema20[n - 1]) indicators.push(mkRes(def, "SHORT", 0.45, true, "Downside liquidity magnet", effWeight));
+        if (bullSweep) indicators.push(mkRes(def, "LONG", clamp(0.6 + (volRatio - 1) * 0.25, 0.6, 0.95), true, "Sell-side sweep & reclaim", effWeight));
+        else if (bearSweep) indicators.push(mkRes(def, "SHORT", clamp(0.6 + (volRatio - 1) * 0.25, 0.6, 0.95), true, "Buy-side sweep & reject", effWeight));
+        else if (dHigh > Math.max(0.015, dLow * 1.6) && last.close > ema20[n - 1] && ema20[n - 1] > ema50[n - 1]) indicators.push(mkRes(def, "LONG", 0.5, true, "Open upside runway", effWeight));
+        else if (dLow > Math.max(0.015, dHigh * 1.6) && last.close < ema20[n - 1] && ema20[n - 1] < ema50[n - 1]) indicators.push(mkRes(def, "SHORT", 0.5, true, "Open downside runway", effWeight));
         else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Balanced liquidity", effWeight));
         break;
       }
@@ -979,9 +1057,11 @@ function evaluateUnified20Confluence(
         for (const c of sl) { const v = Math.max(0, c.volume); pv += ((c.high + c.low + c.close) / 3) * v; vs += v; }
         const poc = vs > 0 ? pv / vs : lastClose;
         const dp = poc > 0 ? ((lastClose - poc) / poc) * 100 : 0;
-        if (dp < -0.5 && last.close > last.open) indicators.push(mkRes(def, "LONG", clamp(Math.abs(dp) / 3, 0.35, 0.85), true, "Discount to value area", effWeight));
-        else if (dp > 0.5 && last.close < last.open) indicators.push(mkRes(def, "SHORT", clamp(Math.abs(dp) / 3, 0.35, 0.85), true, "Premium to value area", effWeight));
-        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Near value area", effWeight));
+        if (dp >= 0.1 && dp <= 2.2 && last.close > last.open && ema20[n - 1] >= ema50[n - 1]) indicators.push(mkRes(def, "LONG", clamp(0.45 + dp / 4, 0.45, 0.85), true, "Accepted above value POC", effWeight));
+        else if (dp <= -0.1 && dp >= -2.2 && last.close < last.open && ema20[n - 1] <= ema50[n - 1]) indicators.push(mkRes(def, "SHORT", clamp(0.45 + Math.abs(dp) / 4, 0.45, 0.85), true, "Accepted below value POC", effWeight));
+        else if (dp < -0.5 && last.close > last.open && last.close >= ema20[n - 1]) indicators.push(mkRes(def, "LONG", clamp(Math.abs(dp) / 3, 0.35, 0.8), true, "Discount reclaim to POC", effWeight));
+        else if (dp > 0.5 && last.close < last.open && last.close <= ema20[n - 1]) indicators.push(mkRes(def, "SHORT", clamp(Math.abs(dp) / 3, 0.35, 0.8), true, "Premium reject to POC", effWeight));
+        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "At/extended from value area", effWeight));
         break;
       }
       case "ai_finbert_guard":
@@ -1013,36 +1093,65 @@ function evaluateUnified20Confluence(
         break;
       }
       case "check_fvg_breaker": {
-        let bull = false, bear = false;
-        for (let i = Math.max(2, n - 12); i < n; i++) {
-          if (candles[i].low > candles[i - 2].high) bull = true;
-          if (candles[i].high < candles[i - 2].low) bear = true;
+        let bullIdx = -1, bearIdx = -1;
+        const start = Math.max(2, n - 20);
+        for (let i = n - 1; i >= start; i--) {
+          if (bullIdx === -1 && candles[i].low > candles[i - 2].high * 1.0005) {
+            let filled = false;
+            for (let k = i + 1; k < n; k++) {
+              if (candles[k].low <= candles[i - 2].high) { filled = true; break; }
+            }
+            if (!filled) bullIdx = i;
+          }
+          if (bearIdx === -1 && candles[i].high < candles[i - 2].low * 0.9995) {
+            let filled = false;
+            for (let k = i + 1; k < n; k++) {
+              if (candles[k].high >= candles[i - 2].low) { filled = true; break; }
+            }
+            if (!filled) bearIdx = i;
+          }
+          if (bullIdx !== -1 && bearIdx !== -1) break;
         }
-        if (bull && !bear && lastClose >= ema20[n - 1] * 0.996) indicators.push(mkRes(def, "LONG", 0.8, true, "Bullish FVG", effWeight));
-        else if (bear && !bull && lastClose <= ema20[n - 1] * 1.004) indicators.push(mkRes(def, "SHORT", 0.8, true, "Bearish FVG", effWeight));
-        else if (bull && bear) indicators.push(mkRes(def, lastClose > ema20[n - 1] ? "LONG" : "SHORT", 0.4, true, "Competing FVGs", effWeight));
-        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "No active FVG", effWeight));
+        const bull = bullIdx !== -1;
+        const bear = bearIdx !== -1;
+        const tUp = ema20[n - 1] >= ema50[n - 1];
+        const tDn = ema20[n - 1] <= ema50[n - 1];
+        if (bull && !bear && tUp && lastClose >= ema20[n - 1]) indicators.push(mkRes(def, "LONG", 0.82, true, "Trend-aligned bull FVG", effWeight));
+        else if (bear && !bull && tDn && lastClose <= ema20[n - 1]) indicators.push(mkRes(def, "SHORT", 0.82, true, "Trend-aligned bear FVG", effWeight));
+        else if (bull && bear) {
+          if (bullIdx > bearIdx && tUp && lastClose >= ema20[n - 1]) indicators.push(mkRes(def, "LONG", 0.62, true, "Newer aligned bull FVG", effWeight));
+          else if (bearIdx > bullIdx && tDn && lastClose <= ema20[n - 1]) indicators.push(mkRes(def, "SHORT", 0.62, true, "Newer aligned bear FVG", effWeight));
+          else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Conflicting FVGs", effWeight));
+        } else indicators.push(mkRes(def, "NEUTRAL", 0, true, "No aligned FVG", effWeight));
         break;
       }
       case "check_fib_golden_pocket": {
         const range = swings.hiMax - swings.loMin;
         if (range <= 0) { indicators.push(mkRes(def, "NEUTRAL", 0, true, "Zero range", effWeight)); break; }
-        const pos = (lastClose - swings.loMin) / range;
-        if (pos >= 0.30 && pos <= 0.45 && last.close >= last.open) indicators.push(mkRes(def, "LONG", 0.78, true, "Bullish Fib pocket", effWeight));
-        else if (pos >= 0.55 && pos <= 0.70 && last.close <= last.open) indicators.push(mkRes(def, "SHORT", 0.78, true, "Bearish Fib pocket", effWeight));
-        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Outside Fib pocket", effWeight));
+        const impulseUp = swings.loIdx < swings.hiIdx;
+        if (impulseUp) {
+          const retrace = (swings.hiMax - lastClose) / range;
+          if (retrace >= 0.382 && retrace <= 0.68 && last.close >= last.open && lastClose >= ema50[n - 1] * 0.996) indicators.push(mkRes(def, "LONG", retrace >= 0.5 ? 0.82 : 0.62, true, "Bullish Fib pullback", effWeight));
+          else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Outside bull Fib zone", effWeight));
+        } else {
+          const retrace = (lastClose - swings.loMin) / range;
+          if (retrace >= 0.382 && retrace <= 0.68 && last.close <= last.open && lastClose <= ema50[n - 1] * 1.004) indicators.push(mkRes(def, "SHORT", retrace >= 0.5 ? 0.82 : 0.62, true, "Bearish Fib pullback", effWeight));
+          else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Outside bear Fib zone", effWeight));
+        }
         break;
       }
       case "check_wyckoff": {
         if (!prev) { indicators.push(mkRes(def, "NEUTRAL", 0, false, "Insufficient bars", effWeight)); break; }
-        const prior = candles.slice(-Math.min(35, n), -2);
+        const prior = candles.slice(-Math.min(25, n), -2);
         const pLow = prior.reduce((m, c) => Math.min(m, c.low), Infinity);
         const pHigh = prior.reduce((m, c) => Math.max(m, c.high), -Infinity);
-        const spring = (last.low < pLow && last.close > pLow) || (prev.low < pLow && last.close > pLow);
-        const utad = (last.high > pHigh && last.close < pHigh) || (prev.high > pHigh && last.close < pHigh);
-        if (spring && !utad) indicators.push(mkRes(def, "LONG", 0.88, true, "Wyckoff Spring", effWeight));
-        else if (utad && !spring) indicators.push(mkRes(def, "SHORT", 0.88, true, "Wyckoff UTAD", effWeight));
-        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "No Spring/UTAD", effWeight));
+        const spring = ((last.low < pLow && last.close > pLow) || (prev.low < pLow && last.close > pLow)) && last.close > last.open;
+        const utad = ((last.high > pHigh && last.close < pHigh) || (prev.high > pHigh && last.close < pHigh)) && last.close < last.open;
+        const strongBear = regime === "TRENDING" && regimeInfo.adx >= 25 && ema20[n - 1] < ema50[n - 1];
+        const strongBull = regime === "TRENDING" && regimeInfo.adx >= 25 && ema20[n - 1] > ema50[n - 1];
+        if (spring && !utad && !strongBear) indicators.push(mkRes(def, "LONG", 0.88, true, "Wyckoff Spring", effWeight));
+        else if (utad && !spring && !strongBull) indicators.push(mkRes(def, "SHORT", 0.88, true, "Wyckoff UTAD", effWeight));
+        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "No aligned Spring/UTAD", effWeight));
         break;
       }
       case "zscore_20": {
@@ -1050,33 +1159,49 @@ function evaluateUnified20Confluence(
         const z = zInfo.z;
         const extL = z >= CONFIG.hardGates.zscoreExtremeAbs;
         const extS = z <= -CONFIG.hardGates.zscoreExtremeAbs;
-        const v: Vote = z <= -0.9 && !extS ? "LONG" : z >= 0.9 && !extL ? "SHORT" : "NEUTRAL";
+        let v: Vote = "NEUTRAL";
+        if (regime === "RANGING") {
+          v = z <= -1.0 && !extS ? "LONG" : z >= 1.0 && !extL ? "SHORT" : "NEUTRAL";
+        }
         const str = v === "NEUTRAL" ? 0 : clamp(Math.abs(z) / 2.2, 0.35, 0.85);
-        indicators.push(mkRes(def, v, str, true, `Z=${z.toFixed(2)}`, effWeight, extL || extS, extL ? "LONG" : extS ? "SHORT" : null));
+        indicators.push(mkRes(def, v, str, true, `Z=${z.toFixed(2)} [${regime}]`, effWeight, extL || extS, extL ? "LONG" : extS ? "SHORT" : null));
         break;
       }
       case "ttm_squeeze": {
-        const bb = closes.slice(-20);
-        const sd = stdDev(bb, mean(bb));
-        const squeezing = sd * 4 <= atr14 * 3.0 && atr14 > 0;
+        const atr20Arr = atrSeries(candles, 20);
+        const isSqz = (endIdx: number) => {
+          if (endIdx < 20) return false;
+          const sl = closes.slice(endIdx - 19, endIdx + 1);
+          const sd = stdDev(sl, mean(sl));
+          const a = atr20Arr[endIdx] || atr14;
+          return sd * 4.0 < a * 3.0 && a > 0;
+        };
+        const sqzNow = isSqz(n - 1);
+        const sqzFired = !sqzNow && (isSqz(n - 2) || isSqz(n - 3) || isSqz(n - 4));
         const mom = n >= 13 ? lastClose - closes[n - 13] : 0;
-        if (mom > 0 && (squeezing || volRatio >= 1.1)) indicators.push(mkRes(def, "LONG", squeezing ? 0.85 : 0.55, true, "Bullish squeeze", effWeight));
-        else if (mom < 0 && (squeezing || volRatio >= 1.1)) indicators.push(mkRes(def, "SHORT", squeezing ? 0.85 : 0.55, true, "Bearish squeeze", effWeight));
-        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "No squeeze momentum", effWeight));
+        const momPrev = n >= 14 ? closes[n - 2] - closes[n - 14] : mom;
+        const momRising = mom > momPrev;
+        if (sqzNow) indicators.push(mkRes(def, "NEUTRAL", 0, true, "Squeeze coiled", effWeight));
+        else if (sqzFired && mom > 0 && momRising) indicators.push(mkRes(def, "LONG", 0.9, true, "Squeeze fired bull", effWeight));
+        else if (sqzFired && mom < 0 && !momRising) indicators.push(mkRes(def, "SHORT", 0.9, true, "Squeeze fired bear", effWeight));
+        else if (mom > 0 && momRising && volRatio >= 1.05) indicators.push(mkRes(def, "LONG", 0.55, true, "Bullish expansion", effWeight));
+        else if (mom < 0 && !momRising && volRatio >= 1.05) indicators.push(mkRes(def, "SHORT", 0.55, true, "Bearish expansion", effWeight));
+        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "No squeeze expansion", effWeight));
         break;
       }
       case "mfi_14": {
         if (!mfiInfo.ok) { indicators.push(mkRes(def, "NEUTRAL", 0, false, "Insufficient bars", effWeight)); break; }
         const m = mfiInfo.mfi;
-        if (m >= 53 && m <= 78) indicators.push(mkRes(def, "LONG", clamp((m - 50) / 25, 0.35, 0.85), true, `MFI ${m.toFixed(1)}`, effWeight));
-        else if (m <= 47 && m >= 22) indicators.push(mkRes(def, "SHORT", clamp((50 - m) / 25, 0.35, 0.85), true, `MFI ${m.toFixed(1)}`, effWeight));
-        else if (m < 22) indicators.push(mkRes(def, "LONG", 0.7, true, `MFI OS ${m.toFixed(1)}`, effWeight));
-        else if (m > 78) indicators.push(mkRes(def, "SHORT", 0.7, true, `MFI OB ${m.toFixed(1)}`, effWeight));
+        const mRising = m >= mfiInfo.prevMfi;
+        if (m >= 53 && m <= 78 && (mRising || m >= 60)) indicators.push(mkRes(def, "LONG", clamp((m - 50) / 25, 0.35, 0.85), true, `MFI ${m.toFixed(1)}`, effWeight));
+        else if (m <= 47 && m >= 22 && (!mRising || m <= 40)) indicators.push(mkRes(def, "SHORT", clamp((50 - m) / 25, 0.35, 0.85), true, `MFI ${m.toFixed(1)}`, effWeight));
+        else if (m < 22 && mRising && last.close > last.open) indicators.push(mkRes(def, "LONG", 0.65, true, `MFI OS turn ${m.toFixed(1)}`, effWeight));
+        else if (m > 78 && !mRising && last.close < last.open) indicators.push(mkRes(def, "SHORT", 0.65, true, `MFI OB turn ${m.toFixed(1)}`, effWeight));
         else indicators.push(mkRes(def, "NEUTRAL", 0, true, `MFI ${m.toFixed(1)}`, effWeight));
         break;
       }
       case "supertrend":
-        indicators.push(stInfo.ok ? mkRes(def, stInfo.dir, stInfo.flip ? 0.95 : 0.75, true, `ST ${stInfo.dir}`, effWeight) : mkRes(def, "NEUTRAL", 0, false, "No ST", effWeight));
+        indicators.push(stInfo.ok ? mkRes(def, stInfo.dir, stInfo.flip ? 0.95 : 0.78, true, `ST ${stInfo.dir}`, effWeight) : mkRes(def, "NEUTRAL", 0, false, "No ST", effWeight));
         break;
       case "adx_filter":
         if (!adxInfo.ok) indicators.push(mkRes(def, "NEUTRAL", 0, false, "No ADX", effWeight));
@@ -1088,12 +1213,12 @@ function evaluateUnified20Confluence(
         const ll = swings.lows.length ? swings.lows[swings.lows.length - 1] : swings.loMin;
         const ph = swings.highs.length >= 2 ? swings.highs[swings.highs.length - 2] : lh;
         const pl = swings.lows.length >= 2 ? swings.lows[swings.lows.length - 2] : ll;
-        const bosB = lastClose > ph && lastClose > ema20[n - 1];
-        const bosS = lastClose < pl && lastClose < ema20[n - 1];
-        const hhhl = lh > ph && ll >= pl * 0.998;
-        const lllh = ll < pl && lh <= ph * 1.002;
-        if (bosB || hhhl) indicators.push(mkRes(def, "LONG", bosB ? 0.9 : 0.65, true, bosB ? "Bullish BOS" : "HH/HL", effWeight));
-        else if (bosS || lllh) indicators.push(mkRes(def, "SHORT", bosS ? 0.9 : 0.65, true, bosS ? "Bearish BOS" : "LL/LH", effWeight));
+        const bosB = lastClose > lh && last.close > last.open && lastClose > ema20[n - 1];
+        const bosS = lastClose < ll && last.close < last.open && lastClose < ema20[n - 1];
+        const hhhl = lh > ph && ll >= pl * 0.998 && lastClose >= ema20[n - 1];
+        const lllh = ll < pl && lh <= ph * 1.002 && lastClose <= ema20[n - 1];
+        if (bosB || hhhl) indicators.push(mkRes(def, "LONG", bosB ? 0.92 : 0.65, true, bosB ? "Bullish BOS" : "HH/HL", effWeight));
+        else if (bosS || lllh) indicators.push(mkRes(def, "SHORT", bosS ? 0.92 : 0.65, true, bosS ? "Bearish BOS" : "LL/LH", effWeight));
         else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Ranging structure", effWeight));
         break;
       }
@@ -1103,9 +1228,11 @@ function evaluateUnified20Confluence(
         const avgR = mean(rets);
         const pos = rets.filter((r) => r > 0).length;
         const neg = rets.filter((r) => r < 0).length;
-        if (avgR > 0.0008 && pos >= 7) indicators.push(mkRes(def, "LONG", clamp(pos / 12, 0.4, 0.85), true, `GAF ${pos}/12 up`, effWeight));
-        else if (avgR < -0.0008 && neg >= 7) indicators.push(mkRes(def, "SHORT", clamp(neg / 12, 0.4, 0.85), true, `GAF ${neg}/12 down`, effWeight));
-        else indicators.push(mkRes(def, "NEUTRAL", 0, true, "Mixed matrix", effWeight));
+        const notClimaxUp = pos <= 9 && avgR <= 0.008;
+        const notClimaxDn = neg <= 9 && avgR >= -0.008;
+        if (avgR > 0.0005 && pos >= 6 && notClimaxUp && lastClose >= ema20[n - 1]) indicators.push(mkRes(def, "LONG", clamp(pos / 11, 0.4, 0.82), true, `GAF ${pos}/12 up`, effWeight));
+        else if (avgR < -0.0005 && neg >= 6 && notClimaxDn && lastClose <= ema20[n - 1]) indicators.push(mkRes(def, "SHORT", clamp(neg / 11, 0.4, 0.82), true, `GAF ${neg}/12 down`, effWeight));
+        else indicators.push(mkRes(def, "NEUTRAL", 0, true, pos > 9 || neg > 9 ? "Climax streak" : "Mixed matrix", effWeight));
         break;
       }
     }
@@ -1121,12 +1248,20 @@ function evaluateUnified20Confluence(
     else if (hLast < he20[hc.length - 1] && he20[hc.length - 1] <= he50[hc.length - 1] * 1.002) htfBias = "SHORT";
   }
 
+  const EVENT_INDICATOR_IDS = new Set([
+    "check_wyckoff",
+    "check_fib_golden_pocket",
+    "check_fvg_breaker",
+    "ai_liq_cascade",
+    "ai_gex_max_pain",
+  ]);
   const cLong: Partial<Record<ClusterId, number>> = {};
   const cShort: Partial<Record<ClusterId, number>> = {};
   const cMax: Partial<Record<ClusterId, number>> = {};
   for (const ind of indicators) {
     if (!ind.dataQualityOk || ind.effectiveWeight <= 0) continue;
     if (ind.role === "GATE" && ind.vote === "NEUTRAL") continue;
+    if (EVENT_INDICATOR_IDS.has(ind.id) && ind.vote === "NEUTRAL") continue;
     cMax[ind.cluster] = (cMax[ind.cluster] || 0) + ind.effectiveWeight;
     if (ind.vote === "LONG") cLong[ind.cluster] = (cLong[ind.cluster] || 0) + ind.effectiveWeight * ind.strength;
     if (ind.vote === "SHORT") cShort[ind.cluster] = (cShort[ind.cluster] || 0) + ind.effectiveWeight * ind.strength;
@@ -1150,9 +1285,23 @@ function evaluateUnified20Confluence(
     else if (last.close < last.open) shortScore = clamp(shortScore + 4, 0, 100);
   }
 
+  const ema20Now = ema20[n - 1] || lastClose;
+  const ema50Now = ema50[n - 1] || lastClose;
+  const ema20StretchPct = ema20Now > 0 ? (Math.abs(lastClose - ema20Now) / ema20Now) * 100 : 0;
+  if (ema20StretchPct >= 0.15 && ema20StretchPct <= 0.85 && volRatio >= 1.0 && last) {
+    if (ema20Now > ema50Now && lastClose >= ema20Now && last.close > last.open && (htfBias === "LONG" || htfBias === "NEUTRAL")) {
+      longScore = clamp(longScore + 5, 0, 100);
+    } else if (ema20Now < ema50Now && lastClose <= ema20Now && last.close < last.open && (htfBias === "SHORT" || htfBias === "NEUTRAL")) {
+      shortScore = clamp(shortScore + 5, 0, 100);
+    }
+  }
+
   const direction: Direction = longScore >= shortScore ? "LONG" : "SHORT";
   const activeScore = direction === "LONG" ? longScore : shortScore;
   const opposingScore = direction === "LONG" ? shortScore : longScore;
+  const activeDirectionalCount = indicators.filter(
+    (i) => i.dataQualityOk && i.effectiveWeight > 0 && i.vote === direction
+  ).length;
   const dataQualityCount = indicators.filter((i) => i.dataQualityOk).length;
   const dataQualityOk = dataQualityCount >= CONFIG.scoring.minDataQualityIndicators;
   const activeBlocks = indicators
@@ -1161,19 +1310,33 @@ function evaluateUnified20Confluence(
 
   const minScore = CONFIG.scoring.minConfluenceByRegime[regime];
   const rsi14Now = calcRsi14(closes);
-  const ema20Now = ema20[n - 1] || lastClose;
-  const ema50Now = ema50[n - 1] || lastClose;
-  const ema20StretchPct = ema20Now > 0 ? (Math.abs(lastClose - ema20Now) / ema20Now) * 100 : 0;
 
+  const minDir = CONFIG.entryTiming.minActiveDirectionalCount;
   const rejectionReasons: string[] = [];
   if (!dataQualityOk) rejectionReasons.push(`data_quality(${dataQualityCount}/${CONFIG.scoring.minDataQualityIndicators})`);
   if (activeBlocks.length > 0) rejectionReasons.push(...activeBlocks);
+  if (activeDirectionalCount < minDir) rejectionReasons.push(`weak_directional_evidence(${activeDirectionalCount}/${minDir})`);
   if (activeScore < minScore) rejectionReasons.push(`score_below_min(${activeScore.toFixed(1)}<${minScore})`);
   if (activeScore - opposingScore < CONFIG.scoring.requireDirectionalLeadPct) {
     rejectionReasons.push(`weak_directional_lead(${(activeScore - opposingScore).toFixed(1)}<${CONFIG.scoring.requireDirectionalLeadPct})`);
   }
 
   const isLong = direction === "LONG";
+  if (CONFIG.entryTiming.blockRangingChop && regime === "RANGING") {
+    rejectionReasons.push(`ranging_chop_blocked(ADX=${regimeInfo.adx.toFixed(1)})`);
+  }
+  if (CONFIG.entryTiming.requireSupertrendAlign) {
+    const stInd = indicators.find((i) => i.id === "supertrend");
+    if (stInd && stInd.dataQualityOk && stInd.vote !== direction) {
+      rejectionReasons.push(`supertrend_mismatch(${stInd.vote})`);
+    }
+  }
+  if (CONFIG.entryTiming.blockMfiOpposing) {
+    const mfiInd = indicators.find((i) => i.id === "mfi_14");
+    if (mfiInd && mfiInd.dataQualityOk && mfiInd.vote !== "NEUTRAL" && mfiInd.vote !== direction) {
+      rejectionReasons.push(`mfi_opposing(${mfiInd.vote})`);
+    }
+  }
   if (CONFIG.entryTiming.requireHtfAlign && htfBias !== "NEUTRAL" && htfBias !== direction) rejectionReasons.push(`htf_counter_trend(${htfBias})`);
   if (CONFIG.entryTiming.requireEmaTrendAlign) {
     if (isLong && ema20Now < ema50Now) rejectionReasons.push("ema_trend_bearish");
@@ -1183,8 +1346,16 @@ function evaluateUnified20Confluence(
     if (isLong && last.close <= last.open) rejectionReasons.push("candle_not_bullish_confirm");
     if (!isLong && last.close >= last.open) rejectionReasons.push("candle_not_bearish_confirm");
   }
-  if (ema20StretchPct > CONFIG.entryTiming.maxEma20StretchPct) rejectionReasons.push(`ema20_extended(${ema20StretchPct.toFixed(2)}%)`);
-  if (regime === "TRENDING" && regimeInfo.adx < CONFIG.entryTiming.minAdxForTrendEntry) rejectionReasons.push(`weak_trend_adx(${regimeInfo.adx.toFixed(1)})`);
+  const maxStretchDynamic = Math.min(
+    CONFIG.entryTiming.maxEma20StretchCapPct,
+    Math.max(CONFIG.entryTiming.maxEma20StretchPct, regimeInfo.atrPct * CONFIG.entryTiming.maxEma20StretchAtrMult)
+  );
+  if (ema20StretchPct > maxStretchDynamic) rejectionReasons.push(`ema20_extended(${ema20StretchPct.toFixed(2)}%>${maxStretchDynamic.toFixed(2)}%)`);
+  if (regimeInfo.adx < CONFIG.entryTiming.minAdxForTrendEntry) rejectionReasons.push(`weak_trend_adx(${regimeInfo.adx.toFixed(1)})`);
+  if (timeframe === "1h") {
+    if (htfBias !== direction) rejectionReasons.push(`1h_requires_4h_htf_align(${htfBias})`);
+    if (regimeInfo.adx < 28) rejectionReasons.push(`1h_weak_adx(${regimeInfo.adx.toFixed(1)}<28)`);
+  }
   if (isLong && rsi14Now > CONFIG.entryTiming.maxLongRsi) rejectionReasons.push(`rsi_chasing_long(${rsi14Now.toFixed(1)})`);
   if (!isLong && rsi14Now < CONFIG.entryTiming.minShortRsi) rejectionReasons.push(`rsi_chasing_short(${rsi14Now.toFixed(1)})`);
 
@@ -1234,10 +1405,11 @@ function computeBalancedRiskPlan(
   const leverage = clamp(Math.round(rp.targetRiskRoiPct / slDistancePct), rp.minLeverage, rp.maxLeverage);
   const slRoiPct = slDistancePct * leverage;
 
-  // Exact +10% ROI target price formula: 0.10 / leverage
-  const tp1MovePct = rp.tp1RoiPct / leverage;
-  const tp2MovePct = tp1MovePct * rp.tp2MultipleOfTp1;
-  const tp3MovePct = tp1MovePct * rp.tp3MultipleOfTp1;
+  // Fee-adjusted NET +10% / +20% / +30% ROI target prices (includes 0.10% round-trip fee)
+  const tp1NetMovePct = rp.tp1RoiPct / leverage;
+  const tp1MovePct = tp1NetMovePct + ROUND_TRIP_FEE_PCT;
+  const tp2MovePct = tp1NetMovePct * rp.tp2MultipleOfTp1 + ROUND_TRIP_FEE_PCT;
+  const tp3MovePct = tp1NetMovePct * rp.tp3MultipleOfTp1 + ROUND_TRIP_FEE_PCT;
   const tp1 = roundPrice(isLong ? entryPrice * (1 + tp1MovePct / 100) : Math.max(0.00001, entryPrice * (1 - tp1MovePct / 100)), tickSize);
   const tp2 = roundPrice(isLong ? entryPrice * (1 + tp2MovePct / 100) : Math.max(0.00001, entryPrice * (1 - tp2MovePct / 100)), tickSize);
   const tp3 = roundPrice(isLong ? entryPrice * (1 + tp3MovePct / 100) : Math.max(0.00001, entryPrice * (1 - tp3MovePct / 100)), tickSize);
@@ -1247,13 +1419,21 @@ function computeBalancedRiskPlan(
     : entry > 0 && stopLoss > entry && tp1 > 0 && tp1 < entry && tp2 > 0 && tp2 < tp1 && tp3 > 0 && tp3 < tp2;
   if (!validGeometry) return { valid: false, reason: "invalid_sl_tp_geometry" };
 
-  const tp1RoiPct = Number((tp1MovePct * leverage).toFixed(1));
-  const tp2RoiPct = Number((tp2MovePct * leverage).toFixed(1));
-  const tp3RoiPct = Number((tp3MovePct * leverage).toFixed(1));
+  const tp1RoiPct = Number(((tp1MovePct - ROUND_TRIP_FEE_PCT) * leverage).toFixed(1));
+  const tp2RoiPct = Number(((tp2MovePct - ROUND_TRIP_FEE_PCT) * leverage).toFixed(1));
+  const tp3RoiPct = Number(((tp3MovePct - ROUND_TRIP_FEE_PCT) * leverage).toFixed(1));
   const tp1Rr = tp1RoiPct / Math.max(0.01, slRoiPct);
   const plannedRr = tp2RoiPct / Math.max(0.01, slRoiPct);
   if (tp1Rr < rp.minTp1Rr) return { valid: false, reason: `tp1_rr_below_min(${tp1Rr.toFixed(2)})` };
   if (plannedRr < rp.minPlannedRr) return { valid: false, reason: `planned_rr_below_min(${plannedRr.toFixed(2)})` };
+
+  const tp1DistPrice = Math.abs(tp1 - entry);
+  let roomToSwingRatio = 1;
+  if (isLong && Number.isFinite(swingHigh) && swingHigh > entry && tp1DistPrice > 0) {
+    roomToSwingRatio = (swingHigh - entry) / tp1DistPrice;
+  } else if (!isLong && Number.isFinite(swingLow) && swingLow > 0 && swingLow < entry && tp1DistPrice > 0) {
+    roomToSwingRatio = (entry - swingLow) / tp1DistPrice;
+  }
 
   return {
     valid: true, direction, entryPrice: entry, stopLoss, tp1, tp2, tp3, leverage,
@@ -1262,6 +1442,7 @@ function computeBalancedRiskPlan(
     tp1RoiPct, tp2RoiPct, tp3RoiPct,
     tp1Rr: Number(tp1Rr.toFixed(2)),
     plannedRr: Number(plannedRr.toFixed(2)),
+    roomToSwingRatio: Number(clamp(roomToSwingRatio, 0, 5).toFixed(2)),
     riskRewardRatio: `1:${plannedRr.toFixed(2)}`,
   };
 }
@@ -1369,9 +1550,15 @@ async function monitorActiveSignals(
   const activeRows = (rows || []) as AcsbSignalRow[];
   if (activeRows.length === 0) return stats;
 
+  const isPriceSaneVsRef = (px: number, ref: number, maxRatio = MAX_LIVE_TICK_DEVIATION_RATIO): boolean => {
+    if (!Number.isFinite(px) || px <= 0 || !Number.isFinite(ref) || ref <= 0) return false;
+    return Math.abs(px - ref) / ref <= maxRatio;
+  };
+
   // Group candle fetches once per symbol/timeframe
   const candleCache = new Map<string, Candle[]>();
   for (const row of activeRows) {
+    if (!isValidFuturesUsdtPair(row.symbol)) continue;
     const tf: Timeframe = String(row.timeframe).toLowerCase() === "1h" ? "1h" : "15m";
     const key = `${row.symbol}_${tf}`;
     if (!candleCache.has(key)) {
@@ -1386,6 +1573,7 @@ async function monitorActiveSignals(
 
   const nowMs = Date.now();
   for (const row of activeRows) {
+    if (!isValidFuturesUsdtPair(row.symbol)) continue;
     stats.checked++;
     const isLong = row.direction === "LONG";
     const tf: Timeframe = String(row.timeframe).toLowerCase() === "1h" ? "1h" : "15m";
@@ -1397,82 +1585,140 @@ async function monitorActiveSignals(
     const lev = Math.max(1, Number(row.recommended_leverage) || 5);
     if (!Number.isFinite(entry) || entry <= 0) continue;
 
-    // Exact leverage-based 10% ROI target price
-    const tp1Target = row.tp1 > 0 ? row.tp1 : isLong ? entry * (1 + 0.10 / lev) : entry * (1 - 0.10 / lev);
+    // Fee-adjusted NET +10% ROI target price fallback (includes 0.10% round-trip fee)
+    const tp1Target = row.tp1 > 0
+      ? row.tp1
+      : isLong
+        ? entry * (1 + (0.10 / lev) + (ROUND_TRIP_FEE_PCT / 100))
+        : entry * (1 - (0.10 / lev) - (ROUND_TRIP_FEE_PCT / 100));
     let activeSl = Number(row.stop_loss);
-    let roi10Hit = Boolean(row.roi_10_hit || row.tp1_hit || (Number(row.peak_roi_pct) || 0) >= 10);
+    let roi10Hit = Boolean(row.roi_10_hit || row.tp1_hit);
     let roi10HitAt = row.roi_10_hit_at ?? row.tp1_hit_at ?? null;
     let tp1Hit = Boolean(row.tp1_hit);
     let tp1HitAt = row.tp1_hit_at ?? null;
     let tp2Hit = Boolean(row.tp2_hit);
     let tp3Hit = Boolean(row.tp3_hit);
     let slTrailed = Boolean(row.sl_trailed_to_breakeven);
-    let highSince = Math.max(Number(row.high_since_signal) || entry, entry);
-    let lowSince = Math.min(Number(row.low_since_signal) > 0 ? Number(row.low_since_signal) : entry, entry);
-    let maxFavSpotPct = Math.max(0, Number(row.max_favorable_excursion_pct) || 0);
+    const storedHigh = Number(row.high_since_signal);
+    const storedLow = Number(row.low_since_signal);
+    const safeStoredHigh = Number.isFinite(storedHigh) && storedHigh > 0 && isPriceSaneVsRef(storedHigh, entry, 0.75) ? storedHigh : entry;
+    const safeStoredLow = Number.isFinite(storedLow) && storedLow > 0 && isPriceSaneVsRef(storedLow, entry, 0.75) ? storedLow : entry;
+    let highSince = Math.max(safeStoredHigh, entry);
+    let lowSince = Math.min(safeStoredLow, entry);
+    const storedMfe = Number(row.max_favorable_excursion_pct) || 0;
+    let maxFavSpotPct = Number.isFinite(storedMfe) && storedMfe >= 0 && storedMfe <= 100 ? storedMfe : 0;
     const newlyHitTp1 = !tp1Hit;
     const newlyHitTp2 = !tp2Hit;
 
-    let outcome: "OPEN" | "CLOSED_BE_TP1" | "LOSS_SL" = "OPEN";
+    let outcome: "OPEN" | "CLOSED_BE" | "CLOSED_BE_TP1" | "LOSS_SL" = "OPEN";
     let closedPrice = 0;
     let closedAt = 0;
     let closeReason = "";
 
     const ordered = [...candles].sort((a, b) => a.time - b.time);
+    let prevRefClose = entry;
+    let lastValidClosedPrice = entry;
     for (const bar of ordered) {
-      if (bar.time + tfMs <= row.created_at_ms) continue;
+      if (!bar || !Number.isFinite(bar.time) || !Number.isFinite(bar.close) || bar.close <= 0) continue;
+      const barCloseMs = bar.time + tfMs;
+      // Strictly evaluate ONLY closed candles opened AT OR AFTER the signal's creation timestamp
+      if (bar.time < row.created_at_ms || barCloseMs > nowMs) continue;
+
+      // Single-bar spike / outlier wick filter (>35% intra-bar range or deviation vs prior close)
+      if (
+        !Number.isFinite(bar.high) ||
+        !Number.isFinite(bar.low) ||
+        bar.low <= 0 ||
+        bar.high < bar.low ||
+        bar.high / bar.low > MAX_SINGLE_BAR_SPIKE_RATIO ||
+        !isPriceSaneVsRef(bar.high, prevRefClose, MAX_LIVE_TICK_DEVIATION_RATIO) ||
+        !isPriceSaneVsRef(bar.low, prevRefClose, MAX_LIVE_TICK_DEVIATION_RATIO)
+      ) {
+        continue;
+      }
+
+      prevRefClose = bar.close;
+      lastValidClosedPrice = bar.close;
+      const barEventTs = Math.max(row.created_at_ms, barCloseMs);
+
       if (bar.high > highSince) highSince = bar.high;
       if (bar.low < lowSince) lowSince = bar.low;
 
-      const hitSl = activeSl > 0 && (isLong ? bar.low <= activeSl : bar.high >= activeSl);
+      const isBeStop = slTrailed || (isLong ? activeSl >= entry : activeSl <= entry);
+      const isValidRealSl = Number.isFinite(activeSl) && activeSl > 0 && (isLong ? activeSl < entry : activeSl > entry);
+      const hitSl =
+        Number.isFinite(activeSl) &&
+        activeSl > 0 &&
+        (isBeStop || isValidRealSl) &&
+        (isLong ? bar.low <= activeSl : bar.high >= activeSl);
 
       // Conservative SL-first handling on same-candle conflict (before updating MFE for this bar)
       if (hitSl) {
         if (tp1Hit || roi10Hit) {
           outcome = "CLOSED_BE_TP1";
           closeReason = "BE_SL_HIT_AFTER_TP1";
-        } else {
+          closedPrice = activeSl;
+          closedAt = barEventTs;
+          break;
+        } else if (isBeStop) {
+          // Break-even exit BEFORE TP1: never classify as LOSS_SL
+          outcome = "CLOSED_BE";
+          closeReason = "BE_SL_HIT";
+          closedPrice = activeSl;
+          closedAt = barEventTs;
+          break;
+        } else if (isValidRealSl) {
+          // Strict LONG SL < entry / SHORT SL > entry guard enforced above
           outcome = "LOSS_SL";
           closeReason = "SL_HIT";
+          closedPrice = activeSl;
+          closedAt = barEventTs;
+          break;
         }
-        closedPrice = activeSl;
-        closedAt = bar.time;
-        break;
       }
 
       const favSpotPct = Math.max(0, ((isLong ? bar.high - entry : entry - bar.low) / entry) * 100);
-      if (favSpotPct > maxFavSpotPct) maxFavSpotPct = favSpotPct;
-      const favRoiPct = favSpotPct * lev;
-      const hitTp1 = !tp1Hit && ((isLong ? bar.high >= tp1Target : bar.low <= tp1Target) || favRoiPct >= 10);
+      if (favSpotPct <= 100 && favSpotPct > maxFavSpotPct) maxFavSpotPct = favSpotPct;
+      const favNetRoiPct = Math.max(0, favSpotPct - ROUND_TRIP_FEE_PCT) * lev;
+      const hitTp1 = !tp1Hit && ((isLong ? bar.high >= tp1Target : bar.low <= tp1Target) || favNetRoiPct >= 10);
 
-      // Permanently latch roi_10_hit once +10% ROI is ever reached at any leverage
-      if (!roi10Hit && favRoiPct >= 10) {
+      // Permanently latch roi_10_hit once NET +10% ROI (after 0.10% round-trip fee) is reached
+      if (!roi10Hit && favNetRoiPct >= 10) {
         roi10Hit = true;
-        roi10HitAt = roi10HitAt || bar.time;
+        roi10HitAt = roi10HitAt || barEventTs;
       }
 
       if (hitTp1) {
         tp1Hit = true;
-        tp1HitAt = tp1HitAt || bar.time;
+        tp1HitAt = tp1HitAt || barEventTs;
         roi10Hit = true;
-        roi10HitAt = roi10HitAt || bar.time;
+        roi10HitAt = roi10HitAt || barEventTs;
         slTrailed = true;
-        activeSl = entry;
+        // Fee-buffered Break-Even stop (+0.1% offsets round-trip taker fees after NET +10% ROI TP1 lock)
+        activeSl = roundPrice(isLong ? entry * (1 + ROUND_TRIP_FEE_PCT / 100) : entry * (1 - ROUND_TRIP_FEE_PCT / 100)) || entry;
       }
       if (tp1Hit && row.tp2 > 0 && (isLong ? bar.high >= row.tp2 : bar.low <= row.tp2)) tp2Hit = true;
       if (tp1Hit && row.tp3 > 0 && (isLong ? bar.high >= row.tp3 : bar.low <= row.tp3)) tp3Hit = true;
     }
 
-    const livePrice = ordered[ordered.length - 1].close;
-    const liveRoiPct = ((isLong ? livePrice - entry : entry - livePrice) / entry) * lev * 100;
-    // Never fold post-SL candles into peak_roi_pct so a stopped-out signal stays in Loss Coins
+    const latestValidCandle = [...ordered]
+      .reverse()
+      .find((c) => c && Number.isFinite(c.close) && c.close > 0 && c.low > 0 && c.high / c.low <= MAX_SINGLE_BAR_SPIKE_RATIO);
+    const livePrice =
+      latestValidCandle && isPriceSaneVsRef(latestValidCandle.close, lastValidClosedPrice, MAX_LIVE_TICK_DEVIATION_RATIO)
+        ? latestValidCandle.close
+        : lastValidClosedPrice;
+    const liveSpotPct = ((isLong ? livePrice - entry : entry - livePrice) / entry) * 100;
+    const liveRoiPct = (liveSpotPct - ROUND_TRIP_FEE_PCT) * lev;
+    const maxNetFavRoiPct = Math.max(0, maxFavSpotPct - ROUND_TRIP_FEE_PCT) * lev;
+    // Fee-adjusted NET peak ROI; never fold post-SL candles into peak_roi_pct
     const peakRoiPct = Math.max(
-      Number(row.peak_roi_pct) || 0,
-      maxFavSpotPct * lev,
+      0,
+      maxNetFavRoiPct,
       outcome === "OPEN" ? liveRoiPct : 0
     );
-    // Permanent monotonic latch: never reset roi_10_hit to false once triggered
-    if (!roi10Hit && peakRoiPct >= 10 && outcome !== "LOSS_SL") {
+    // Permanent monotonic latch: never reset roi_10_hit to false once NET +10% ROI triggered
+    if (!roi10Hit && maxNetFavRoiPct >= 10 && outcome !== "LOSS_SL" && outcome !== "CLOSED_BE") {
       roi10Hit = true;
       roi10HitAt = roi10HitAt || nowMs;
     }
@@ -1496,10 +1742,16 @@ async function monitorActiveSignals(
     };
 
     if (outcome !== "OPEN") {
-      const finalRoi = outcome === "CLOSED_BE_TP1" ? 0 : -Math.abs(Number(row.sl_roi_pct) || lev * row.sl_distance_pct);
+      // Fee-adjusted NET final ROI: BE stop (+0.10% gross buffer) nets ~0.00%, SL subtracts 0.10% * lev round-trip fee
+      const beGrossSpotPct =
+        slTrailed && activeSl !== entry ? (Math.abs(activeSl - entry) / entry) * 100 : 0;
+      const beNetRoi = Number(((beGrossSpotPct - ROUND_TRIP_FEE_PCT) * lev).toFixed(2));
+      const grossSlLossSpotPct = Math.abs(Number(row.sl_distance_pct) || (Number(row.sl_roi_pct) || 0) / lev);
+      const netSlLossRoi = -((grossSlLossSpotPct + ROUND_TRIP_FEE_PCT) * lev);
+      const finalRoi = outcome === "CLOSED_BE_TP1" || outcome === "CLOSED_BE" ? beNetRoi : netSlLossRoi;
       patch.signal_status = outcome;
       patch.closed_price = closedPrice;
-      patch.closed_at = closedAt || nowMs;
+      patch.closed_at = Math.max(row.created_at_ms, closedAt || nowMs);
       patch.close_reason = closeReason;
       patch.final_roi_pct = Number(finalRoi.toFixed(2));
     }
@@ -1516,10 +1768,10 @@ async function monitorActiveSignals(
     if (newlyHitTp1 && tp1Hit && !row.tp1_alert_sent) {
       stats.roi10Hits++;
       const msg =
-        `🎯 <b>TP1 HIT (+10% ROI) — ${pairLabel}</b> (${row.direction} ${lev}x)\n` +
+        `🎯 <b>TP1 HIT (+10% NET ROI) — ${pairLabel}</b> (${row.direction} ${lev}x)\n` +
         `Signal: <b>${escapeHtml(formatDisplaySignalId(row.id))}</b>\n` +
         `Entry: <code>$${formatPrice(entry)}</code> • Hit: <code>$${formatPrice(tp1Target)}</code>\n` +
-        `🛡 Stop Loss moved to Break-Even: <code>$${formatPrice(entry)}</code>`;
+        `🛡 Stop Loss moved to Break-Even (+0.1% fee buffer): <code>$${formatPrice(activeSl)}</code>`;
       const tg = await sendTelegramAlert(tgToken, tgChatId, msg, { replyToMessageId: row.telegram_message_id });
       if (tg.sent) patch.tp1_alert_sent = true;
     }
@@ -1553,6 +1805,39 @@ async function monitorActiveSignals(
 
     const { error: upErr } = await supabase.from("acsb_signals").update(patch).eq("id", row.id);
     if (upErr) stats.errors.push(`update_${row.id}: ${upErr.message}`);
+    else {
+      // Non-fatal mirror to AIBot Forensic trades_portfolio so closed/locked outcomes stay live
+      try {
+        const lockedWin = Boolean(row.roi_10_hit || roi10Hit || tp1Hit);
+        const slBefore10 = !lockedWin && outcome === "LOSS_SL";
+        const summaryBucket = lockedWin ? "WIN" : slBefore10 ? "LOSS" : "PENDING";
+        await supabase.from("trades_portfolio").upsert(
+          {
+            id: row.id,
+            signal_id: row.id,
+            symbol: row.symbol,
+            direction: row.direction,
+            entry_price: entry,
+            exit_price: outcome !== "OPEN" ? closedPrice : null,
+            stop_loss: activeSl,
+            recommended_leverage: lev,
+            confluence_score: Number(row.score) || 0,
+            hit_10_pct_roi: lockedWin,
+            sl_hit_before_10: slBefore10,
+            summary_bucket: summaryBucket,
+            roi_pct: Number(liveRoiPct.toFixed(2)),
+            peak_roi_pct: Number(peakRoiPct.toFixed(2)),
+            final_roi_pct: outcome !== "OPEN" ? Number((patch.final_roi_pct as number) || 0) : null,
+            close_reason: outcome !== "OPEN" ? closeReason : null,
+            closed_at_ms: outcome !== "OPEN" ? (closedAt || nowMs) : null,
+            updated_at: new Date(nowMs).toISOString(),
+          },
+          { onConflict: "id" }
+        );
+      } catch {
+        // Optional forensic mirror must never interrupt live monitoring
+      }
+    }
   }
 
   return stats;
@@ -1574,14 +1859,23 @@ type SummaryRow = Pick<
  *   3) PENDING — Neither reached +10% ROI nor hit Stop Loss yet
  */
 function classifySignalPortfolioBucket(row: Partial<SummaryRow>): PortfolioBucket {
-  const reached10Pct =
-    row.roi_10_hit === true ||
-    row.tp1_hit === true ||
-    (Number(row.peak_roi_pct) || 0) >= 10;
-  if (reached10Pct) return "ROI_10";
-
   const status = String(row.signal_status || "").toUpperCase().trim();
   const reason = String(row.close_reason || "").toUpperCase().trim();
+  const isBeOnlyExit =
+    status === "CLOSED_BE" ||
+    status === "BE_SL_HIT" ||
+    reason === "BE_SL_HIT";
+
+  const reached10Pct =
+    !isBeOnlyExit &&
+    (row.roi_10_hit === true ||
+      row.tp1_hit === true ||
+      (Number(row.peak_roi_pct) || 0) >= 10);
+  if (reached10Pct) return "ROI_10";
+
+  // Explicitly exclude legacy BE_SL_HIT / CLOSED_BE break-even rows from SL losses
+  if (isBeOnlyExit) return "PENDING";
+
   const isSlHitBefore10 =
     status === "LOSS_SL" ||
     status === "SL_HIT" ||
@@ -1662,16 +1956,37 @@ function formatTodayPortfolioSummaryHtml(summary: TodayPortfolioSummary): string
 }
 
 // ============================================================================
-// 7. HTTP ENTRY POINT — SINGLE-RUN SUPABASE EDGE FUNCTION (serve())
+// 7. HTTP ENTRY POINT — SINGLE-RUN SUPABASE EDGE FUNCTION (Deno.serve)
 // ============================================================================
 
-serve(async (req: Request): Promise<Response> => {
+function aggregate4hFrom1h(candles1h: Candle[]): Candle[] {
+  const out: Candle[] = [];
+  for (let i = 0; i + 3 < candles1h.length; i += 4) {
+    const g = candles1h.slice(i, i + 4);
+    out.push({
+      time: g[0].time,
+      open: g[0].open,
+      high: Math.max(g[0].high, g[1].high, g[2].high, g[3].high),
+      low: Math.min(g[0].low, g[1].low, g[2].low, g[3].low),
+      close: g[3].close,
+      volume: g[0].volume + g[1].volume + g[2].volume + g[3].volume,
+    });
+  }
+  return out;
+}
+
+function getBstDateKey(ms: number): string {
+  const d = new Date(ms + 6 * 3600_000);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+Deno.serve(async (req: Request): Promise<Response> => {
   const startedAt = Date.now();
   const runId = crypto.randomUUID().slice(0, 8);
-  const headers = { "Content-Type": "application/json" };
+  const headers = { "Content-Type": "application/json", ...CORS_HEADERS };
 
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: { "Allow": "GET, POST, OPTIONS" } });
+    return new Response(null, { status: 204, headers: { ...CORS_HEADERS, "Allow": "GET, POST, OPTIONS" } });
   }
   if (req.method !== "GET" && req.method !== "POST") {
     return new Response(JSON.stringify({ ok: false, error: "Method not allowed" }), { status: 405, headers });
@@ -1842,16 +2157,18 @@ serve(async (req: Request): Promise<Response> => {
           const closed1h = raw1h.slice(0, -1);
           const tick = tickSizes.get(pair.symbol);
 
+          const closed4h = aggregate4hFrom1h(closed1h);
           const evals: ConfluenceEval[] = [];
           if (closed15.length >= 40) evals.push(evaluateUnified20Confluence(pair.symbol, "15m", closed15, closed1h, btc15));
-          if (closed1h.length >= 40) evals.push(evaluateUnified20Confluence(pair.symbol, "1h", closed1h, [], btc1h));
+          if (closed1h.length >= 40) evals.push(evaluateUnified20Confluence(pair.symbol, "1h", closed1h, closed4h, btc1h));
 
           let best: { pair: PairTicker; evalRes: ConfluenceEval; plan: RiskPlanValid; rank: number } | null = null;
           for (const ev of evals) {
             if (!ev.qualified) continue;
             const plan = computeBalancedRiskPlan(ev.direction, ev.entryPrice, ev.atr14, ev.swings.hiMax, ev.swings.loMin, tick);
             if (!plan.valid) continue;
-            const rank = ev.score * 10 + plan.plannedRr * 50 + (ev.timeframe === "15m" ? 5 : 0);
+            const runwayBonus = clamp((plan.roomToSwingRatio ?? 1) - 1, -1, 1.5) * 18;
+            const rank = ev.score * 10 + plan.plannedRr * 50 + runwayBonus + (ev.timeframe === "15m" ? 5 : 0);
             if (!best || rank > best.rank) best = { pair, evalRes: ev, plan, rank };
           }
           if (best) qualified.push(best);
@@ -1930,6 +2247,9 @@ serve(async (req: Request): Promise<Response> => {
       close_reason: null,
       closed_price: null,
       closed_at: null,
+      source: "SUPABASE_EDGE_BOT",
+      owner_id: "server_scanner_bot",
+      shared_feed: true,
       created_at_ms: nowMs,
     };
 
@@ -1949,6 +2269,70 @@ serve(async (req: Request): Promise<Response> => {
       errors.push(`insert_${id}: ${insErr.message}`);
       preview.push({ id, symbol: row.symbol, direction: row.direction, score: row.score, rr: row.risk_reward_ratio, status: "DB_ERROR" });
       continue;
+    }
+
+    // Best-effort snapshot sync into AIBot Forensic tables (non-fatal if optional tables aren't installed yet)
+    try {
+      const bstDateKey = getBstDateKey(nowMs);
+      const bstHour = new Date(nowMs + 6 * 3600_000).getUTCHours();
+      const indicatorsSnapshot: Record<string, unknown> = {};
+      for (const ind of evalRes.indicators) {
+        indicatorsSnapshot[ind.id] = {
+          vote: ind.vote,
+          strength: Number(ind.strength.toFixed(3)),
+          weight: Number(ind.effectiveWeight.toFixed(3)),
+          ok: ind.dataQualityOk,
+          reason: ind.reason,
+        };
+      }
+      await supabase.from("signals_history").upsert(
+        {
+          id,
+          signal_id: id,
+          symbol: row.symbol,
+          direction: row.direction,
+          timeframe: row.timeframe,
+          entry_price: row.entry_price,
+          stop_loss: row.stop_loss,
+          tp1: row.tp1,
+          recommended_leverage: row.recommended_leverage,
+          confluence_score: row.score,
+          smc_reason: row.smc_reason,
+          adx14: row.adx14,
+          rsi14: row.rsi14,
+          volume_ratio: row.volume_ratio,
+          ema20_stretch_pct: row.ema20_stretch_pct,
+          htf_bias: row.htf_bias,
+          regime: row.regime,
+          indicators_snapshot: indicatorsSnapshot,
+          date_key: bstDateKey,
+          entry_hour_bst: bstHour,
+          created_at_ms: nowMs,
+        },
+        { onConflict: "id" }
+      );
+      await supabase.from("trades_portfolio").upsert(
+        {
+          id,
+          signal_id: id,
+          symbol: row.symbol,
+          direction: row.direction,
+          entry_price: row.entry_price,
+          stop_loss: row.stop_loss,
+          recommended_leverage: row.recommended_leverage,
+          confluence_score: row.score,
+          hit_10_pct_roi: false,
+          sl_hit_before_10: false,
+          summary_bucket: "PENDING",
+          roi_pct: 0,
+          peak_roi_pct: 0,
+          date_key: bstDateKey,
+          created_at_ms: nowMs,
+        },
+        { onConflict: "id" }
+      );
+    } catch {
+      // Optional forensic sync must never block signal dispatch
     }
 
     const { html, signalUrl } = buildNewSignalHtml(row, appBaseUrl);

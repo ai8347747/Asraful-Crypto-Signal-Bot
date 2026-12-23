@@ -936,8 +936,8 @@ export function calculateVipSignalPackage(params: {
   // 5. Protected Structural Stop-Loss (Recent Swing High/Low + 0.45x ATR Sweep Buffer):
   //    Placed safely behind real swing liquidity so normal 15m/1H wick noise doesn't trigger premature SL hits.
   const atrBuffer = effectiveAtr * 0.45;
-  const minStructuralSlDist = Math.max(effectiveAtr * 1.4, entryPrice * 0.009);
-  const maxStructuralSlDist = entryPrice * 0.026; // caps extreme volatility outliers while protecting structure
+  const minStructuralSlDist = Math.max(effectiveAtr * 1.85, entryPrice * 0.0105);
+  const maxStructuralSlDist = entryPrice * 0.032; // caps extreme volatility outliers while protecting structure
   let rawSl: number;
   let slBasisLabel = isLong ? 'Swing Low + 0.45x ATR' : 'Swing High + 0.45x ATR';
 
@@ -1068,8 +1068,9 @@ export function calculateVipSignalPackage(params: {
   }
 
   const snapWindow = effectiveAtr * 0.35;
-  // Exact 10% ROI Target (TP1): TP1_Distance_% = 10 / Recommended_Leverage
-  const tp1DistancePct = 10 / resolvedLeverage;
+  // Exact NET +10% ROI Target (TP1) including 0.10% round-trip fee (0.05% entry + 0.05% exit)
+  const roundTripFeePct = 0.10;
+  const tp1DistancePct = 10 / resolvedLeverage + roundTripFeePct;
   const tp1Roi10Move = entryPrice * (tp1DistancePct / 100);
   const minStep = Math.max(effectiveAtr * 0.2, entryPrice * (0.04 / resolvedLeverage));
   const usedTags = new Set<string>();
@@ -1097,7 +1098,7 @@ export function calculateVipSignalPackage(params: {
       : null;
 
     let chosenRawTp = baseRawTp;
-    let confluenceTag: string | undefined = idx === 0 ? '+10% ROI Target' : undefined;
+    let confluenceTag: string | undefined = idx === 0 ? '+10% NET ROI' : undefined;
 
     if (idx > 0 && confluenceLevels.length > 0) {
       let bestDist = Infinity;
@@ -1141,9 +1142,10 @@ export function calculateVipSignalPackage(params: {
 
     let tpPrice = roundCalcPrice(chosenRawTp);
     if (idx === 0) {
-      const checkRoi = (Math.abs(tpPrice - entryPrice) / entryPrice) * resolvedLeverage * 100;
-      if (checkRoi < 9.95) {
-        const nudgedDist = entryPrice * (10.05 / resolvedLeverage / 100);
+      const checkNetRoi =
+        (((Math.abs(tpPrice - entryPrice) / entryPrice) * 100) - roundTripFeePct) * resolvedLeverage;
+      if (checkNetRoi < 9.95) {
+        const nudgedDist = entryPrice * ((10.05 / resolvedLeverage + roundTripFeePct) / 100);
         chosenRawTp = isLong ? entryPrice + nudgedDist : Math.max(0.00001, entryPrice - nudgedDist);
         tpPrice = roundCalcPrice(chosenRawTp);
       }
@@ -1152,7 +1154,7 @@ export function calculateVipSignalPackage(params: {
     prevTpPrice = chosenRawTp;
 
     const exactPriceMovePct = (Math.abs(tpPrice - entryPrice) / entryPrice) * 100;
-    const rawLevRoi = exactPriceMovePct * resolvedLeverage;
+    const rawLevRoi = (exactPriceMovePct - roundTripFeePct) * resolvedLeverage;
     const exactLeveragedRoi =
       idx === 0
         ? Number(Math.max(10.0, rawLevRoi).toFixed(1))

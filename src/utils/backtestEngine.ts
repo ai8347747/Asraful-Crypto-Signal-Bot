@@ -215,7 +215,7 @@ export function runStrategyBacktest(
     }
 
     const rawPriceMovePct = (isLong ? exitPrice - entry : entry - exitPrice) / entry;
-    const feePct = 0.0008; // 0.04% entry + 0.04% exit realistic taker fee
+    const feePct = 0.001; // 0.05% entry + 0.05% exit realistic taker fee (0.10% round-trip)
     const netMovePct = rawPriceMovePct - feePct;
     const riskCapital = equity * (riskPct / 100);
     const slFrac = slDist / entry;

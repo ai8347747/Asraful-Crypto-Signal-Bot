@@ -619,7 +619,7 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
               </div>
             </div>
             <p className="mt-1.5 text-[10.5px] text-slate-400">
-              Note: The built-in Express server worker (<code className="text-cyan-300 font-mono">serverScannerWorker</code>) and Supabase Edge Function (<code className="text-cyan-300 font-mono">acsb-scanner</code>) write directly to Supabase Postgres using <code className="text-amber-300 font-mono">SUPABASE_URL</code> and <code className="text-amber-300 font-mono">SUPABASE_SERVICE_ROLE_KEY</code>, alongside <code className="text-amber-300 font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="text-amber-300 font-mono">TELEGRAM_CHAT_ID</code>.
+              Note: The built-in Express server worker (<code className="text-cyan-300 font-mono">serverScannerWorker</code>) and Supabase Edge Function (<code className="text-cyan-300 font-mono">asraful_crypto_scanner</code>) write directly to Supabase Postgres using <code className="text-amber-300 font-mono">SUPABASE_URL</code> and <code className="text-amber-300 font-mono">SUPABASE_SERVICE_ROLE_KEY</code>, alongside <code className="text-amber-300 font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="text-amber-300 font-mono">TELEGRAM_CHAT_ID</code>.
             </p>
           </li>
 

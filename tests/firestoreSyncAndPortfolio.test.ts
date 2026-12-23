@@ -301,16 +301,16 @@ test('groupSignalsByBstDate computes all 8 detailed BST daily metrics accurately
   assert.equal(day.breakevenEarlyExitCount, 2); // 1 BE + 1 STALE_TRADE
   assert.equal(day.beTrailedCount, 1);
   assert.equal(day.staleTradeCount, 1);
-  assert.equal(day.netRoiPct, 9.0); // 14 - 10 + 4 + 1
-  assert.equal(day.avgRoiPct, 2.3); // 9 / 4 = 2.25 -> 2.3
+  assert.equal(day.netRoiPct, 5.0); // (14-1) + (-10-1) + (4-1) + (1-1) = 13 - 11 + 3 + 0
+  assert.equal(day.avgRoiPct, 1.3); // 5 / 4 = 1.25 -> 1.3
 
   assert.deepEqual(day.longBreakdown, { wins: 1, losses: 1, pending: 1, resolved: 2, total: 3 });
   assert.deepEqual(day.shortBreakdown, { wins: 0, losses: 0, pending: 1, resolved: 0, total: 1 });
 
   assert.equal(day.bestCoin?.symbol, 'SOLUSDT');
-  assert.equal(day.bestCoin?.roiPct, 14);
+  assert.equal(day.bestCoin?.roiPct, 13);
   assert.equal(day.worstCoin?.symbol, 'XRPUSDT');
-  assert.equal(day.worstCoin?.roiPct, -10);
+  assert.equal(day.worstCoin?.roiPct, -11);
 });
 
 test('buildFirestoreSignalCreatePayload & buildFirestoreSignalUpdatePatch preserve immutable fields and persist TP1/SL outcomes permanently', () => {
@@ -442,4 +442,21 @@ test('classifyTodayPortfolioSignal honors persisted tp1HitAt & peakRoiPct and bu
   assert.equal(firestoreSummary.longWins, 1);
   assert.equal(firestoreSummary.longTotal, 1);
   assert.equal(firestoreSummary.bestCoinSymbol, 'AVAXUSDT');
+
+  // Regression: gross +10.5% (+1.05% spot at 10x = +9.5% NET after 0.10% fee) must NOT latch WIN_10
+  const grossOnlyPeak = mapFirestoreDocToSignal('gross_only_peak', {
+    symbol: 'DOGEUSDT',
+    direction: 'LONG',
+    signalStatus: 'ACTIVE',
+    entryPrice: 0.10,
+    stopLoss: 0.098,
+    tp1: 0.1011,
+    recommendedLeverage: 10,
+    peakRoiPct: 10.5, // stale gross peak without server roi10Hit / tp1Hit
+    maxFavorableExcursionPct: 1.05,
+    createdAtMs: dayStartMs + 90_000,
+  });
+  const grossCheck = classifyTodayPortfolioSignal(grossOnlyPeak, { livePrices: { DOGEUSDT: 0.10105 } });
+  assert.equal(grossCheck.bucket, 'PENDING');
+  assert.equal(grossCheck.displayRoiPct, 9.5);
 });

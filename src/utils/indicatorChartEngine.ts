@@ -1749,7 +1749,7 @@ export function runSingleIndicatorBacktest(params: {
     lookbackCandles = 100,
     slAtrMult = 1.35,
     rrTarget = 1.8,
-    feePctRoundTrip = 0.08,
+    feePctRoundTrip = 0.10,
   } = params;
 
   const n = candles.length;

@@ -145,8 +145,8 @@ export interface ScannedCoinRawBundle {
   allIndicators: EvaluatedIndicatorItem[];
 }
 
-export const SIGNAL_CONFIDENCE_THRESHOLD = 74;
-export const SNIPER_CONFIDENCE_THRESHOLD = 80;
+export const SIGNAL_CONFIDENCE_THRESHOLD = 66;
+export const SNIPER_CONFIDENCE_THRESHOLD = 76;
 
 /**
  * Shared live scan cache keyed by `${symbol}_${timeframe}` so Scanner and Analytics tabs
@@ -222,7 +222,7 @@ export function buildEvaluatedIndicatorItems(params: {
       `EMA20 ${formatSignalPrice(report.ema20)} · EMA50 ${formatSignalPrice(report.ema50)} · EMA200 ${formatSignalPrice(report.ema200)}`,
     detail:
       emaPillar?.detail ||
-      'Trend alignment across short, medium, and macro EMAs with stretch (≤1.2%), Z-score (±1.5σ), gap (≥0.15%), and ADX (≥22) guards.',
+      'Trend alignment across short, medium, and macro EMAs with ATR-normalized stretch (1.8%–3.0%), Z-score (±2.0σ), gap (≥0.12%), and ADX (≥18) guards.',
   });
 
   items.push({
@@ -296,14 +296,9 @@ export function buildEvaluatedIndicatorItems(params: {
       detail: 'Ultra-low-lag weighted moving average slope confirming clean institutional trend continuation.',
     });
 
+    // Non-directional trend-efficiency metric: never mirror report.direction into a directional vote
     const kerSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
-      proIndicators.ker14 >= 0.28
-        ? report.direction === 'SHORT'
-          ? 'BEARISH'
-          : report.direction === 'LONG'
-          ? 'BULLISH'
-          : 'NEUTRAL'
-        : 'NEUTRAL';
+      proIndicators.ker14 < 0.16 ? 'BLOCKED' : 'NEUTRAL';
     items.push({
       id: 'ker_14',
       name: 'Kaufman Efficiency Ratio (KER 14)',
@@ -313,17 +308,20 @@ export function buildEvaluatedIndicatorItems(params: {
       reading: `Trend Purity ${(proIndicators.ker14 * 100).toFixed(0)}% (${
         proIndicators.ker14 >= 0.32 ? 'Clean Trend' : proIndicators.ker14 < 0.2 ? 'Noisy Range' : 'Developing'
       })`,
-      detail: 'Measures net directional travel vs total candle noise to gauge trend efficiency.',
+      detail: 'Non-directional regime metric measuring net travel vs total candle noise.',
     });
   }
 
-  // 2. Oscillators & Volatility (Bidirectional + anti-chase climax exhaustion guard)
+  // 2. Oscillators & Volatility (Bidirectional + slope-aware anti-chase climax guard)
+  const rsiSlope = proIndicators?.rsiSlope ?? 0;
   const rsiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
     (rsiVal <= 22 && report.direction === 'SHORT') || (rsiVal >= 78 && report.direction === 'LONG')
       ? 'BLOCKED'
-      : (rsiVal >= 51 && rsiVal <= 76) || (rsiVal <= 30 && report.macdRising)
+      : (rsiVal >= 51 && rsiVal <= 74 && (rsiSlope >= -1.2 || report.macdRising)) ||
+        (rsiVal <= 32 && rsiSlope > 0 && report.macdRising)
       ? 'BULLISH'
-      : (rsiVal <= 49 && rsiVal >= 24) || (rsiVal >= 70 && report.macdFalling)
+      : (rsiVal <= 49 && rsiVal >= 26 && (rsiSlope <= 1.2 || report.macdFalling)) ||
+        (rsiVal >= 68 && rsiSlope < 0 && report.macdFalling)
       ? 'BEARISH'
       : 'NEUTRAL';
   items.push({
@@ -370,9 +368,9 @@ export function buildEvaluatedIndicatorItems(params: {
     const mfiSignal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'BLOCKED' =
       (mfi <= 18 && report.direction === 'SHORT') || (mfi >= 82 && report.direction === 'LONG')
         ? 'BLOCKED'
-        : mfi >= 53 && mfi < 82
+        : mfi >= 53 && mfi < 82 && (report.macdRising || rsiSlope >= -0.8)
         ? 'BULLISH'
-        : mfi <= 47 && mfi > 18
+        : mfi <= 47 && mfi > 18 && (report.macdFalling || rsiSlope <= 0.8)
         ? 'BEARISH'
         : 'NEUTRAL';
     items.push({
@@ -434,17 +432,11 @@ export function buildEvaluatedIndicatorItems(params: {
     id: 'atr_sizing',
     name: 'Average True Range (ATR 14)',
     category: 'Oscillators & Volatility',
-    signal:
-      atrPct >= 0.25 && atrPct <= 4.5
-        ? report.direction === 'SHORT'
-          ? 'BEARISH'
-          : report.direction === 'LONG'
-          ? 'BULLISH'
-          : 'NEUTRAL'
-        : 'NEUTRAL',
+    // Volatility has no directional bias — only block dead or extreme shock volatility
+    signal: atrPct > 0 && atrPct < 0.08 ? 'BLOCKED' : 'NEUTRAL',
     badge: `${atrPct.toFixed(2)}% ATR`,
     reading: atrPillar?.reading || `ATR ${formatTechnicalNumber(report.atr14)} (${atrPct.toFixed(2)}% per bar)`,
-    detail: 'Volatility range used for dynamic stop-loss placement and target scaling.',
+    detail: 'Non-directional volatility gauge used for dynamic stop-loss placement and ATR-normalized stretch.',
   });
 
   if (proIndicators) {
@@ -492,15 +484,8 @@ export function buildEvaluatedIndicatorItems(params: {
       id: 'choppiness_14',
       name: 'Choppiness Index (CHOP 14) Chop Guard',
       category: 'Oscillators & Volatility',
-      signal: severeChopBlock
-        ? 'BLOCKED'
-        : proIndicators.choppiness14 <= 54
-        ? report.direction === 'SHORT'
-          ? 'BEARISH'
-          : report.direction === 'LONG'
-          ? 'BULLISH'
-          : 'NEUTRAL'
-        : 'NEUTRAL',
+      // Non-directional choppiness guard: never artificially mirrors report.direction
+      signal: severeChopBlock ? 'BLOCKED' : 'NEUTRAL',
       badge: severeChopBlock ? `CHOP ${proIndicators.choppiness14} TRAP` : `CHOP ${proIndicators.choppiness14}`,
       reading: `CHOP(14) ${proIndicators.choppiness14.toFixed(1)} · ${
         severeChopBlock ? 'Sideways Range Veto' : proIndicators.choppiness14 <= 54 ? 'Trending Regime Confirmed' : 'Moderate Consolidation'
@@ -509,27 +494,22 @@ export function buildEvaluatedIndicatorItems(params: {
     });
 
     const effectiveZVol = Math.max(volRatio, proIndicators.zScoreVolRatio || 0);
-    const zPumpExhaustion = proIndicators.zScore20 > 2.0 && effectiveZVol > 5.0;
-    const zDumpExhaustion = proIndicators.zScore20 < -2.0 && effectiveZVol > 5.0;
+    const zPumpExhaustion = proIndicators.zScore20 > 2.2 && effectiveZVol > 4.0;
+    const zDumpExhaustion = proIndicators.zScore20 < -2.2 && effectiveZVol > 4.0;
     const zBlocked = proIndicators.isOverextendedChase || zPumpExhaustion || zDumpExhaustion;
+    // Anti-chase Z-Score stays NEUTRAL in healthy ranges so it never falsely chases or counter-votes trends
     items.push({
       id: 'zscore_20',
       name: 'Mean-Reversion Z-Score (20) Anti-Chase',
       category: 'Oscillators & Volatility',
-      signal: zBlocked
-        ? 'BLOCKED'
-        : proIndicators.zScore20 > 0.25 && proIndicators.zScore20 <= 2.0
-        ? 'BULLISH'
-        : proIndicators.zScore20 < -0.25 && proIndicators.zScore20 >= -2.0
-        ? 'BEARISH'
-        : 'NEUTRAL',
+      signal: zBlocked ? 'BLOCKED' : 'NEUTRAL',
       badge: `Z ${proIndicators.zScore20 >= 0 ? '+' : ''}${proIndicators.zScore20.toFixed(2)}σ · ${effectiveZVol.toFixed(1)}x`,
       reading: zPumpExhaustion
         ? `+${proIndicators.zScore20.toFixed(2)}σ · ${effectiveZVol.toFixed(1)}x Vol (Overextended Exhausted Pump Warning)`
         : zDumpExhaustion
         ? `${proIndicators.zScore20.toFixed(2)}σ · ${effectiveZVol.toFixed(1)}x Vol (Capitulation Flush Exhaustion Warning)`
         : `${proIndicators.zScore20.toFixed(2)}σ from 20-bar mean (${proIndicators.zScoreStatusLabel})`,
-      detail: 'Flags Z-Score >+2.0σ with >5x volume as an exhausted pump warning and blocks chasing ±2.60σ extremes.',
+      detail: 'Non-chasing anti-overextension guard: stays neutral in healthy trend ranges and blocks ±2.60σ extremes or high-volume ±2.2σ exhaustion.',
     });
   }
 
@@ -680,9 +660,14 @@ export function buildEvaluatedIndicatorItems(params: {
           ? 'BULLISH'
           : pivotsCheck?.status === 'bearish'
           ? 'BEARISH'
-          : report.closePrice >= institutionalData.pivots.pivot
+          : institutionalData.pivots.pivot > 0 &&
+            Math.abs(report.closePrice - institutionalData.pivots.pivot) / institutionalData.pivots.pivot <= 0.0025
+          ? 'NEUTRAL'
+          : report.closePrice > institutionalData.pivots.pivot
           ? 'BULLISH'
-          : 'BEARISH',
+          : report.closePrice < institutionalData.pivots.pivot
+          ? 'BEARISH'
+          : 'NEUTRAL',
       badge:
         pivotsCheck?.badge ||
         (report.closePrice >= institutionalData.pivots.pivot ? 'ABOVE PIVOT' : 'BELOW PIVOT'),
@@ -922,14 +907,15 @@ function evaluateWarningAndExhaustionVetoes(params: {
       vetoReason: `NO_TRADE / VETOED: BTC Correlation & Dominance Guard warned against ${direction} (${btcGuardInd?.badge || opposingSignal})`,
     };
   }
-  if (warnedAgainstCount >= 3) {
+  const opposingVetoThreshold = Math.max(5, Math.ceil(enabledIndicators.length * 0.25));
+  if (warnedAgainstCount >= opposingVetoThreshold) {
     const names = warnedItems.slice(0, 4).map((i) => i.name).join(', ');
     return {
       warnedAgainstCount,
       supertrendWarned,
       btcGuardWarned,
       vetoCode: 'NO_TRADE / VETOED',
-      vetoReason: `NO_TRADE / VETOED: ${warnedAgainstCount} active indicators warned against ${direction} (${names})`,
+      vetoReason: `NO_TRADE / VETOED: ${warnedAgainstCount}/${opposingVetoThreshold} active indicators warned against ${direction} (${names})`,
     };
   }
 
@@ -1071,15 +1057,15 @@ export function aggregateIndicatorsWithEnabledMap(
   const isSniperTier =
     !hardVetoActive &&
     confidence >= SNIPER_CONFIDENCE_THRESHOLD &&
-    voteLead >= 3 &&
+    voteLead >= 2.5 &&
     blockedVotes <= 2 &&
     (direction === 'LONG' || direction === 'SHORT') &&
     enabledIndicators.length > 0;
   const isHighProbTier =
     !hardVetoActive &&
     confidence >= SIGNAL_CONFIDENCE_THRESHOLD &&
-    voteLead >= 2 &&
-    blockedVotes <= 2 &&
+    voteLead >= 1.5 &&
+    blockedVotes <= 3 &&
     (direction === 'LONG' || direction === 'SHORT') &&
     enabledIndicators.length > 0;
   const qualifiesOver65 = !hardVetoActive && (isSniperTier || isHighProbTier);

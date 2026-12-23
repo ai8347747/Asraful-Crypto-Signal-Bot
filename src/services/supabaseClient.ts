@@ -14,33 +14,92 @@ let browserConfigKey = '';
 function getSafeEnv(name: string): string {
   try {
     const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
-    return String(meta?.env?.[name] || '').trim();
+    return String(meta?.env?.[name] ?? '').trim();
   } catch {
     return '';
   }
 }
 
-export function getSupabaseBrowserConfig(): { url: string; anonKey: string; configured: boolean } {
-  const rawUrl = getSafeEnv('VITE_SUPABASE_URL').replace(/\/+$/, '');
-  const anonKey = getSafeEnv('VITE_SUPABASE_ANON_KEY');
-  let validUrl = '';
-  if (rawUrl) {
-    try {
-      const parsed = new URL(rawUrl);
-      const isLocal =
-        parsed.protocol === 'http:' &&
-        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
-      if (parsed.protocol === 'https:' || isLocal) {
-        validUrl = parsed.origin;
-      }
-    } catch {
-      validUrl = '';
-    }
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
   }
+  return trimmed;
+}
+
+function isPlaceholderValue(value: string): boolean {
+  if (!value) return true;
+  return /^(your[_-]|my[_-]|replace[_-]|placeholder|xxx+)/i.test(value);
+}
+
+export interface SupabaseBrowserConfig {
+  url: string;
+  anonKey: string;
+  configured: boolean;
+  issue?: string;
+}
+
+export function getSupabaseBrowserConfig(): SupabaseBrowserConfig {
+  const rawUrl = stripWrappingQuotes(getSafeEnv('VITE_SUPABASE_URL')).replace(/\/+$/, '');
+  const anonKey = stripWrappingQuotes(getSafeEnv('VITE_SUPABASE_ANON_KEY'));
+
+  if (!rawUrl && !anonKey) {
+    return {
+      url: '',
+      anonKey: '',
+      configured: false,
+      issue: 'VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are not set in the browser bundle (using /api/acsb/signals server proxy).',
+    };
+  }
+  if (!rawUrl || isPlaceholderValue(rawUrl)) {
+    return {
+      url: '',
+      anonKey: '',
+      configured: false,
+      issue: 'VITE_SUPABASE_URL is missing or still a placeholder value.',
+    };
+  }
+  if (!anonKey || isPlaceholderValue(anonKey)) {
+    return {
+      url: '',
+      anonKey: '',
+      configured: false,
+      issue: 'VITE_SUPABASE_ANON_KEY is missing or still a placeholder value.',
+    };
+  }
+
+  let validUrl = '';
+  try {
+    const parsed = new URL(rawUrl);
+    const isLocal =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol !== 'https:' && !isLocal) {
+      return {
+        url: '',
+        anonKey: '',
+        configured: false,
+        issue: `VITE_SUPABASE_URL must use https:// (got ${parsed.protocol}//${parsed.host}).`,
+      };
+    }
+    validUrl = parsed.origin;
+  } catch {
+    return {
+      url: '',
+      anonKey: '',
+      configured: false,
+      issue: 'VITE_SUPABASE_URL is not a valid URL (expected https://<project-ref>.supabase.co).',
+    };
+  }
+
   return {
     url: validUrl,
     anonKey,
-    configured: Boolean(validUrl && anonKey),
+    configured: true,
   };
 }
 

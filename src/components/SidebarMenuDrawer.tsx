@@ -133,10 +133,10 @@ export const SidebarMenuDrawer: React.FC<SidebarMenuDrawerProps> = ({
           },
           {
             id: 'gemini-analyst',
-            label: 'Gemini AI Trade Analyst',
-            desc: 'Structured institutional AI thesis & scenario probabilities',
+            label: 'AI Bot • Forensic Audit',
+            desc: 'Offline Supabase SL Audit, What-If Simulator & Bengali Reports',
             icon: Sparkles,
-            badge: 'AI',
+            badge: 'AUDIT',
             badgeColor: 'bg-amber-500/20 text-amber-300 border border-amber-500/30',
           },
         ],

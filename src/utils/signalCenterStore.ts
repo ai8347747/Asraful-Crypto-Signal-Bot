@@ -66,6 +66,7 @@ export interface CentralSignalRecord {
     | 'TP HIT'
     | 'SL HIT'
     | 'SL_HIT'
+    | 'CLOSED_BE'
     | 'CLOSED_BE_TP1'
     | 'TP1_SECURED'
     | 'EXPIRED';
@@ -272,7 +273,7 @@ export function normalizeSignalRecord(sig: CentralSignalRecord): CentralSignalRe
       if (index === 1 && Number.isFinite(sig.tp2) && (sig.tp2 ?? 0) > 0) preservedPrice = sig.tp2!;
       if (index === 2 && Number.isFinite(sig.tp3) && (sig.tp3 ?? 0) > 0) preservedPrice = sig.tp3!;
       const pctMove = (Math.abs(preservedPrice - entry) / Math.max(entry, 1e-9)) * 100;
-      const roiPct = pctMove * effectiveLeverage;
+      const roiPct = (pctMove - 0.10) * effectiveLeverage;
       return {
         ...t,
         price: preservedPrice,
@@ -288,9 +289,9 @@ export function normalizeSignalRecord(sig: CentralSignalRecord): CentralSignalRe
         Boolean(sig.roi10Hit) ||
         Boolean((sig as { roi_10_hit?: unknown }).roi_10_hit) ||
         Boolean(sig.tp1Hit) ||
+        Boolean(sig.tp1HitAt) ||
         sig.signalStatus === 'TP HIT' ||
-        isClosedBeTp1Status(sig.signalStatus) ||
-        (typeof sig.peakRoiPct === 'number' && Number.isFinite(sig.peakRoiPct) && sig.peakRoiPct >= 10),
+        isClosedBeTp1Status(sig.signalStatus),
       roi10HitAt:
         typeof sig.roi10HitAt === 'number' && Number.isFinite(sig.roi10HitAt) && sig.roi10HitAt > 0
           ? sig.roi10HitAt
@@ -361,9 +362,9 @@ export function normalizeSignalRecord(sig: CentralSignalRecord): CentralSignalRe
       Boolean(sig.roi10Hit) ||
       Boolean((sig as { roi_10_hit?: unknown }).roi_10_hit) ||
       Boolean(sig.tp1Hit) ||
+      Boolean(sig.tp1HitAt) ||
       sig.signalStatus === 'TP HIT' ||
-      isClosedBeTp1Status(sig.signalStatus) ||
-      (typeof sig.peakRoiPct === 'number' && Number.isFinite(sig.peakRoiPct) && sig.peakRoiPct >= 10),
+      isClosedBeTp1Status(sig.signalStatus),
     roi10HitAt:
       typeof sig.roi10HitAt === 'number' && Number.isFinite(sig.roi10HitAt) && sig.roi10HitAt > 0
         ? sig.roi10HitAt

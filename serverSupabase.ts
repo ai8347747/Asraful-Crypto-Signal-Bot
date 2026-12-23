@@ -85,6 +85,9 @@ export function computeBstDateKey(tsMs: number): string {
 export function normalizeAcsbSignalStatus(raw: unknown, slTrailed = false): string {
   const token = String(raw ?? 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
   if (token === 'CLOSED BE TP1') return 'CLOSED_BE_TP1';
+  if (token === 'CLOSED BE' || token === 'BE SL HIT' || token === 'BREAK EVEN' || token === 'BREAKEVEN') {
+    return 'CLOSED_BE';
+  }
   if (token === 'TP1 SECURED') return 'TP1_SECURED';
   if (
     token === 'TP HIT' ||
@@ -786,3 +789,342 @@ export async function saveDeviceTokenToSupabase(params: {
   }
   return { ok: true };
 }
+
+function deriveBstHour(tsMs: number): number {
+  const safe = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now();
+  return new Date(safe + BST_OFFSET_MS).getUTCHours();
+}
+
+function buildSnapshotFromAcsbRow(row: Record<string, unknown>): Record<string, unknown> {
+  const dir = String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+  const entryPrice = Number(row.entry_price) || 0;
+  const rsi14 = Number(row.rsi14);
+  const adx14 = Number(row.adx14);
+  const volumeRatio = Number(row.volume_ratio);
+  const ema20Stretch = Number(row.ema20_stretch_pct);
+  const htfBias = typeof row.htf_bias === 'string' && row.htf_bias ? row.htf_bias : dir;
+  const regime = typeof row.regime === 'string' && row.regime ? row.regime : 'TRENDING';
+  const smcReason = typeof row.smc_reason === 'string' ? row.smc_reason : '';
+
+  const snapshot: Record<string, unknown> = {};
+  if (Number.isFinite(rsi14) && rsi14 > 0) {
+    snapshot.rsi_14 = {
+      name: 'RSI (14)',
+      decision: rsi14 > 65 ? (dir === 'LONG' ? 'LONG' : 'SHORT') : rsi14 < 35 ? (dir === 'SHORT' ? 'SHORT' : 'LONG') : dir,
+      value: `RSI ${rsi14.toFixed(1)}`,
+      reason: `Entry সময় RSI(14) = ${rsi14.toFixed(1)} (${regime})`,
+    };
+  }
+  if (Number.isFinite(adx14) && adx14 > 0) {
+    snapshot.adx_filter = {
+      name: 'ADX (14) Trend Strength',
+      decision: dir,
+      value: `ADX ${adx14.toFixed(1)}`,
+      reason: `ADX(14) = ${adx14.toFixed(1)} (${adx14 >= 25 ? 'Strong trend' : 'Weak/ranging trend'})`,
+    };
+  }
+  if (Number.isFinite(volumeRatio) && volumeRatio > 0) {
+    snapshot.vwap_vol = {
+      name: 'Volume / VWAP Ratio',
+      decision: dir,
+      value: `${volumeRatio.toFixed(2)}x`,
+      reason: `Volume Ratio ${volumeRatio.toFixed(2)}x avg 20-SMA`,
+    };
+  }
+  if (Number.isFinite(ema20Stretch)) {
+    snapshot.ema_ribbon = {
+      name: 'EMA Ribbon (20 / 50 / 200)',
+      decision: htfBias === 'BULLISH' ? 'LONG' : htfBias === 'BEARISH' ? 'SHORT' : dir,
+      value: `EMA20 stretch ${ema20Stretch.toFixed(2)}%`,
+      reason: `HTF Bias ${htfBias}, EMA20 থেকে দূরত্ব ${ema20Stretch.toFixed(2)}%`,
+    };
+  }
+  snapshot.supertrend = {
+    name: 'Supertrend (10, 3)',
+    decision: dir,
+    value: regime,
+    reason: smcReason ? smcReason.slice(0, 120) : `${regime} trend alignment @ ${entryPrice}`,
+  };
+  snapshot.smc_structure = {
+    name: 'SMC Structure (BOS / CHoCH)',
+    decision: dir,
+    value: `HTF ${htfBias}`,
+    reason: smcReason ? smcReason.slice(0, 120) : `Saved signal structure (${dir}, ${htfBias})`,
+  };
+  return snapshot;
+}
+
+function mapAcsbRowToForensicPair(row: Record<string, unknown>): {
+  trade: Record<string, unknown>;
+  signal: Record<string, unknown>;
+} {
+  const id = String(row.id || '');
+  const symbol = String(row.symbol || '').toUpperCase();
+  const direction = String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+  const entryPrice = Number(row.entry_price) || 0;
+  const stopLoss = Number(row.stop_loss) || 0;
+  const tp1 = Number(row.tp1) || 0;
+  const leverage = Number(row.recommended_leverage) || 10;
+  const confidence = Number(row.score ?? row.confidence) || 0;
+  const createdAtMs = Number(row.created_at_ms) || 0;
+  const closedAtMs = Number(row.closed_at) || null;
+  const dateKey =
+    typeof row.date_key === 'string' && row.date_key
+      ? row.date_key
+      : computeBstDateKey(createdAtMs);
+  const peakRoi = Number(row.peak_roi_pct) || 0;
+  const roiPct = Number(row.roi_pct) || 0;
+  const finalRoiPct =
+    row.final_roi_pct !== null && row.final_roi_pct !== undefined
+      ? Number(row.final_roi_pct)
+      : null;
+  const slTrailed = Boolean(row.sl_trailed_to_breakeven);
+  const hit10 =
+    Boolean(row.roi_10_hit) ||
+    Boolean(row.tp1_hit) ||
+    peakRoi >= 10;
+  const upperStatus = String(row.signal_status || 'ACTIVE')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  const slBefore10 =
+    !hit10 &&
+    !slTrailed &&
+    (upperStatus === 'SL HIT' ||
+      upperStatus === 'LOSS' ||
+      upperStatus === 'LOSS SL' ||
+      upperStatus === 'STOPPED' ||
+      String(row.close_reason || '').toUpperCase() === 'SL_HIT' ||
+      Boolean(row.sl_alert_sent));
+  const summaryBucket = hit10 ? 'WIN' : slBefore10 ? 'LOSS' : 'PENDING';
+  const snapshot = buildSnapshotFromAcsbRow(row);
+
+  const signal: Record<string, unknown> = {
+    id,
+    signal_id: id,
+    symbol,
+    direction,
+    timeframe: String(row.timeframe || '15M'),
+    entry_price: entryPrice,
+    stop_loss: stopLoss,
+    tp1,
+    recommended_leverage: leverage,
+    confluence_score: confidence,
+    smc_reason: typeof row.smc_reason === 'string' ? row.smc_reason : null,
+    adx14: row.adx14 !== null && row.adx14 !== undefined ? Number(row.adx14) : null,
+    rsi14: row.rsi14 !== null && row.rsi14 !== undefined ? Number(row.rsi14) : null,
+    volume_ratio: row.volume_ratio !== null && row.volume_ratio !== undefined ? Number(row.volume_ratio) : null,
+    ema20_stretch_pct: row.ema20_stretch_pct !== null && row.ema20_stretch_pct !== undefined ? Number(row.ema20_stretch_pct) : null,
+    htf_bias: typeof row.htf_bias === 'string' ? row.htf_bias : null,
+    regime: typeof row.regime === 'string' ? row.regime : null,
+    indicators_snapshot: snapshot,
+    date_key: dateKey,
+    entry_hour_bst: deriveBstHour(createdAtMs),
+    created_at_ms: createdAtMs,
+  };
+
+  const trade: Record<string, unknown> = {
+    id,
+    signal_id: id,
+    symbol,
+    direction,
+    entry_price: entryPrice,
+    exit_price: row.closed_price !== null && row.closed_price !== undefined ? Number(row.closed_price) : null,
+    stop_loss: stopLoss,
+    recommended_leverage: leverage,
+    confluence_score: confidence,
+    hit_10_pct_roi: hit10,
+    sl_hit_before_10: slBefore10,
+    summary_bucket: summaryBucket,
+    roi_pct: roiPct,
+    peak_roi_pct: peakRoi,
+    final_roi_pct: finalRoiPct,
+    close_reason: typeof row.close_reason === 'string' ? row.close_reason : null,
+    root_cause: typeof row.sl_hit_reason_summary === 'string' ? row.sl_hit_reason_summary : null,
+    date_key: dateKey,
+    created_at_ms: createdAtMs,
+    closed_at_ms: closedAtMs,
+  };
+
+  return { trade, signal };
+}
+
+export async function fetchForensicAuditFromSupabase(): Promise<{
+  configured: boolean;
+  ok: boolean;
+  dataSource: 'DEDICATED_TABLES' | 'ACSB_SIGNALS_FALLBACK' | 'EMPTY';
+  schemaMissing: boolean;
+  trades: Record<string, unknown>[];
+  signalsHistory: Record<string, unknown>[];
+  postmortemLogs: Record<string, unknown>[];
+  warning?: string;
+  error?: string;
+}> {
+  const supabase = getServerSupabaseClient();
+  if (!supabase) {
+    return {
+      configured: false,
+      ok: false,
+      dataSource: 'EMPTY',
+      schemaMissing: false,
+      trades: [],
+      signalsHistory: [],
+      postmortemLogs: [],
+      error: 'Supabase is not configured on the server.',
+    };
+  }
+
+  let schemaMissing = false;
+  let warning: string | undefined;
+
+  const [tradesRes, historyRes, logsRes] = await Promise.all([
+    supabase.from('trades_portfolio').select('*').order('created_at_ms', { ascending: false }).limit(2000),
+    supabase.from('signals_history').select('*').order('created_at_ms', { ascending: false }).limit(2000),
+    supabase.from('postmortem_logs').select('*').order('created_at', { ascending: false }).limit(200),
+  ]);
+
+  const tradesMissing = Boolean(tradesRes.error && isMissingSupabaseSchemaError(tradesRes.error));
+  const historyMissing = Boolean(historyRes.error && isMissingSupabaseSchemaError(historyRes.error));
+  const logsMissing = Boolean(logsRes.error && isMissingSupabaseSchemaError(logsRes.error));
+
+  if (tradesMissing || historyMissing || logsMissing) {
+    schemaMissing = true;
+    warning =
+      'Dedicated forensic tables not found yet; run supabase/migrations/20261222010000_aibot_forensic_tables.sql in Supabase SQL Editor.';
+    warnOnceSchemaMissing('aibot_forensic_tables', warning);
+  }
+
+  const postmortemLogs = !logsRes.error && Array.isArray(logsRes.data)
+    ? (logsRes.data as Record<string, unknown>[])
+    : [];
+
+  const dedicatedTrades = !tradesRes.error && Array.isArray(tradesRes.data)
+    ? (tradesRes.data as Record<string, unknown>[])
+    : [];
+  const dedicatedHistory = !historyRes.error && Array.isArray(historyRes.data)
+    ? (historyRes.data as Record<string, unknown>[])
+    : [];
+
+  if (!tradesMissing && !historyMissing && dedicatedTrades.length > 0) {
+    return {
+      configured: true,
+      ok: true,
+      dataSource: 'DEDICATED_TABLES',
+      schemaMissing,
+      trades: dedicatedTrades,
+      signalsHistory: dedicatedHistory,
+      postmortemLogs,
+      warning,
+    };
+  }
+
+  // Read-only fallback to existing public.acsb_signals so real saved trades are immediately auditable
+  const { data: acsbRows, error: acsbErr } = await supabase
+    .from('acsb_signals')
+    .select('*')
+    .order('created_at_ms', { ascending: false })
+    .limit(2000);
+
+  if (acsbErr) {
+    return {
+      configured: true,
+      ok: false,
+      dataSource: 'EMPTY',
+      schemaMissing,
+      trades: [],
+      signalsHistory: [],
+      postmortemLogs,
+      warning,
+      error: acsbErr.message,
+    };
+  }
+
+  const mappedTrades: Record<string, unknown>[] = [];
+  const mappedHistory: Record<string, unknown>[] = [];
+  for (const r of (acsbRows || []) as Record<string, unknown>[]) {
+    const pair = mapAcsbRowToForensicPair(r);
+    mappedTrades.push(pair.trade);
+    mappedHistory.push(pair.signal);
+  }
+
+  return {
+    configured: true,
+    ok: true,
+    dataSource: mappedTrades.length > 0 ? 'ACSB_SIGNALS_FALLBACK' : 'EMPTY',
+    schemaMissing,
+    trades: mappedTrades,
+    signalsHistory: mappedHistory,
+    postmortemLogs,
+    warning:
+      warning ||
+      (mappedTrades.length > 0 && (dedicatedTrades.length === 0)
+        ? 'Showing read-only data mapped from acsb_signals (trades_portfolio has 0 rows yet).'
+        : undefined),
+  };
+}
+
+export async function fetchPostmortemLogsFromSupabase(): Promise<{
+  ok: boolean;
+  logs: Record<string, unknown>[];
+  schemaMissing?: boolean;
+  error?: string;
+}> {
+  const supabase = getServerSupabaseClient();
+  if (!supabase) return { ok: false, logs: [], error: 'Supabase is not configured on the server.' };
+  const { data, error } = await supabase
+    .from('postmortem_logs')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(200);
+  if (error) {
+    if (isMissingSupabaseSchemaError(error)) {
+      warnOnceSchemaMissing('postmortem_logs_missing', `Table public.postmortem_logs is missing (${error.message}).`);
+      return { ok: true, logs: [], schemaMissing: true };
+    }
+    return { ok: false, logs: [], error: error.message };
+  }
+  return { ok: true, logs: (data || []) as Record<string, unknown>[] };
+}
+
+export async function savePostmortemLogToSupabase(params: {
+  symbol: string;
+  outcome: string;
+  root_cause: string;
+  full_report: string;
+  intent?: string;
+  date_filter?: string;
+  created_at?: string;
+}): Promise<{ ok: boolean; log?: Record<string, unknown>; schemaMissing?: boolean; error?: string }> {
+  const supabase = getServerSupabaseClient();
+  if (!supabase) return { ok: false, error: 'Supabase is not configured on the server.' };
+
+  const row = {
+    id: `pm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    symbol: String(params.symbol || 'ALL_SL').trim().slice(0, 64),
+    outcome: String(params.outcome || 'SL_AUDIT').trim().slice(0, 64),
+    root_cause: String(params.root_cause || '').trim().slice(0, 1000),
+    full_report: String(params.full_report || '').trim().slice(0, 100000),
+    intent: params.intent ? String(params.intent).slice(0, 64) : null,
+    date_filter: params.date_filter ? String(params.date_filter).slice(0, 32) : null,
+    created_at: params.created_at || new Date().toISOString(),
+  };
+
+  if (!row.symbol || !row.full_report) {
+    return { ok: false, error: 'symbol and full_report are required.' };
+  }
+
+  const { data, error } = await supabase.from('postmortem_logs').insert(row).select('*').single();
+  if (error) {
+    if (isMissingSupabaseSchemaError(error)) {
+      return {
+        ok: false,
+        schemaMissing: true,
+        error:
+          'Table public.postmortem_logs does not exist yet. Run supabase/migrations/20261222010000_aibot_forensic_tables.sql in Supabase SQL Editor.',
+      };
+    }
+    return { ok: false, error: error.message };
+  }
+  return { ok: true, log: data as Record<string, unknown> };
+}
+

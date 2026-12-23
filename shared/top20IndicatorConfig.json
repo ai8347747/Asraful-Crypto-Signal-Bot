@@ -2,31 +2,37 @@
   "version": "10.0.0",
   "description": "Single authoritative Top 20 indicator, correlation cluster, regime weighting, and risk configuration shared by scanner.js (GitHub Actions / Termux), serverScannerWorker.ts (Express), and the browser UI.",
   "scoring": {
-    "minConfluenceScore": 52,
+    "minConfluenceScore": 58,
     "minConfluenceByRegime": {
-      "TRENDING": 52,
-      "RANGING": 56,
-      "HIGH_VOL_SHOCK": 60
+      "TRENDING": 58,
+      "RANGING": 68,
+      "HIGH_VOL_SHOCK": 68
     },
-    "minActiveEvidenceScore": 50,
+    "minActiveEvidenceScore": 52,
     "minDataQualityIndicators": 10,
     "maxComponentSharePct": 100,
-    "requireDirectionalLeadPct": 8
+    "requireDirectionalLeadPct": 10
   },
   "regimes": {
-    "adxTrendingThreshold": 24,
-    "adxStrongTrendingThreshold": 28,
-    "atrHighVolPctThreshold": 2.2,
-    "kerTrendingThreshold": 0.25
+    "adxTrendingThreshold": 20,
+    "adxStrongTrendingThreshold": 25,
+    "atrHighVolPctThreshold": 2.4,
+    "kerTrendingThreshold": 0.22
   },
   "entryTiming": {
     "requireCandleCloseConfirm": true,
     "requireEmaTrendAlign": true,
     "requireHtfAlign": true,
-    "maxEma20StretchPct": 1.2,
-    "maxLongRsi": 64,
-    "minShortRsi": 36,
-    "minAdxForTrendEntry": 22
+    "requireSupertrendAlign": true,
+    "blockMfiOpposing": true,
+    "blockRangingChop": true,
+    "minActiveDirectionalCount": 4,
+    "maxEma20StretchPct": 1.8,
+    "maxEma20StretchAtrMult": 1.8,
+    "maxEma20StretchCapPct": 3.0,
+    "maxLongRsi": 68,
+    "minShortRsi": 32,
+    "minAdxForTrendEntry": 24
   },
   "clusterCaps": {
     "trend_structure": 26,
@@ -37,24 +43,24 @@
     "ai_pattern_advisory": 14
   },
   "riskPolicy": {
-    "minSlDistancePct": 0.60,
-    "maxSlDistancePct": 2.6,
-    "atrSlMultiplier": 1.45,
-    "swingBufferAtrMultiplier": 0.35,
+    "minSlDistancePct": 1.05,
+    "maxSlDistancePct": 3.2,
+    "atrSlMultiplier": 1.95,
+    "swingBufferAtrMultiplier": 0.45,
     "minLeverage": 3,
     "maxLeverage": 15,
-    "targetRiskRoiPct": 6.0,
+    "targetRiskRoiPct": 10.0,
     "tp1RoiPct": 10.0,
     "tp2MultipleOfTp1": 2.0,
     "tp3MultipleOfTp1": 3.0,
-    "minTp1Rr": 0.85,
-    "minPlannedRr": 2.0,
+    "minTp1Rr": 0.9,
+    "minPlannedRr": 1.85,
     "timeStopBars": 24,
     "feePctPerSide": 0.05,
     "slippagePctPerSide": 0.03
   },
   "hardGates": {
-    "zscoreExtremeAbs": 2.6,
+    "zscoreExtremeAbs": 2.35,
     "basisDivergenceMaxPct": 0.45,
     "manipulationWickBodyRatio": 4.2,
     "manipulationRangeAtrMultiple": 3.4,

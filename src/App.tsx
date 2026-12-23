@@ -248,6 +248,7 @@ import { dispatchTelegramQueueItem } from './utils/telegramAutoDispatcher';
 import { OrderflowMatrixPanel } from './components/OrderflowMatrixPanel';
 import { IndicatorsAnalysisPanel } from './components/IndicatorsAnalysisPanel';
 import { TelegramStatusPanel } from './components/TelegramStatusPanel';
+import { AiBotForensicCenter } from './components/AiBotForensicCenter';
 import {
   ActiveTradeOrderflowAlert,
   pollActiveTradesOrderflowAlerts,
@@ -272,6 +273,8 @@ import {
 } from './services/globalPortfolioSync';
 import {
   isSupabaseBrowserConfigured,
+  diagnoseSupabaseFetchError,
+  fetchSignalsFromSupabase,
   fetchIndicatorWeightsFromSupabase,
   subscribeSignalsRealtime,
   subscribeGlobalPortfolioSummaryRealtime,
@@ -1384,34 +1387,10 @@ export default function App() {
       return supabaseConfiguredRef.current ? 'configured_ok' : 'unconfigured';
     }
     supabaseSignalsInFlightRef.current = true;
-    try {
-      const res = await fetch('/api/acsb/signals?limit=1000', { cache: 'no-store' });
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        supabaseProbeCompletedRef.current = true;
-        return supabaseConfiguredRef.current ? 'configured_error' : 'unconfigured';
-      }
-      const payload = await res.json();
-      supabaseProbeCompletedRef.current = true;
-
-      if (!payload?.configured) {
-        return 'unconfigured';
-      }
-
-      supabaseConfiguredRef.current = true;
-
-      if (!res.ok || !payload?.ok || !Array.isArray(payload.signals)) {
-        setFirestoreSyncStatus('error');
-        setFirestoreSyncError({
-          code: 'supabase-sync-error',
-          message: String(payload?.error || 'Unable to refresh signals from public.acsb_signals.'),
-          path: 'public.acsb_signals',
-        });
-        // Preserve previous valid signalCenterRecords state on failure.
-        return 'configured_error';
-      }
-
-      const incomingSignals = (payload.signals as CentralSignalRecord[]).map(normalizeSignalRecord);
+    const endpoint = '/api/acsb/signals?limit=1000';
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
+    const applyIncoming = (incomingSignals: CentralSignalRecord[]) => {
       setSignalCenterRecords((prev) => {
         // Keep previous valid state if a transient refresh returns empty while we already have records.
         if (incomingSignals.length === 0 && prev.length > 0) {
@@ -1423,6 +1402,74 @@ export default function App() {
         }
         return merged;
       });
+    };
+    try {
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        supabaseProbeCompletedRef.current = true;
+        if (isSupabaseBrowserConfigured()) {
+          const directSnap = await fetchSignalsFromSupabase(1000);
+          applyIncoming(directSnap.signals);
+          firestoreSyncedOnceRef.current = true;
+          setFirestoreSyncError(null);
+          setFirestoreSyncStatus('synced');
+          return 'configured_ok';
+        }
+        if (supabaseConfiguredRef.current) {
+          const diag = `Non-JSON response (${contentType || 'unknown'}, HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}) from ${endpoint}.`;
+          console.error('[Supabase Sync Error]', diag);
+          setFirestoreSyncStatus('error');
+          setFirestoreSyncError({
+            code: 'supabase-sync-error',
+            message: diag,
+            path: 'public.acsb_signals',
+          });
+          return 'configured_error';
+        }
+        return 'unconfigured';
+      }
+      const payload = await res.json();
+      supabaseProbeCompletedRef.current = true;
+
+      if (!payload?.configured) {
+        if (isSupabaseBrowserConfigured()) {
+          const directSnap = await fetchSignalsFromSupabase(1000);
+          applyIncoming(directSnap.signals);
+          firestoreSyncedOnceRef.current = true;
+          setFirestoreSyncError(null);
+          setFirestoreSyncStatus('synced');
+          return 'configured_ok';
+        }
+        return 'unconfigured';
+      }
+
+      supabaseConfiguredRef.current = true;
+
+      if (!res.ok || !payload?.ok || !Array.isArray(payload.signals)) {
+        const rawErr = String(payload?.error || 'Unable to refresh signals from public.acsb_signals.');
+        const diag = diagnoseSupabaseFetchError(rawErr, endpoint, res.status, res.statusText);
+        console.error('[Supabase Sync Error]', diag, { status: res.status, payload });
+        setFirestoreSyncStatus('error');
+        setFirestoreSyncError({
+          code: `supabase-http-${res.status}`,
+          message: diag,
+          path: 'public.acsb_signals',
+        });
+        // Preserve previous valid signalCenterRecords state on failure.
+        return 'configured_error';
+      }
+
+      const incomingSignals = (payload.signals as CentralSignalRecord[]).map(normalizeSignalRecord);
+      applyIncoming(incomingSignals);
 
       if (payload.todaySummary && typeof payload.todaySummary === 'object') {
         const { dateKey: todayKey } = getCanonicalBstDayBounds(Date.now());
@@ -1437,17 +1484,46 @@ export default function App() {
       return 'configured_ok';
     } catch (err) {
       supabaseProbeCompletedRef.current = true;
+      const proxyDiag = diagnoseSupabaseFetchError(err, endpoint);
+      console.error('[Supabase Sync Network Error]', {
+        endpoint,
+        online: typeof navigator !== 'undefined' ? navigator.onLine : undefined,
+        error: err,
+        diagnostic: proxyDiag,
+      });
+
+      if (isSupabaseBrowserConfigured()) {
+        try {
+          const directSnap = await fetchSignalsFromSupabase(1000);
+          applyIncoming(directSnap.signals);
+          firestoreSyncedOnceRef.current = true;
+          setFirestoreSyncError(null);
+          setFirestoreSyncStatus('synced');
+          return 'configured_ok';
+        } catch (directErr) {
+          const directDiag = directErr instanceof Error ? directErr.message : String(directErr);
+          setFirestoreSyncStatus('error');
+          setFirestoreSyncError({
+            code: 'supabase-network-error',
+            message: `${proxyDiag} Direct fallback: ${directDiag}`,
+            path: 'public.acsb_signals',
+          });
+          return 'configured_error';
+        }
+      }
+
       if (supabaseConfiguredRef.current) {
         setFirestoreSyncStatus('error');
         setFirestoreSyncError({
           code: 'supabase-network-error',
-          message: err instanceof Error ? err.message : 'Supabase refresh failed.',
+          message: proxyDiag,
           path: 'public.acsb_signals',
         });
         return 'configured_error';
       }
       return 'unconfigured';
     } finally {
+      window.clearTimeout(timeoutId);
       supabaseSignalsInFlightRef.current = false;
     }
   }, []);
@@ -1530,7 +1606,16 @@ export default function App() {
 
     const unsubscribe = subscribeSignalsRealtime(
       (cloudSignals) => {
-        applyCloudSignalsSnapshot(cloudSignals, false);
+        setSignalCenterRecords((prev) => {
+          if (cloudSignals.length === 0 && prev.length > 0) {
+            return prev;
+          }
+          const merged = mergeSignalsById(prev, cloudSignals);
+          if (merged !== prev) {
+            savePersistedSignals(merged);
+          }
+          return merged;
+        });
         firestoreSyncedOnceRef.current = true;
         setFirestoreSyncError(null);
         setFirestoreSyncStatus('synced');
@@ -1553,7 +1638,7 @@ export default function App() {
       }
     );
     return unsubscribe;
-  }, [applyCloudSignalsSnapshot]);
+  }, []);
 
   // 1b. Clickable Telegram Deep-Link Handling (?tab=signals|portfolio&signalId=...)
   // Handles both initial page load and browser URL changes (popstate).
@@ -6097,7 +6182,9 @@ export default function App() {
         </div>
       )}
 
-      {activeTab === 'terminal' || activeTab === 'chart-derivatives' || activeTab === 'smc-terminal' || activeTab === 'gemini-analyst' ? (
+      {activeTab === 'gemini-analyst' ? (
+        <AiBotForensicCenter onBackToDashboard={() => setActiveTab('dashboard')} />
+      ) : activeTab === 'terminal' || activeTab === 'chart-derivatives' || activeTab === 'smc-terminal' ? (
         <main className="flex-1 p-4 lg:p-8 max-w-[1600px] mx-auto w-full space-y-6">
           <div className="flex items-center justify-between pb-3 border-b border-slate-800">
             <button
