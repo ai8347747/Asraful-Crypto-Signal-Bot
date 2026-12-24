@@ -89,8 +89,20 @@ export function parseFirestoreEpochMs(value: unknown): number | null {
 
 export function normalizeFirestoreSignalStatus(
   rawStatus: unknown,
-  slTrailedToBreakeven: boolean = false
+  slTrailedToBreakeven: boolean = false,
+  closeReason?: unknown
 ): CentralSignalRecord['signalStatus'] {
+  const closeToken = String(closeReason ?? '')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  if (closeToken === 'BE SL HIT AFTER TP1' || closeToken === 'CLOSED BE TP1') {
+    return 'CLOSED_BE_TP1';
+  }
+  if (closeToken === 'BE SL HIT' || closeToken === 'CLOSED BE') {
+    return 'CLOSED_BE';
+  }
+
   const upper = String(rawStatus ?? 'ACTIVE')
     .toUpperCase()
     .replace(/[_-]+/g, ' ')
@@ -169,7 +181,8 @@ export function mapFirestoreDocToSignal(
   const slTrailedToBreakeven = Boolean(data.slTrailedToBreakeven);
   const normalizedStatus = normalizeFirestoreSignalStatus(
     data.signalStatus ?? data.status,
-    slTrailedToBreakeven
+    slTrailedToBreakeven,
+    data.closeReason ?? data.close_reason
   );
 
   const rawDir = String(data.direction ?? data.side ?? 'LONG').toUpperCase().trim();

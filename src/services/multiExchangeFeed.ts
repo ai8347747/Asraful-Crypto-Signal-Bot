@@ -99,18 +99,20 @@ const CUSTOM_PAIRS_STORAGE_KEY = 'asraful_custom_usdt_pairs_v1';
  * Guarantees tickers like CL/USDT (Crude Oil), XAU/USDT, TSLA/USDT, etc. can NEVER appear or generate signals.
  */
 export const BLOCKED_NON_CRYPTO_BASES = new Set<string>([
-  'CL', 'WTI', 'BRENT', 'USOIL', 'UKOIL', 'OIL', 'CRUDE', 'NATGAS', 'NG',
-  'XAU', 'XAG', 'XPT', 'XPD', 'GOLD', 'SILVER', 'COPPER', 'PLATINUM', 'PAXG',
-  'SPX', 'SP500', 'NDX', 'NAS100', 'US30', 'DJI', 'RUT', 'VIX', 'DXY',
+  'CL', 'WTI', 'BRENT', 'BZ', 'USOIL', 'UKOIL', 'OIL', 'CRUDE', 'NATGAS', 'NG',
+  'XAU', 'XAG', 'XPT', 'XPD', 'GOLD', 'SILVER', 'COPPER', 'PLATINUM', 'PAXG', 'XAUT',
+  'SPX', 'SP500', 'NDX', 'NAS100', 'US30', 'DJI', 'RUT', 'VIX', 'DXY', 'KORU', 'EWY', 'SOXS', 'QQQ', 'SPY', 'TQQQ', 'SQQQ',
   'TSLA', 'NVDA', 'AAPL', 'AMZN', 'MSFT', 'GOOG', 'GOOGL', 'META', 'NFLX', 'AMD', 'COIN', 'MSTR', 'PLTR', 'GME', 'AMC',
-  'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD', 'CNH', 'HKD', 'KRW', 'TRY', 'BRL', 'MXN', 'ZAR', 'SGD',
+  'SKHYNIX', 'SKHY', 'ANTHROPIC', 'OPENAI', 'SPACEX', 'SPCX', 'SAMSUNG', 'MRNA', 'SNDK', 'AVGO', 'MRVL', 'ORCL', 'CRWV', 'ASTS', 'SNXX', 'MU', 'NBIS', 'AXTI', 'ZHIPU', 'ZHONGJI', 'MINIMAX', 'UNITREE',
+  'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD', 'CNH', 'HKD', 'KRW', 'TRY', 'BRL', 'MXN', 'ZAR', 'SGD', 'AEUR',
   'BTCDOM', 'DEFI', 'ALL', 'FOOTBALL', 'BLUEBIRD',
-  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDE', 'USD1', 'PYUSD', 'USTC',
+  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDD', 'USDE', 'USD1', 'PYUSD', 'USTC',
 ]);
 
 export function isBlockedNonCryptoSymbol(rawSymbol: string): boolean {
   const sym = String(rawSymbol || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!sym || !sym.endsWith('USDT') || sym.length < 5) return true;
+  if (/(UP|DOWN|BEAR|BULL)USDT$/.test(sym)) return true;
   if (sym.includes('DOMUSDT') || sym.includes('USDCUSDT') || sym.startsWith('1000000')) return true;
   const base = sym.replace(/USDT$/, '');
   if (!/^[A-Z0-9]{2,14}$/.test(base)) return true;

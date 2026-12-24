@@ -1,16 +1,18 @@
 /**
  * Server-Side Supabase Client & Helpers (Service Role Key — NEVER import in browser code!)
+ * App: Asraful Crypto Signal (`public.signals_history`)
  *
  * Uses `process.env.SUPABASE_URL` and `process.env.SUPABASE_SERVICE_ROLE_KEY`.
- * Replaces Firebase Admin Firestore for:
- *   - `public.acsb_signals`
- *   - `public.global_portfolio_summary`
- *   - `public.indicator_weights`
- *   - `public.signal_dispatch_claims` (Phase 10A atomic Claim-First lock)
- *   - `public.device_tokens` (optional FCM push token storage)
  */
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  calculateTradeMetrics,
+  computeStrictWinRatePct,
+  isValidCryptoTicker,
+  normalizeCanonicalStatus,
+  ROUND_TRIP_FEE_RATE,
+} from './src/utils/tradeMetrics.ts';
 
 export const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -39,6 +41,37 @@ export function isServerSupabaseConfigured(): boolean {
   return Boolean(url && key);
 }
 
+const SERVER_SUPABASE_FETCH_TIMEOUT_MS = 10_000;
+
+export function isValidCryptoUsdtSymbol(symbol: unknown): boolean {
+  return isValidCryptoTicker(symbol);
+}
+
+function createBoundedSupabaseFetch(timeoutMs = SERVER_SUPABASE_FETCH_TIMEOUT_MS): typeof fetch {
+  return async (input, init) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const parentSignal = init?.signal;
+    const onParentAbort = () => ctrl.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        clearTimeout(timer);
+        ctrl.abort();
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    try {
+      return await fetch(input, { ...init, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    }
+  };
+}
+
 export function getServerSupabaseClient(): SupabaseClient | null {
   const rawUrl = String(process.env.SUPABASE_URL || '');
   const origin = validateSupabaseUrl(rawUrl);
@@ -56,6 +89,9 @@ export function getServerSupabaseClient(): SupabaseClient | null {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
+    },
+    global: {
+      fetch: createBoundedSupabaseFetch(SERVER_SUPABASE_FETCH_TIMEOUT_MS),
     },
   });
   cachedConfigKey = keySignature;
@@ -82,96 +118,86 @@ export function computeBstDateKey(tsMs: number): string {
   return getBstDayBoundsServer(tsMs).dateKey;
 }
 
-export function normalizeAcsbSignalStatus(raw: unknown, slTrailed = false): string {
-  const token = String(raw ?? 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
-  if (token === 'CLOSED BE TP1') return 'CLOSED_BE_TP1';
-  if (token === 'CLOSED BE' || token === 'BE SL HIT' || token === 'BREAK EVEN' || token === 'BREAKEVEN') {
-    return 'CLOSED_BE';
-  }
-  if (token === 'TP1 SECURED') return 'TP1_SECURED';
-  if (
-    token === 'TP HIT' ||
-    token === 'TPHIT' ||
-    token === 'TP1' ||
-    token === 'TP2' ||
-    token === 'TP3' ||
-    token === 'WIN' ||
-    token === 'WON'
-  ) {
-    return 'TP HIT';
-  }
-  if (
-    token === 'SL HIT' ||
-    token === 'SLHIT' ||
-    token === 'LOSS' ||
-    token === 'LOST' ||
-    token === 'STOPPED' ||
-    token === 'STOP LOSS' ||
-    token === 'LOSS SL'
-  ) {
-    return 'SL HIT';
-  }
-  if (token === 'COMPLETED') return slTrailed ? 'ACTIVE' : 'COMPLETED';
-  if (token === 'EXPIRED' || token === 'CLOSED') return 'EXPIRED';
-  if (token === 'REJECTED') return 'REJECTED';
-  return 'ACTIVE';
+export function normalizeSignalStatus(
+  raw: unknown,
+  slTrailed = false,
+  closeReason?: unknown,
+  roi10Hit?: boolean
+): 'WIN_10' | 'LOSS_5' | 'BE_SL_HIT' | 'PENDING' {
+  return normalizeCanonicalStatus(raw, closeReason, slTrailed, roi10Hit);
 }
 
-export function mapAcsbRowToApiSignal(row: Record<string, unknown>): Record<string, unknown> | null {
-  const id = String(row.id || '').trim();
+export function mapSignalRowToApiSignal(row: Record<string, unknown>): Record<string, unknown> | null {
+  const id = String(row.id || row.signal_id || '').trim();
   const symbol = String(row.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const entryPrice = Number(row.entry_price ?? row.entryPrice) || 0;
-  if (!id || !symbol || !Number.isFinite(entryPrice) || entryPrice <= 0) return null;
+  if (!id || !symbol || !isValidCryptoUsdtSymbol(symbol) || !Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return null;
+  }
 
   const createdAtMs = Number(row.created_at_ms ?? row.createdAtMs) || 0;
   const slTrailedToBreakeven = Boolean(row.sl_trailed_to_breakeven ?? row.slTrailedToBreakeven);
-  const signalStatus = normalizeAcsbSignalStatus(row.signal_status ?? row.signalStatus, slTrailedToBreakeven);
-  const peakRoiRaw = Number(row.peak_roi_pct ?? row.peakRoiPct);
-  const finitePeak = Number.isFinite(peakRoiRaw) ? peakRoiRaw : 0;
-  const tp1Hit =
-    Boolean(row.tp1_hit ?? row.tp1Hit) ||
-    signalStatus === 'TP HIT' ||
-    signalStatus === 'CLOSED_BE_TP1' ||
-    signalStatus === 'TP1_SECURED';
-  const roi10Hit =
-    Boolean(row.roi_10_hit ?? row.roi10Hit) ||
-    tp1Hit ||
-    finitePeak >= 10;
+  const closeReasonRaw = row.close_reason ?? row.closeReason;
+  const direction = String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+  const leverage = Math.min(50, Math.max(1, Number(row.recommended_leverage ?? row.recommendedLeverage ?? row.leverage) || 10));
+
+  const liveVal = Number(row.live_price ?? row.livePriceAtSignal);
+  const closedPxVal = Number(row.closed_price ?? row.closedPrice ?? row.exit_price);
+  const slHitPxVal = Number(row.sl_hit_price ?? row.slHitPrice);
+  const highVal = Number(row.high_since_signal ?? row.highSinceSignal);
+  const lowVal = Number(row.low_since_signal ?? row.lowSinceSignal);
+  const closedAtRaw = Number(row.closed_at ?? row.closedAt ?? row.closed_at_ms);
+  const finalRoiRaw = row.final_roi_pct ?? row.finalRoiPct ?? row.net_roi_pct ?? row.netRoiPct;
+  const finalRoiVal = finalRoiRaw !== null && finalRoiRaw !== undefined ? Number(finalRoiRaw) : NaN;
+  const rawStatus = row.status ?? row.signal_status ?? row.signalStatus;
+  const rawRoi10 = Boolean(row.roi_10_hit ?? row.roi10Hit ?? row.tp1_hit ?? row.tp1Hit);
+
+  const metrics = calculateTradeMetrics({
+    entryPrice,
+    currentPrice: Number.isFinite(liveVal) && liveVal > 0 ? liveVal : undefined,
+    direction,
+    leverage,
+    feeRate: ROUND_TRIP_FEE_RATE,
+    highSinceSignal: Number.isFinite(highVal) && highVal > 0 ? highVal : undefined,
+    lowSinceSignal: Number.isFinite(lowVal) && lowVal > 0 ? lowVal : undefined,
+    closedPrice: Number.isFinite(closedPxVal) && closedPxVal > 0 ? closedPxVal : undefined,
+    slHitPrice: Number.isFinite(slHitPxVal) && slHitPxVal > 0 ? slHitPxVal : undefined,
+    status: rawStatus,
+    closeReason: closeReasonRaw,
+    slTrailedToBreakeven,
+    roi10Hit: rawRoi10,
+    lockedNetRoiPct: Number.isFinite(finalRoiVal) ? finalRoiVal : undefined,
+    closedAt: Number.isFinite(closedAtRaw) && closedAtRaw > 0 ? closedAtRaw : undefined,
+  });
+
+  const isWin10 = metrics.status === 'WIN_10';
+  const isLoss5 = metrics.status === 'LOSS_5';
+  const isBe = metrics.status === 'BE_SL_HIT';
+
+  const uiSignalStatus = isWin10 ? 'WIN_10' : isLoss5 ? 'LOSS_5' : isBe ? 'BE_SL_HIT' : 'PENDING';
 
   const tp1HitAtRaw = Number(row.tp1_hit_at ?? row.tp1HitAt);
   const roi10HitAtRaw = Number(row.roi_10_hit_at ?? row.roi10HitAt);
   const slHitAtRaw = Number(row.sl_hit_at ?? row.slHitAt);
-  const closedAtRaw = Number(row.closed_at ?? row.closedAt);
   const timeStopAlertAtRaw = Number(row.time_stop_alert_at ?? row.timeStopAlertAt);
-
-  const tp1 = Number(row.tp1) || entryPrice;
+  const tp1 = Number(row.tp1) || metrics.tpPrice;
   const tp2 = Number(row.tp2) || tp1;
   const tp3 = Number(row.tp3) || tp2;
-  const stopLoss = Number(row.stop_loss ?? row.stopLoss) || 0;
+  const stopLoss = Number(row.stop_loss ?? row.stopLoss) || metrics.slPrice;
   const originalStopLoss = Number(row.original_stop_loss ?? row.originalStopLoss) || stopLoss;
-  const direction = String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
-  const leverage = Math.min(50, Math.max(1, Number(row.recommended_leverage ?? row.recommendedLeverage) || 10));
-
-  const roiPctVal = Number(row.roi_pct ?? row.roiPct);
-  const finalRoiVal = Number(row.final_roi_pct ?? row.finalRoiPct);
+  const peakRoiRaw = Number(row.peak_roi_pct ?? row.peakRoiPct);
   const mfeVal = Number(row.max_favorable_excursion_pct ?? row.maxFavorableExcursionPct);
-  const highVal = Number(row.high_since_signal ?? row.highSinceSignal);
-  const lowVal = Number(row.low_since_signal ?? row.lowSinceSignal);
-  const liveVal = Number(row.live_price ?? row.livePriceAtSignal);
-  const closedPxVal = Number(row.closed_price ?? row.closedPrice);
-  const slHitPxVal = Number(row.sl_hit_price ?? row.slHitPrice);
   const tgMsgId = Number(row.telegram_message_id ?? row.telegramMessageId);
   const tpLevelsHit = Array.isArray(row.tp_levels_hit)
     ? row.tp_levels_hit.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n >= 1)
     : [];
-  const isSl = signalStatus === 'SL HIT';
 
   return {
     id,
     symbol,
     exchange: String(row.exchange || 'Binance Futures'),
     direction,
-    confidence: Math.min(100, Math.max(0, Math.round(Number(row.confidence) || 70))),
+    confidence: Math.min(100, Math.max(0, Math.round(Number(row.confidence ?? row.score) || 70))),
     entryPrice,
     entry: entryPrice,
     recommendedLeverage: leverage,
@@ -182,13 +208,19 @@ export function mapAcsbRowToApiSignal(row: Record<string, unknown>): Record<stri
     tp1,
     tp2,
     tp3,
+    tpPrice: metrics.tpPrice,
+    slPrice: metrics.slPrice,
+    feeOnMarginPct: metrics.feeOnMarginPct,
+    netRoiPct: metrics.netRoiPct,
+    rawRoiPct: metrics.rawRoiPct,
     tpLevelsHit,
     slDistancePct: Number(row.sl_distance_pct ?? row.slDistancePct) || 0,
     tp1RoiPct: Number(row.tp1_roi_pct ?? row.tp1RoiPct) || 10,
-    riskRewardRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:1.67'),
-    rrRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:1.67'),
+    riskRewardRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:2.0'),
+    rrRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:2.0'),
     signalTier: String(row.signal_tier ?? row.signalTier ?? '').toUpperCase() === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
-    signalStatus,
+    signalStatus: uiSignalStatus,
+    status: metrics.status,
     telegramStatus: String(row.telegram_status ?? row.telegramStatus ?? 'PENDING').toUpperCase(),
     telegramMessageId: Number.isInteger(tgMsgId) && tgMsgId > 0 ? tgMsgId : undefined,
     messageId: Number.isInteger(tgMsgId) && tgMsgId > 0 ? tgMsgId : undefined,
@@ -197,29 +229,29 @@ export function mapAcsbRowToApiSignal(row: Record<string, unknown>): Record<stri
     tp2AlertSent: Boolean(row.tp2_alert_sent ?? row.tp2AlertSent),
     beAlertSent: Boolean(row.be_alert_sent ?? row.beAlertSent),
     slAlertSent: Boolean(row.sl_alert_sent ?? row.slAlertSent),
-    slTrailedToBreakeven,
-    tp1Hit,
+    slTrailedToBreakeven: slTrailedToBreakeven || isBe,
+    tp1Hit: isWin10,
     tp1HitAt: Number.isFinite(tp1HitAtRaw) && tp1HitAtRaw > 0 ? tp1HitAtRaw : undefined,
-    roi10Hit,
+    roi10Hit: isWin10,
     roi10HitAt: Number.isFinite(roi10HitAtRaw) && roi10HitAtRaw > 0 ? roi10HitAtRaw : undefined,
-    slHitAt: Number.isFinite(slHitAtRaw) && slHitAtRaw > 0 ? slHitAtRaw : undefined,
-    slHitPrice: Number.isFinite(slHitPxVal) && slHitPxVal > 0 ? slHitPxVal : isSl && Number.isFinite(closedPxVal) && closedPxVal > 0 ? closedPxVal : undefined,
+    slHitAt: Number.isFinite(slHitAtRaw) && slHitAtRaw > 0 ? slHitAtRaw : isLoss5 && metrics.closedAt ? metrics.closedAt : undefined,
+    slHitPrice: Number.isFinite(slHitPxVal) && slHitPxVal > 0 ? slHitPxVal : isLoss5 && metrics.closedPrice ? metrics.closedPrice : undefined,
     slHitReasonSummary: typeof row.sl_hit_reason_summary === 'string' && row.sl_hit_reason_summary ? row.sl_hit_reason_summary : undefined,
     timeStopTriggered: Boolean(row.time_stop_triggered),
     timeStopAlertAt: Number.isFinite(timeStopAlertAtRaw) && timeStopAlertAtRaw > 0 ? timeStopAlertAtRaw : undefined,
     earlyExitReason: typeof row.early_exit_reason === 'string' && row.early_exit_reason ? row.early_exit_reason : undefined,
-    roiPct: Number.isFinite(roiPctVal) ? roiPctVal : 0,
-    peakRoiPct: finitePeak,
-    finalRoiPct: Number.isFinite(finalRoiVal) ? finalRoiVal : undefined,
+    roiPct: metrics.netRoiPct,
+    peakRoiPct: Number.isFinite(peakRoiRaw) ? peakRoiRaw : Math.max(0, metrics.netRoiPct),
+    finalRoiPct: metrics.lockedNetRoiPct ?? undefined,
     maxFavorableExcursionPct: Number.isFinite(mfeVal) ? mfeVal : 0,
     highSinceSignal: Number.isFinite(highVal) && highVal > 0 ? highVal : entryPrice,
     lowSinceSignal: Number.isFinite(lowVal) && lowVal > 0 ? lowVal : entryPrice,
     livePriceAtSignal: Number.isFinite(liveVal) && liveVal > 0 ? liveVal : entryPrice,
-    closedPrice: Number.isFinite(closedPxVal) && closedPxVal > 0 ? closedPxVal : undefined,
-    closedAt: Number.isFinite(closedAtRaw) && closedAtRaw > 0 ? closedAtRaw : undefined,
-    closeReason: typeof row.close_reason === 'string' && row.close_reason ? row.close_reason : undefined,
+    closedPrice: metrics.closedPrice ?? undefined,
+    closedAt: metrics.closedAt ?? undefined,
+    closeReason: metrics.closeReason ?? undefined,
     timeframe: String(row.timeframe || '15M'),
-    smcReason: String(row.smc_reason || 'Supabase 24/7 Scanner Setup'),
+    smcReason: String(row.smc_reason || 'Asraful Crypto Signal 24/7 Setup'),
     formattedDhakaTime: String(row.formatted_bst_time || ''),
     source: String(row.source || 'CLOUD_SCANNER'),
     dateKey: typeof row.date_key === 'string' && row.date_key ? row.date_key : computeBstDateKey(createdAtMs),
@@ -233,8 +265,10 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): Record<str
   const totalCoins = Math.max(0, Number(row.total_coins ?? row.totalCoins) || 0);
   const gainers10Count = Math.min(totalCoins, Math.max(0, Number(row.gainers_10_count ?? row.gainers10Count) || 0));
   const lossCount = Math.min(Math.max(0, totalCoins - gainers10Count), Math.max(0, Number(row.loss_count ?? row.lossCount) || 0));
-  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount);
+  const beCount = Math.min(Math.max(0, totalCoins - gainers10Count - lossCount), Math.max(0, Number(row.be_count ?? row.beCount) || 0));
+  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount - beCount);
   const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : NaN;
+  const netRoiPct = Number(row.net_roi_pct ?? row.netRoiPct ?? 0);
 
   return {
     id: String(row.id || 'summary'),
@@ -242,12 +276,15 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): Record<str
     totalCoins,
     gainers10Count,
     lossCount,
+    beCount,
     pendingCount,
     totalSignalsAllTime: Math.max(0, Number(row.total_signals_all_time ?? row.totalSignalsAllTime) || 0),
     activeSignalsCount: Math.max(0, Number(row.active_signals_count ?? row.activeSignalsCount) || 0),
     tpHitCount: Math.max(0, Number(row.tp_hit_count ?? row.tpHitCount) || 0),
     slHitCount: Math.max(0, Number(row.sl_hit_count ?? row.slHitCount) || 0),
-    winRatePct: Math.min(100, Math.max(0, Number(row.win_rate_pct ?? row.winRatePct) || 0)),
+    beHitCount: Math.max(0, Number(row.be_hit_count ?? row.beHitCount) || 0),
+    winRatePct: computeStrictWinRatePct(gainers10Count, lossCount),
+    netRoiPct: Number.isFinite(netRoiPct) ? Number(netRoiPct.toFixed(2)) : 0,
     sharedFeed: row.shared_feed !== false,
     ownerId: String(row.owner_id ?? row.ownerId ?? 'server_scanner_bot'),
     updatedAtMs: Number.isFinite(updatedMs) ? updatedMs : Date.now(),
@@ -255,7 +292,7 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): Record<str
   };
 }
 
-const MIGRATION_PATH_HINT = 'supabase/migrations/20261222000000_supabase_full_migration.sql';
+const MIGRATION_PATH_HINT = 'supabase/migrations/20261223000000_signals_history_unified.sql';
 const warnedSchemaKeys = new Set<string>();
 
 export function isMissingSupabaseSchemaError(error: { code?: string; message?: string } | null | undefined): boolean {
@@ -282,7 +319,7 @@ export function warnOnceSchemaMissing(key: string, detail: string): void {
   console.warn(`[ServerSupabase] ${detail} Run ${MIGRATION_PATH_HINT} in Supabase SQL Editor to enable full schema & Realtime sync.`);
 }
 
-const EXTENDED_ACSB_MIGRATION_COLUMNS = [
+const EXTENDED_SIGNAL_COLUMNS = [
   'sl_basis_label',
   'tp_levels_hit',
   'sl_hit_at',
@@ -295,51 +332,80 @@ const EXTENDED_ACSB_MIGRATION_COLUMNS = [
   'owner_id',
   'shared_feed',
   'date_key',
+  'net_roi_pct',
 ] as const;
 
-export function stripExtendedAcsbColumns(row: Record<string, unknown>): Record<string, unknown> {
+export function stripExtendedSignalColumns(row: Record<string, unknown>): Record<string, unknown> {
   const copy = { ...row };
-  for (const col of EXTENDED_ACSB_MIGRATION_COLUMNS) {
+  for (const col of EXTENDED_SIGNAL_COLUMNS) {
     delete copy[col];
   }
   return copy;
 }
 
-export function computeSummaryFromAcsbRows(
+export function computeSummaryFromSignalRows(
   rows: Record<string, unknown>[],
   nowMs: number = Date.now()
 ): Record<string, unknown> {
   const { dateKey: todayKey } = getBstDayBoundsServer(nowMs);
+  let totalAllCrypto = 0;
   let totalCoins = 0;
   let gainers10Count = 0;
   let lossCount = 0;
+  let beCount = 0;
   let pendingCount = 0;
   let tpHitCount = 0;
   let slHitCount = 0;
+  let beHitCount = 0;
   let activeSignalsCount = 0;
+  let cumulativeNetRoiPct = 0;
 
   for (const s of rows) {
-    const peakRoi = Number(s.peak_roi_pct ?? s.peakRoiPct) || 0;
-    const slTrailed = Boolean(s.sl_trailed_to_breakeven ?? s.slTrailedToBreakeven);
-    const isWin10 =
-      Boolean(s.roi_10_hit ?? s.roi10Hit) ||
-      Boolean(s.tp1_hit ?? s.tp1Hit) ||
-      peakRoi >= 10;
-    const upperStatus = String(s.signal_status ?? s.signalStatus ?? 'ACTIVE')
-      .toUpperCase()
-      .replace(/[_-]+/g, ' ')
-      .trim();
-    const isLoss =
-      !isWin10 &&
-      !slTrailed &&
-      (upperStatus === 'SL HIT' ||
-        upperStatus === 'LOSS' ||
-        upperStatus === 'LOSS SL' ||
-        Boolean(s.sl_alert_sent ?? s.slAlertSent));
+    const symbol = String(s.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!isValidCryptoUsdtSymbol(symbol)) continue;
+    const entryPrice = Number(s.entry_price ?? s.entryPrice) || 0;
+    if (entryPrice <= 0) continue;
+    totalAllCrypto += 1;
 
-    if (isWin10) tpHitCount += 1;
-    else if (isLoss) slHitCount += 1;
-    else activeSignalsCount += 1;
+    const slTrailed = Boolean(s.sl_trailed_to_breakeven ?? s.slTrailedToBreakeven);
+    const closeReason = s.close_reason ?? s.closeReason;
+    const rawRoi10 = Boolean(s.roi_10_hit ?? s.roi10Hit ?? s.tp1_hit ?? s.tp1Hit);
+    const finalRoiRaw = s.final_roi_pct ?? s.finalRoiPct ?? s.net_roi_pct ?? s.netRoiPct;
+    const finalRoiVal = finalRoiRaw !== null && finalRoiRaw !== undefined ? Number(finalRoiRaw) : NaN;
+    const liveVal = Number(s.live_price ?? s.livePriceAtSignal);
+    const closedPxVal = Number(s.closed_price ?? s.closedPrice ?? s.exit_price);
+    const highVal = Number(s.high_since_signal ?? s.highSinceSignal);
+    const lowVal = Number(s.low_since_signal ?? s.lowSinceSignal);
+
+    const metrics = calculateTradeMetrics({
+      entryPrice,
+      currentPrice: Number.isFinite(liveVal) && liveVal > 0 ? liveVal : undefined,
+      direction: s.direction || 'LONG',
+      leverage: Number(s.recommended_leverage ?? s.recommendedLeverage ?? s.leverage) || 10,
+      feeRate: ROUND_TRIP_FEE_RATE,
+      highSinceSignal: Number.isFinite(highVal) && highVal > 0 ? highVal : undefined,
+      lowSinceSignal: Number.isFinite(lowVal) && lowVal > 0 ? lowVal : undefined,
+      closedPrice: Number.isFinite(closedPxVal) && closedPxVal > 0 ? closedPxVal : undefined,
+      status: s.status ?? s.signal_status ?? s.signalStatus,
+      closeReason,
+      slTrailedToBreakeven: slTrailed,
+      roi10Hit: rawRoi10,
+      lockedNetRoiPct: Number.isFinite(finalRoiVal) ? finalRoiVal : undefined,
+    });
+
+    if (metrics.status === 'WIN_10') {
+      tpHitCount += 1;
+      cumulativeNetRoiPct += metrics.netRoiPct;
+    } else if (metrics.status === 'LOSS_5') {
+      slHitCount += 1;
+      cumulativeNetRoiPct += metrics.netRoiPct;
+    } else if (metrics.status === 'BE_SL_HIT') {
+      beHitCount += 1;
+      // BE_SL_HIT excluded from Win Rate denominator, INCLUDED in cumulative Net ROI (after fees)
+      cumulativeNetRoiPct += metrics.netRoiPct;
+    } else {
+      activeSignalsCount += 1;
+    }
 
     const createdAtMs = Number(s.created_at_ms ?? s.createdAtMs) || 0;
     if (createdAtMs <= 0) continue;
@@ -350,29 +416,83 @@ export function computeSummaryFromAcsbRows(
     if (dk !== todayKey) continue;
 
     totalCoins += 1;
-    if (isWin10) gainers10Count += 1;
-    else if (isLoss) lossCount += 1;
+    if (metrics.status === 'WIN_10') gainers10Count += 1;
+    else if (metrics.status === 'LOSS_5') lossCount += 1;
+    else if (metrics.status === 'BE_SL_HIT') beCount += 1;
     else pendingCount += 1;
   }
 
-  const resolved = gainers10Count + lossCount;
   return {
     id: 'summary',
     dateKey: todayKey,
     totalCoins,
     gainers10Count,
     lossCount,
+    beCount,
     pendingCount,
-    totalSignalsAllTime: rows.length,
+    totalSignalsAllTime: totalAllCrypto,
     activeSignalsCount,
     tpHitCount,
     slHitCount,
-    winRatePct: resolved > 0 ? Number(((gainers10Count / resolved) * 100).toFixed(1)) : 0,
+    beHitCount,
+    winRatePct: computeStrictWinRatePct(gainers10Count, lossCount),
+    netRoiPct: Number(cumulativeNetRoiPct.toFixed(2)),
     sharedFeed: true,
     ownerId: 'server_scanner_bot',
     updatedAtMs: Date.now(),
     fromCache: false,
   };
+}
+
+export async function autoCloseSignalInSupabase(params: {
+  signalId: string;
+  status: 'WIN_10' | 'LOSS_5';
+  closeReason: 'NET_TP_10' | 'NET_SL_5';
+  netRoiPct: number;
+  closedPrice: number;
+  closedAtMs?: number;
+}): Promise<{ ok: boolean; error?: string; row?: Record<string, unknown> }> {
+  const supabase = getServerSupabaseClient();
+  if (!supabase) return { ok: false, error: 'Supabase is not configured on the server.' };
+  const nowMs = params.closedAtMs && Number.isFinite(params.closedAtMs) ? params.closedAtMs : Date.now();
+  const isWin = params.status === 'WIN_10';
+  const patch: Record<string, unknown> = {
+    signal_status: params.status,
+    status: params.status,
+    close_reason: params.closeReason,
+    roi_pct: Number(params.netRoiPct.toFixed(2)),
+    final_roi_pct: Number(params.netRoiPct.toFixed(2)),
+    net_roi_pct: Number(params.netRoiPct.toFixed(2)),
+    closed_price: params.closedPrice,
+    closed_at: nowMs,
+    tp1_hit: isWin,
+    roi_10_hit: isWin,
+    ...(isWin ? { tp1_hit_at: nowMs, roi_10_hit_at: nowMs } : { sl_hit_at: nowMs, sl_hit_price: params.closedPrice }),
+    updated_at: new Date().toISOString(),
+  };
+
+  let { data, error } = await supabase
+    .from('signals_history')
+    .update(patch)
+    .eq('id', params.signalId)
+    .select('*')
+    .maybeSingle();
+
+  if (error && isMissingSupabaseSchemaError(error)) {
+    const corePatch = stripExtendedSignalColumns(patch);
+    delete corePatch.status;
+    const retry = await supabase
+      .from('signals_history')
+      .update(corePatch)
+      .eq('id', params.signalId)
+      .select('*')
+      .maybeSingle();
+    data = retry.data;
+    error = retry.error;
+  }
+
+  if (error) return { ok: false, error: error.message };
+  return { ok: true, row: (data as Record<string, unknown>) || undefined };
 }
 
 export interface SupabaseClaimAcquireResult {
@@ -395,11 +515,6 @@ export interface SupabaseClaimDispatchOutcome {
   finalizeReason?: string;
 }
 
-/**
- * Atomic Claim-First acquisition backed by Supabase Postgres RPC
- * (`public.acquire_signal_dispatch_claim`), with a safe primary-key insert fallback
- * on `public.signal_dispatch_claims` if the RPC hasn't been created yet.
- */
 export async function acquireSupabaseClaim(params: {
   supabase: SupabaseClient;
   signalId: string;
@@ -442,7 +557,6 @@ export async function acquireSupabaseClaim(params: {
     };
   }
 
-  // Fallback if RPC function is missing (e.g. migration not yet applied): use PK uniqueness insert
   if (error) {
     const isMissingRpc =
       error.code === 'PGRST202' ||
@@ -475,9 +589,9 @@ export async function acquireSupabaseClaim(params: {
       if (isMissingSupabaseSchemaError(insErr)) {
         warnOnceSchemaMissing(
           'signal_dispatch_claims_missing',
-          `Table public.signal_dispatch_claims is not in Supabase yet (${insErr.message}). Falling back to acsb_signals primary-key deduplication.`
+          `Table public.signal_dispatch_claims is not in Supabase yet (${insErr.message}). Falling back to signals_history primary-key deduplication.`
         );
-        return { acquired: true, reason: 'ACSB_PK_FALLBACK', signalId, ownerSource, fenceToken: 1 };
+        return { acquired: true, reason: 'PK_FALLBACK', signalId, ownerSource, fenceToken: 1 };
       }
       return { acquired: false, reason: 'DB_ERROR', signalId, dbError: insErr.message };
     }
@@ -514,7 +628,6 @@ export async function finalizeSupabaseClaim(params: {
     };
   }
 
-  // Direct update fallback if RPC missing
   if (error) {
     const { error: upErr } = await supabase
       .from('signal_dispatch_claims')
@@ -534,13 +647,6 @@ export async function finalizeSupabaseClaim(params: {
   return { finalized: false, reason: 'EMPTY_RPC_RESPONSE' };
 }
 
-/**
- * Full Supabase Claim-First coordinator:
- *  1. Atomic claim lock in `signal_dispatch_claims`
- *  2. Insert signal row into `acsb_signals` (dedup via PK)
- *  3. Send Telegram alert
- *  4. Update `acsb_signals` + finalize claim lock atomically
- */
 export async function executeSupabaseClaimFirstDispatch(params: {
   supabase: SupabaseClient;
   signalId: string;
@@ -592,18 +698,17 @@ export async function executeSupabaseClaimFirstDispatch(params: {
     };
   }
 
-  const usePkFallbackInsert = claimResult.reason === 'ACSB_PK_FALLBACK';
+  const usePkFallbackInsert = claimResult.reason === 'PK_FALLBACK';
 
-  // Insert signal row into public.acsb_signals BEFORE Telegram dispatch so DB stays source of truth
   let { error: insErr } = usePkFallbackInsert
-    ? await supabase.from('acsb_signals').insert(signalRow)
-    : await supabase.from('acsb_signals').upsert(signalRow, { onConflict: 'id', ignoreDuplicates: true });
+    ? await supabase.from('signals_history').insert(signalRow)
+    : await supabase.from('signals_history').upsert(signalRow, { onConflict: 'id', ignoreDuplicates: true });
   if (insErr && isMissingSupabaseSchemaError(insErr)) {
-    warnOnceSchemaMissing('acsb_signals_ext_cols', `Extended columns missing on public.acsb_signals (${insErr.message}). Falling back to core columns.`);
-    const coreRow = stripExtendedAcsbColumns(signalRow);
+    warnOnceSchemaMissing('signals_history_ext_cols', `Extended columns missing on public.signals_history (${insErr.message}). Falling back to core columns.`);
+    const coreRow = stripExtendedSignalColumns(signalRow);
     const retryRes = usePkFallbackInsert
-      ? await supabase.from('acsb_signals').insert(coreRow)
-      : await supabase.from('acsb_signals').upsert(coreRow, { onConflict: 'id', ignoreDuplicates: true });
+      ? await supabase.from('signals_history').insert(coreRow)
+      : await supabase.from('signals_history').upsert(coreRow, { onConflict: 'id', ignoreDuplicates: true });
     insErr = retryRes.error;
   }
   if (insErr) {
@@ -627,7 +732,7 @@ export async function executeSupabaseClaimFirstDispatch(params: {
       mode: 'CLAIM_FIRST',
       dispatched: false,
       outcomeStatus: 'FAILED',
-      telegramError: `acsb_signals insert error: ${insErr.message}`,
+      telegramError: `signals_history insert error: ${insErr.message}`,
       claimResult: { ...claimResult, dbError: insErr.message },
       finalized: false,
       finalizeReason: insErr.message,
@@ -646,9 +751,8 @@ export async function executeSupabaseClaimFirstDispatch(params: {
     telegramError = err instanceof Error ? err.message : String(err);
   }
 
-  // Keep acsb_signals synced with Telegram dispatch outcome
   const { error: syncErr } = await supabase
-    .from('acsb_signals')
+    .from('signals_history')
     .update({
       telegram_status: outcomeStatus,
       telegram_message_id: telegramMessageId ?? null,
@@ -661,7 +765,7 @@ export async function executeSupabaseClaimFirstDispatch(params: {
   }
 
   const finalize = usePkFallbackInsert
-    ? { finalized: true, reason: 'ACSB_PK_FALLBACK' }
+    ? { finalized: true, reason: 'PK_FALLBACK' }
     : await finalizeSupabaseClaim({
         supabase,
         signalId,
@@ -795,7 +899,7 @@ function deriveBstHour(tsMs: number): number {
   return new Date(safe + BST_OFFSET_MS).getUTCHours();
 }
 
-function buildSnapshotFromAcsbRow(row: Record<string, unknown>): Record<string, unknown> {
+function buildSnapshotFromSignalRow(row: Record<string, unknown>): Record<string, unknown> {
   const dir = String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
   const entryPrice = Number(row.entry_price) || 0;
   const rsi14 = Number(row.rsi14);
@@ -812,7 +916,7 @@ function buildSnapshotFromAcsbRow(row: Record<string, unknown>): Record<string, 
       name: 'RSI (14)',
       decision: rsi14 > 65 ? (dir === 'LONG' ? 'LONG' : 'SHORT') : rsi14 < 35 ? (dir === 'SHORT' ? 'SHORT' : 'LONG') : dir,
       value: `RSI ${rsi14.toFixed(1)}`,
-      reason: `Entry সময় RSI(14) = ${rsi14.toFixed(1)} (${regime})`,
+      reason: `Entry RSI(14) = ${rsi14.toFixed(1)} (${regime})`,
     };
   }
   if (Number.isFinite(adx14) && adx14 > 0) {
@@ -836,7 +940,7 @@ function buildSnapshotFromAcsbRow(row: Record<string, unknown>): Record<string, 
       name: 'EMA Ribbon (20 / 50 / 200)',
       decision: htfBias === 'BULLISH' ? 'LONG' : htfBias === 'BEARISH' ? 'SHORT' : dir,
       value: `EMA20 stretch ${ema20Stretch.toFixed(2)}%`,
-      reason: `HTF Bias ${htfBias}, EMA20 থেকে দূরত্ব ${ema20Stretch.toFixed(2)}%`,
+      reason: `HTF Bias ${htfBias}, EMA20 stretch ${ema20Stretch.toFixed(2)}%`,
     };
   }
   snapshot.supertrend = {
@@ -854,50 +958,48 @@ function buildSnapshotFromAcsbRow(row: Record<string, unknown>): Record<string, 
   return snapshot;
 }
 
-function mapAcsbRowToForensicPair(row: Record<string, unknown>): {
+function mapSignalRowToForensicPair(row: Record<string, unknown>): {
   trade: Record<string, unknown>;
   signal: Record<string, unknown>;
-} {
-  const id = String(row.id || '');
-  const symbol = String(row.symbol || '').toUpperCase();
+} | null {
+  const id = String(row.id || row.signal_id || '');
+  const symbol = String(row.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!id || !isValidCryptoUsdtSymbol(symbol)) return null;
   const direction = String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
   const entryPrice = Number(row.entry_price) || 0;
   const stopLoss = Number(row.stop_loss) || 0;
   const tp1 = Number(row.tp1) || 0;
-  const leverage = Number(row.recommended_leverage) || 10;
+  const leverage = Number(row.recommended_leverage ?? row.leverage) || 10;
   const confidence = Number(row.score ?? row.confidence) || 0;
   const createdAtMs = Number(row.created_at_ms) || 0;
-  const closedAtMs = Number(row.closed_at) || null;
+  const closedAtMs = Number(row.closed_at ?? row.closed_at_ms) || null;
   const dateKey =
     typeof row.date_key === 'string' && row.date_key
       ? row.date_key
       : computeBstDateKey(createdAtMs);
   const peakRoi = Number(row.peak_roi_pct) || 0;
-  const roiPct = Number(row.roi_pct) || 0;
-  const finalRoiPct =
-    row.final_roi_pct !== null && row.final_roi_pct !== undefined
-      ? Number(row.final_roi_pct)
-      : null;
   const slTrailed = Boolean(row.sl_trailed_to_breakeven);
-  const hit10 =
-    Boolean(row.roi_10_hit) ||
-    Boolean(row.tp1_hit) ||
-    peakRoi >= 10;
-  const upperStatus = String(row.signal_status || 'ACTIVE')
-    .toUpperCase()
-    .replace(/[_-]+/g, ' ')
-    .trim();
-  const slBefore10 =
-    !hit10 &&
-    !slTrailed &&
-    (upperStatus === 'SL HIT' ||
-      upperStatus === 'LOSS' ||
-      upperStatus === 'LOSS SL' ||
-      upperStatus === 'STOPPED' ||
-      String(row.close_reason || '').toUpperCase() === 'SL_HIT' ||
-      Boolean(row.sl_alert_sent));
-  const summaryBucket = hit10 ? 'WIN' : slBefore10 ? 'LOSS' : 'PENDING';
-  const snapshot = buildSnapshotFromAcsbRow(row);
+  const finalRoiRaw = row.final_roi_pct ?? row.net_roi_pct;
+  const finalRoiVal = finalRoiRaw !== null && finalRoiRaw !== undefined ? Number(finalRoiRaw) : NaN;
+
+  const metrics = calculateTradeMetrics({
+    entryPrice,
+    currentPrice: Number(row.live_price) > 0 ? Number(row.live_price) : undefined,
+    direction,
+    leverage,
+    feeRate: ROUND_TRIP_FEE_RATE,
+    closedPrice: Number(row.closed_price) > 0 ? Number(row.closed_price) : undefined,
+    status: row.status ?? row.signal_status,
+    closeReason: row.close_reason,
+    slTrailedToBreakeven: slTrailed,
+    roi10Hit: Boolean(row.roi_10_hit ?? row.tp1_hit),
+    lockedNetRoiPct: Number.isFinite(finalRoiVal) ? finalRoiVal : undefined,
+  });
+
+  const hit10 = metrics.status === 'WIN_10';
+  const slBefore10 = metrics.status === 'LOSS_5';
+  const summaryBucket = hit10 ? 'WIN' : slBefore10 ? 'LOSS' : metrics.status === 'BE_SL_HIT' ? 'BE' : 'PENDING';
+  const snapshot = buildSnapshotFromSignalRow(row);
 
   const signal: Record<string, unknown> = {
     id,
@@ -929,17 +1031,17 @@ function mapAcsbRowToForensicPair(row: Record<string, unknown>): {
     symbol,
     direction,
     entry_price: entryPrice,
-    exit_price: row.closed_price !== null && row.closed_price !== undefined ? Number(row.closed_price) : null,
+    exit_price: metrics.closedPrice,
     stop_loss: stopLoss,
     recommended_leverage: leverage,
     confluence_score: confidence,
     hit_10_pct_roi: hit10,
     sl_hit_before_10: slBefore10,
     summary_bucket: summaryBucket,
-    roi_pct: roiPct,
+    roi_pct: metrics.netRoiPct,
     peak_roi_pct: peakRoi,
-    final_roi_pct: finalRoiPct,
-    close_reason: typeof row.close_reason === 'string' ? row.close_reason : null,
+    final_roi_pct: metrics.lockedNetRoiPct,
+    close_reason: metrics.closeReason,
     root_cause: typeof row.sl_hit_reason_summary === 'string' ? row.sl_hit_reason_summary : null,
     date_key: dateKey,
     created_at_ms: createdAtMs,
@@ -952,7 +1054,7 @@ function mapAcsbRowToForensicPair(row: Record<string, unknown>): {
 export async function fetchForensicAuditFromSupabase(): Promise<{
   configured: boolean;
   ok: boolean;
-  dataSource: 'DEDICATED_TABLES' | 'ACSB_SIGNALS_FALLBACK' | 'EMPTY';
+  dataSource: 'DEDICATED_TABLES' | 'SIGNALS_HISTORY_FALLBACK' | 'EMPTY';
   schemaMissing: boolean;
   trades: Record<string, unknown>[];
   signalsHistory: Record<string, unknown>[];
@@ -990,7 +1092,7 @@ export async function fetchForensicAuditFromSupabase(): Promise<{
   if (tradesMissing || historyMissing || logsMissing) {
     schemaMissing = true;
     warning =
-      'Dedicated forensic tables not found yet; run supabase/migrations/20261222010000_aibot_forensic_tables.sql in Supabase SQL Editor.';
+      'Some forensic tables are missing; run supabase/migrations/20261223000000_signals_history_unified.sql in Supabase SQL Editor.';
     warnOnceSchemaMissing('aibot_forensic_tables', warning);
   }
 
@@ -1018,14 +1120,7 @@ export async function fetchForensicAuditFromSupabase(): Promise<{
     };
   }
 
-  // Read-only fallback to existing public.acsb_signals so real saved trades are immediately auditable
-  const { data: acsbRows, error: acsbErr } = await supabase
-    .from('acsb_signals')
-    .select('*')
-    .order('created_at_ms', { ascending: false })
-    .limit(2000);
-
-  if (acsbErr) {
+  if (historyRes.error) {
     return {
       configured: true,
       ok: false,
@@ -1035,14 +1130,15 @@ export async function fetchForensicAuditFromSupabase(): Promise<{
       signalsHistory: [],
       postmortemLogs,
       warning,
-      error: acsbErr.message,
+      error: historyRes.error.message,
     };
   }
 
   const mappedTrades: Record<string, unknown>[] = [];
   const mappedHistory: Record<string, unknown>[] = [];
-  for (const r of (acsbRows || []) as Record<string, unknown>[]) {
-    const pair = mapAcsbRowToForensicPair(r);
+  for (const r of dedicatedHistory) {
+    const pair = mapSignalRowToForensicPair(r);
+    if (!pair) continue;
     mappedTrades.push(pair.trade);
     mappedHistory.push(pair.signal);
   }
@@ -1050,15 +1146,15 @@ export async function fetchForensicAuditFromSupabase(): Promise<{
   return {
     configured: true,
     ok: true,
-    dataSource: mappedTrades.length > 0 ? 'ACSB_SIGNALS_FALLBACK' : 'EMPTY',
+    dataSource: mappedTrades.length > 0 ? 'SIGNALS_HISTORY_FALLBACK' : 'EMPTY',
     schemaMissing,
     trades: mappedTrades,
     signalsHistory: mappedHistory,
     postmortemLogs,
     warning:
       warning ||
-      (mappedTrades.length > 0 && (dedicatedTrades.length === 0)
-        ? 'Showing read-only data mapped from acsb_signals (trades_portfolio has 0 rows yet).'
+      (mappedTrades.length > 0 && dedicatedTrades.length === 0
+        ? 'Showing read-only forensic data mapped from public.signals_history.'
         : undefined),
   };
 }
@@ -1120,11 +1216,10 @@ export async function savePostmortemLogToSupabase(params: {
         ok: false,
         schemaMissing: true,
         error:
-          'Table public.postmortem_logs does not exist yet. Run supabase/migrations/20261222010000_aibot_forensic_tables.sql in Supabase SQL Editor.',
+          'Table public.postmortem_logs does not exist yet. Run supabase/migrations/20261223000000_signals_history_unified.sql in Supabase SQL Editor.',
       };
     }
     return { ok: false, error: error.message };
   }
   return { ok: true, log: data as Record<string, unknown> };
 }
-

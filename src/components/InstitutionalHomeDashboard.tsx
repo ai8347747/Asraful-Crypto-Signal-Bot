@@ -28,6 +28,11 @@ import {
   filterTodayBstSignals,
   getCanonicalBstDayBounds,
 } from '../services/globalPortfolioSync';
+import {
+  getRoundTripFeeRate,
+  isValidCryptoTicker,
+  subscribeTradeSettingsChange,
+} from '../utils/tradeMetrics';
 import { HomeTradingViewTerminal } from './HomeTradingViewTerminal';
 
 export interface WorkerHeartbeatSummary {
@@ -290,18 +295,25 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
 
   // Minute-precision clock tick so "Today" BST (UTC+6) boundary resets automatically at 00:00 BST
   const [bstMinuteNowMs, setBstMinuteNowMs] = useState<number>(() => Date.now());
+  const [tradeSettingsVersion, setTradeSettingsVersion] = useState<number>(0);
   useEffect(() => {
     const timer = window.setInterval(() => {
       setBstMinuteNowMs(Date.now());
     }, 30000);
-    return () => window.clearInterval(timer);
+    const unsubSettings = subscribeTradeSettingsChange(() => setTradeSettingsVersion((v) => v + 1));
+    return () => {
+      window.clearInterval(timer);
+      unsubSettings();
+    };
   }, []);
 
-  // Compute Today's Portfolio Summary strictly from signals created within Today's 24h BST (UTC+6) window,
-  // or /global_portfolio/summary when its dateKey matches Today in BST (never all-time historical signals).
+  // Compute Today's Portfolio Summary strictly from valid crypto signals created within Today's 24h BST (UTC+6) window.
   const todayPortfolioSummary = useMemo(() => {
+    void tradeSettingsVersion;
+    void getRoundTripFeeRate();
     const { dateKey: todayDateKey } = getCanonicalBstDayBounds(bstMinuteNowMs);
-    const todayOnlySignals = filterTodayBstSignals(signals, bstMinuteNowMs);
+    const validCryptoSignals = signals.filter((s) => isValidCryptoTicker(s.symbol));
+    const todayOnlySignals = filterTodayBstSignals(validCryptoSignals, bstMinuteNowMs);
     const liveFromTodaySignals = computeCanonicalPortfolioSummary(
       todayOnlySignals,
       livePrices,
@@ -315,12 +327,13 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
         totalCoinsToday: liveFromTodaySignals.totalCoins,
         gainers10Count: liveFromTodaySignals.gainers10Count,
         lossCount: liveFromTodaySignals.lossCount,
+        beCount: liveFromTodaySignals.beCount,
         pendingCount: liveFromTodaySignals.pendingCount,
       };
     }
 
     if (
-      signals.length === 0 &&
+      validCryptoSignals.length === 0 &&
       globalPortfolioSummary &&
       globalPortfolioSummary.dateKey === todayDateKey
     ) {
@@ -330,12 +343,17 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
         Math.max(0, totalCoinsToday - gainers10Count),
         globalPortfolioSummary.lossCount
       );
-      const pendingCount = Math.max(0, totalCoinsToday - gainers10Count - lossCount);
+      const beCount = Math.min(
+        Math.max(0, totalCoinsToday - gainers10Count - lossCount),
+        globalPortfolioSummary.beCount || 0
+      );
+      const pendingCount = Math.max(0, totalCoinsToday - gainers10Count - lossCount - beCount);
       return {
         dateKey: todayDateKey,
         totalCoinsToday,
         gainers10Count,
         lossCount,
+        beCount,
         pendingCount,
       };
     }
@@ -345,9 +363,10 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
       totalCoinsToday: 0,
       gainers10Count: 0,
       lossCount: 0,
+      beCount: 0,
       pendingCount: 0,
     };
-  }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap, bstMinuteNowMs]);
+  }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap, bstMinuteNowMs, tradeSettingsVersion]);
 
   const handleSummaryCardClick = (
     filter: 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'

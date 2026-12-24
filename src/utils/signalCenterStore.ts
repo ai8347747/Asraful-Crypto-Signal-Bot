@@ -139,6 +139,7 @@ export function isSlHitStatus(status: unknown): boolean {
 export function isClosedFinalSignalStatus(status: unknown, slTrailedToBreakeven: boolean = false): boolean {
   const token = String(status ?? '').toUpperCase().replace(/[_-]+/g, ' ').trim();
   if (isClosedBeTp1Status(token) || isSlHitStatus(token)) return true;
+  if (token === 'CLOSED BE' || token === 'BE SL HIT') return true;
   if (token === 'EXPIRED' || token === 'REJECTED') return true;
   if (token === 'COMPLETED' && !slTrailedToBreakeven) return true;
   return false;

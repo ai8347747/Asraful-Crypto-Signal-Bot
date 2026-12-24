@@ -21,6 +21,16 @@ import {
 } from 'lucide-react';
 import { TelegramTestResult } from '../utils/telegramLiveTest';
 import { DEFAULT_FIREBASE_VAPID_KEY } from '../services/pushNotificationService';
+import {
+  DEFAULT_LEVERAGE,
+  ROUND_TRIP_FEE_RATE,
+  calculateTradeMetrics,
+  getDefaultLeverage,
+  getRoundTripFeeRate,
+  setDefaultLeverage,
+  setRoundTripFeeRate,
+  subscribeTradeSettingsChange,
+} from '../utils/tradeMetrics';
 
 export interface CloudAutomationSettingsCardProps {
   botToken: string;
@@ -87,6 +97,45 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
   } | null>(null);
   const [isTriggeringServerScan, setIsTriggeringServerScan] = useState(false);
   const [serverScanNotice, setServerScanNotice] = useState<string | null>(null);
+  const [feePctInput, setFeePctInput] = useState<string>(() => (getRoundTripFeeRate() * 100).toFixed(2));
+  const [defaultLevInput, setDefaultLevInput] = useState<number>(() => getDefaultLeverage());
+  const [tradeRuleSavedMsg, setTradeRuleSavedMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeTradeSettingsChange(() => {
+      setFeePctInput((getRoundTripFeeRate() * 100).toFixed(2));
+      setDefaultLevInput(getDefaultLeverage());
+    });
+  }, []);
+
+  const previewMetrics = calculateTradeMetrics({
+    entryPrice: 100,
+    currentPrice: 100,
+    direction: 'LONG',
+    leverage: defaultLevInput,
+    feeRate: Math.max(0, (Number(feePctInput) || 0) / 100),
+  });
+
+  const handleSaveTradeRules = () => {
+    const parsedFeePct = Number(feePctInput);
+    const savedRate = setRoundTripFeeRate(Number.isFinite(parsedFeePct) ? parsedFeePct / 100 : ROUND_TRIP_FEE_RATE);
+    const savedLev = setDefaultLeverage(defaultLevInput);
+    setFeePctInput((savedRate * 100).toFixed(2));
+    setDefaultLevInput(savedLev);
+    setTradeRuleSavedMsg(
+      `Saved: ${(savedRate * 100).toFixed(2)}% round-trip fee (${(savedRate * savedLev * 100).toFixed(2)}% on margin) & ${savedLev}x default leverage.`
+    );
+    window.setTimeout(() => setTradeRuleSavedMsg(null), 3500);
+  };
+
+  const handleResetTradeRules = () => {
+    setRoundTripFeeRate(ROUND_TRIP_FEE_RATE);
+    setDefaultLeverage(DEFAULT_LEVERAGE);
+    setFeePctInput((ROUND_TRIP_FEE_RATE * 100).toFixed(2));
+    setDefaultLevInput(DEFAULT_LEVERAGE);
+    setTradeRuleSavedMsg('Reset to default 0.12% fee & 10x leverage.');
+    window.setTimeout(() => setTradeRuleSavedMsg(null), 3000);
+  };
 
   const loadServerBotStatus = useCallback(async () => {
     try {
@@ -192,6 +241,86 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
           <Clock className="w-3 h-3" />
           60s Server + 15m Cron
         </span>
+      </div>
+
+      {/* Editable Fee-Adjusted Futures Trade Rules */}
+      <div className="bg-[#111621] border border-emerald-500/35 rounded-xl p-4 space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-extrabold text-white uppercase tracking-wider">
+              Futures Fee &amp; Leverage Rules (Synced Across All Tabs)
+            </h4>
+            <p className="text-[11px] text-slate-400 font-sans">
+              Applies to Home, Signals, Scanner, Auto Trading, Portfolio, and Analytics immediately.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleResetTradeRules}
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[10px] font-bold self-start sm:self-auto cursor-pointer"
+          >
+            Reset (0.12% / 10x)
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="text-[11px] text-slate-300 block mb-1 font-semibold">
+              Round-Trip Fee + Slippage % (Default 0.12%)
+            </label>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max="2"
+              value={feePctInput}
+              onChange={(e) => setFeePctInput(e.target.value)}
+              className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+          <div>
+            <label className="text-[11px] text-slate-300 block mb-1 font-semibold">
+              Default Leverage (1x–50x · Default 10x)
+            </label>
+            <input
+              type="number"
+              min="1"
+              max="50"
+              step="1"
+              value={defaultLevInput}
+              onChange={(e) => setDefaultLevInput(Math.min(50, Math.max(1, Math.round(Number(e.target.value) || 10))))}
+              className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2 text-[10.5px] bg-[#0B1019] border border-slate-800 rounded-lg p-2.5">
+          <div>
+            <span className="text-slate-400 block">Margin Fee Impact</span>
+            <span className="text-amber-300 font-bold">{previewMetrics.feeOnMarginPct.toFixed(2)}%</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">LONG TP (+10% Net)</span>
+            <span className="text-emerald-400 font-bold">+{((previewMetrics.tpPrice - 100) / 100 * 100).toFixed(2)}% spot</span>
+          </div>
+          <div>
+            <span className="text-slate-400 block">LONG SL (-5% Net)</span>
+            <span className="text-rose-400 font-bold">{((previewMetrics.slPrice - 100) / 100 * 100).toFixed(2)}% spot</span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={handleSaveTradeRules}
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs cursor-pointer"
+          >
+            Save Trade Fee &amp; Leverage Rules
+          </button>
+          {tradeRuleSavedMsg && (
+            <span className="text-[11px] text-emerald-300 font-sans">{tradeRuleSavedMsg}</span>
+          )}
+        </div>
       </div>
 
       {/* Live 24/7 Server-Side Autonomous Scanner Bot */}

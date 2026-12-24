@@ -44,6 +44,12 @@ import {
   sharedMarketScanCache,
 } from '../utils/indicatorEvaluator';
 import { GenerateAnalyticsSignalParams } from './AnalyticsIndicatorsPanel';
+import {
+  calculateTradeMetrics,
+  getDefaultLeverage,
+  getRoundTripFeeRate,
+  subscribeTradeSettingsChange,
+} from '../utils/tradeMetrics';
 
 export interface Top100MarketScannerPanelProps {
   timeframe: string;
@@ -246,14 +252,20 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
     [targetPairs]
   );
 
+  const [tradeSettingsVersion, setTradeSettingsVersion] = useState(0);
+  useEffect(() => {
+    return subscribeTradeSettingsChange(() => setTradeSettingsVersion((v) => v + 1));
+  }, []);
+
   // 24/7 periodic background refresh every 75s when scanning is active
   useEffect(() => {
+    void tradeSettingsVersion;
     if (!isScanning) return;
     const timer = window.setInterval(() => {
       setScanTriggerVersion((v) => v + 1);
     }, 75_000);
     return () => window.clearInterval(timer);
-  }, [isScanning]);
+  }, [isScanning, tradeSettingsVersion]);
 
   // High-speed continuous scan for Top 100+ coins via load-balanced 20-coin server batches
   useEffect(() => {
@@ -1406,17 +1418,35 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                           </div>
                         </td>
                         <td className="py-3 px-3 tabular-nums">
-                          <div className="text-slate-100 font-bold">
-                            ${formatSignalPrice(row.livePrice)}
-                          </div>
-                          <div
-                            className={`text-[10px] font-bold ${
-                              row.change24hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {row.change24hPct >= 0 ? '+' : ''}
-                            {row.change24hPct.toFixed(2)}%
-                          </div>
+                          {(() => {
+                            const scannerMetrics = calculateTradeMetrics({
+                              entryPrice: row.livePrice,
+                              currentPrice: row.livePrice,
+                              direction: isShort ? 'SHORT' : 'LONG',
+                              leverage: getDefaultLeverage(),
+                              feeRate: getRoundTripFeeRate(),
+                            });
+                            return (
+                              <div className="space-y-0.5">
+                                <div className="text-slate-100 font-bold">
+                                  ${formatSignalPrice(row.livePrice)}
+                                </div>
+                                <div
+                                  className={`text-[10px] font-bold ${
+                                    row.change24hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                  }`}
+                                >
+                                  {row.change24hPct >= 0 ? '+' : ''}
+                                  {row.change24hPct.toFixed(2)}%
+                                </div>
+                                <div className="text-[9px] text-slate-400 whitespace-nowrap">
+                                  <span className="text-emerald-400">TP ${formatSignalPrice(scannerMetrics.tpPrice)}</span>{' '}
+                                  · <span className="text-rose-400">SL ${formatSignalPrice(scannerMetrics.slPrice)}</span>{' '}
+                                  · <span className="text-sky-300">Fee {scannerMetrics.feeOnMarginPct.toFixed(2)}%</span>
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-3">
                           <div className="flex flex-col items-start gap-1">
@@ -1712,6 +1742,22 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
                         </span>{' '}
                         · {formatCompactVolume(row.quoteVolume24h)}
                       </div>
+                      {(() => {
+                        const cardScanMetrics = calculateTradeMetrics({
+                          entryPrice: row.livePrice,
+                          currentPrice: row.livePrice,
+                          direction: isShort ? 'SHORT' : 'LONG',
+                          leverage: getDefaultLeverage(),
+                          feeRate: getRoundTripFeeRate(),
+                        });
+                        return (
+                          <div className="text-[9.5px] font-mono text-slate-400 mt-1 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="text-emerald-400 font-bold">TP(+10% Net): ${formatSignalPrice(cardScanMetrics.tpPrice)}</span>
+                            <span className="text-rose-400 font-bold">SL(-5% Net): ${formatSignalPrice(cardScanMetrics.slPrice)}</span>
+                            <span className="text-sky-300">Fee: {cardScanMetrics.feeOnMarginPct.toFixed(2)}% ({cardScanMetrics.leverage}x)</span>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="text-right font-mono tabular-nums">

@@ -43,21 +43,21 @@
     "ai_pattern_advisory": 14
   },
   "riskPolicy": {
-    "minSlDistancePct": 1.05,
-    "maxSlDistancePct": 3.2,
-    "atrSlMultiplier": 1.95,
+    "minSlDistancePct": 0.9,
+    "maxSlDistancePct": 2.6,
+    "atrSlMultiplier": 1.6,
     "swingBufferAtrMultiplier": 0.45,
     "minLeverage": 3,
-    "maxLeverage": 15,
-    "targetRiskRoiPct": 10.0,
+    "maxLeverage": 5,
+    "targetRiskRoiPct": 5.0,
     "tp1RoiPct": 10.0,
     "tp2MultipleOfTp1": 2.0,
     "tp3MultipleOfTp1": 3.0,
-    "minTp1Rr": 0.9,
+    "minTp1Rr": 1.8,
     "minPlannedRr": 1.85,
     "timeStopBars": 24,
     "feePctPerSide": 0.05,
-    "slippagePctPerSide": 0.03
+    "slippagePctPerSide": 0.0
   },
   "hardGates": {
     "zscoreExtremeAbs": 2.35,

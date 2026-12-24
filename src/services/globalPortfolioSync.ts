@@ -1,15 +1,22 @@
 import { CentralSignalRecord } from '../utils/signalCenterStore';
+import {
+  computeStrictWinRatePct,
+  getRoundTripFeeRate,
+  isValidCryptoTicker,
+  ROUND_TRIP_FEE_RATE,
+} from '../utils/tradeMetrics';
 import { subscribeGlobalPortfolioSummaryRealtime } from './supabaseSync';
 
 export const GLOBAL_PORTFOLIO_COLLECTION = 'global_portfolio_summary';
 export const GLOBAL_PORTFOLIO_DOC_ID = 'summary';
 const BST_OFFSET_MS = 6 * 60 * 60 * 1000;
 
-export type TodayPortfolioBucket = 'WIN_10' | 'LOSS' | 'PENDING';
+export type TodayPortfolioBucket = 'WIN_10' | 'LOSS' | 'PENDING' | 'BE_SL_HIT';
 
 export interface PortfolioPriceLookupOptions {
   livePrices?: Record<string, number>;
   discoveredPriceMap?: Record<string, number>;
+  feeRateOverride?: number;
 }
 
 export interface BstDateInfo {
@@ -43,6 +50,7 @@ export interface TodayPortfolioPartition {
   todaySignals: CentralSignalRecord[];
   gainers10: CentralSignalRecord[];
   lossCoins: CentralSignalRecord[];
+  beCoins: CentralSignalRecord[];
   pendingCoins: CentralSignalRecord[];
   classifications: Record<string, TodayPortfolioClassification>;
 }
@@ -50,6 +58,7 @@ export interface TodayPortfolioPartition {
 export interface DirectionWinBreakdown {
   wins: number;
   losses: number;
+  beCount: number;
   pending: number;
   resolved: number;
   total: number;
@@ -68,10 +77,12 @@ export interface DailySignalPartitionAndStats {
   signals: CentralSignalRecord[];
   gainers10: CentralSignalRecord[];
   lossCoins: CentralSignalRecord[];
+  beCoins: CentralSignalRecord[];
   pendingCoins: CentralSignalRecord[];
   total: number;
   wins: number;
   losses: number;
+  beCount: number;
   pending: number;
   resolvedCount: number;
   winRatePct: number;
@@ -101,12 +112,14 @@ export interface CanonicalPortfolioMetrics {
   totalCoins: number;
   gainers10Count: number;
   lossCount: number;
+  beCount: number;
   pendingCount: number;
   totalSignalsAllTime: number;
   activeSignalsCount: number;
   tpHitCount: number;
   slHitCount: number;
   winRatePct: number;
+  netRoiPct: number;
 }
 
 export interface GlobalPortfolioSummaryDoc extends CanonicalPortfolioMetrics {
@@ -232,17 +245,22 @@ export function isOpenActiveSignalStatus(
   );
 }
 
-/** Canonical round-trip trading fee (0.05% entry + 0.05% exit = 0.10%). */
-export const ROUND_TRIP_FEE_PCT = 0.10;
+/** Canonical default round-trip trading fee + slippage buffer (0.10%). */
+export const ROUND_TRIP_FEE_PCT = Number((ROUND_TRIP_FEE_RATE * 100).toFixed(4));
 
 /**
  * Computes fee-adjusted NET leveraged ROI (%) from a signed spot move ratio
- * (`(exit - entry) / entry` for LONG, `(entry - exit) / entry` for SHORT).
+ * (`(exit - entry) / entry` for LONG, `(entry - exit) / entry` for SHORT),
+ * using the active editable Round-Trip Fee + Slippage setting.
  */
-export function computeNetRoiPct(spotDeltaRatio: number, leverage: number): number {
+export function computeNetRoiPct(spotDeltaRatio: number, leverage: number, feeRateOverride?: number): number {
   const safeLev = Number.isFinite(leverage) && leverage > 0 ? leverage : 1;
   const grossSpotPct = Number.isFinite(spotDeltaRatio) ? spotDeltaRatio * 100 : 0;
-  return (grossSpotPct - ROUND_TRIP_FEE_PCT) * safeLev;
+  const activeFeePct =
+    typeof feeRateOverride === 'number' && Number.isFinite(feeRateOverride) && feeRateOverride >= 0
+      ? feeRateOverride * 100
+      : getRoundTripFeeRate() * 100;
+  return (grossSpotPct - activeFeePct) * safeLev;
 }
 
 /**
@@ -336,11 +354,11 @@ export function classifyTodayPortfolioSignal(
     entry > 0 ? (isLong ? (evalPrice - entry) / entry : (entry - evalPrice) / entry) : 0;
   const roiPct = lockedFinalRoi !== null && (isClosedBeTp1 || validExplicitSlHit)
     ? lockedFinalRoi
-    : computeNetRoiPct(spotDeltaRatio, leverage);
+    : computeNetRoiPct(spotDeltaRatio, leverage, opts.feeRateOverride);
 
   const liveSpotDeltaRatio =
     entry > 0 ? (isLong ? (livePrice - entry) / entry : (entry - livePrice) / entry) : 0;
-  const liveRoiPct = computeNetRoiPct(liveSpotDeltaRatio, leverage);
+  const liveRoiPct = computeNetRoiPct(liveSpotDeltaRatio, leverage, opts.feeRateOverride);
 
   const mfeSpotRatio =
     typeof sig.maxFavorableExcursionPct === 'number' && Number.isFinite(sig.maxFavorableExcursionPct)
@@ -359,7 +377,7 @@ export function classifyTodayPortfolioSignal(
         : 0
       : 0;
   const bestFavSpotRatio = Math.max(mfeSpotRatio, extremeFavRatio);
-  const mfeRoiPct = bestFavSpotRatio > 0 ? computeNetRoiPct(bestFavSpotRatio, leverage) : 0;
+  const mfeRoiPct = bestFavSpotRatio > 0 ? computeNetRoiPct(bestFavSpotRatio, leverage, opts.feeRateOverride) : 0;
   const storedPeakRoiPct =
     typeof sig.peakRoiPct === 'number' && Number.isFinite(sig.peakRoiPct) ? sig.peakRoiPct : 0;
 
@@ -379,7 +397,7 @@ export function classifyTodayPortfolioSignal(
       typeof t.leveragedRoiPct === 'number' && Number.isFinite(t.leveragedRoiPct)
         ? t.leveragedRoiPct
         : entry > 0 && tPrice > 0
-        ? computeNetRoiPct(Math.abs(tPrice - entry) / entry, leverage)
+        ? computeNetRoiPct(Math.abs(tPrice - entry) / entry, leverage, opts.feeRateOverride)
         : idx === 0
         ? 10
         : 0;
@@ -401,7 +419,7 @@ export function classifyTodayPortfolioSignal(
         typeof t.leveragedRoiPct === 'number' && Number.isFinite(t.leveragedRoiPct)
           ? t.leveragedRoiPct
           : entry > 0 && tPrice > 0
-          ? computeNetRoiPct(Math.abs(tPrice - entry) / entry, leverage)
+          ? computeNetRoiPct(Math.abs(tPrice - entry) / entry, leverage, opts.feeRateOverride)
           : idx === 0
           ? 10
           : 0;
@@ -492,16 +510,16 @@ export function classifyTodayPortfolioSignal(
   if (isClosedBeOnly) {
     const beFinalRoi = lockedFinalRoi !== null ? lockedFinalRoi : roiPct;
     return {
-      bucket: 'PENDING',
+      bucket: 'BE_SL_HIT',
       roiPct: beFinalRoi,
-      displayRoiPct: Number(beFinalRoi.toFixed(1)),
+      displayRoiPct: Number(beFinalRoi.toFixed(2)),
       peakRoiPct,
       tp10Hit: false,
       slHit: false,
       isClosedLoss: false,
       isBreakeven: true,
       highestTpLevel: 0,
-      outcomeLabel: 'CLOSED (BE ✓)',
+      outcomeLabel: 'BE_SL_HIT (Break-Even)',
       sparklinePath: 'M 0 18 L 20 12 L 42 15 L 62 16 L 80 16',
       livePrice,
     };
@@ -542,9 +560,10 @@ function finalizeDailyStats(
   const signals: CentralSignalRecord[] = [];
   const gainers10: CentralSignalRecord[] = [];
   const lossCoins: CentralSignalRecord[] = [];
+  const beCoins: CentralSignalRecord[] = [];
   const pendingCoins: CentralSignalRecord[] = [];
-  const longBreakdown: DirectionWinBreakdown = { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 };
-  const shortBreakdown: DirectionWinBreakdown = { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 };
+  const longBreakdown: DirectionWinBreakdown = { wins: 0, losses: 0, beCount: 0, pending: 0, resolved: 0, total: 0 };
+  const shortBreakdown: DirectionWinBreakdown = { wins: 0, losses: 0, beCount: 0, pending: 0, resolved: 0, total: 0 };
 
   let roiSum = 0;
   let breakevenEarlyExitCount = 0;
@@ -553,6 +572,7 @@ function finalizeDailyStats(
 
   for (const { sig, info } of items) {
     signals.push(sig);
+    // Include WIN_10, LOSS, BE_SL_HIT (with fees) and live pending trades in cumulative Net ROI
     roiSum += info.displayRoiPct;
 
     const isLong = String(sig.direction || 'LONG').toUpperCase() !== 'SHORT';
@@ -565,6 +585,9 @@ function finalizeDailyStats(
     } else if (info.bucket === 'LOSS') {
       lossCoins.push(sig);
       dirStats.losses += 1;
+    } else if (info.bucket === 'BE_SL_HIT') {
+      beCoins.push(sig);
+      dirStats.beCount += 1;
     } else {
       pendingCoins.push(sig);
       dirStats.pending += 1;
@@ -573,7 +596,7 @@ function finalizeDailyStats(
     const isStaleExit =
       Boolean(sig.timeStopTriggered) ||
       /STALE_TRADE|EARLY_EXIT/i.test(String(sig.earlyExitReason || ''));
-    const isBe = Boolean(info.isBreakeven);
+    const isBe = Boolean(info.isBreakeven) || info.bucket === 'BE_SL_HIT';
     if (isBe) beTrailedCount += 1;
     if (isStaleExit) staleTradeCount += 1;
     if (isBe || isStaleExit) breakevenEarlyExitCount += 1;
@@ -585,11 +608,13 @@ function finalizeDailyStats(
   const total = signals.length;
   const wins = gainers10.length;
   const losses = lossCoins.length;
+  const beCount = beCoins.length;
   const pending = pendingCoins.length;
   const resolvedCount = wins + losses;
-  const winRatePct = resolvedCount > 0 ? Number(((wins / resolvedCount) * 100).toFixed(1)) : 0;
-  const netRoiPct = Number(roiSum.toFixed(1));
-  const avgRoiPct = total > 0 ? Number((roiSum / total).toFixed(1)) : 0;
+  // Strict Win Rate excludes BE_SL_HIT and PENDING from denominator
+  const winRatePct = computeStrictWinRatePct(wins, losses);
+  const netRoiPct = Number(roiSum.toFixed(2));
+  const avgRoiPct = total > 0 ? Number((roiSum / total).toFixed(2)) : 0;
 
   const bucketRank = (b: TodayPortfolioBucket) => (b === 'WIN_10' ? 2 : b === 'PENDING' ? 1 : 0);
   const toExtremum = (item: { sig: CentralSignalRecord; info: TodayPortfolioClassification }): DayCoinExtremum => ({
@@ -636,10 +661,12 @@ function finalizeDailyStats(
     signals,
     gainers10,
     lossCoins,
+    beCoins,
     pendingCoins,
     total,
     wins,
     losses,
+    beCount,
     pending,
     resolvedCount,
     winRatePct,
@@ -656,9 +683,8 @@ function finalizeDailyStats(
 }
 
 /**
- * Single Source of Truth grouping ALL signals strictly by their creation date (`sig.createdAt`)
- * in Asia/Dhaka (BST, UTC+6) using identical `classifyTodayPortfolioSignal` buckets:
- * Guarantee: `total === wins + losses + pending` for every single calendar day and for Home "Today".
+ * Single Source of Truth grouping ALL valid crypto signals strictly by their creation date (`sig.createdAt`)
+ * in Asia/Dhaka (BST, UTC+6) using identical `classifyTodayPortfolioSignal` buckets.
  */
 export function groupSignalsByBstDate(
   signals: CentralSignalRecord[],
@@ -672,6 +698,7 @@ export function groupSignalsByBstDate(
   > = {};
 
   for (const sig of signals || []) {
+    if (!isValidCryptoTicker(sig.symbol)) continue;
     const info = classifyTodayPortfolioSignal(sig, opts);
     classifications[sig.id] = info;
 
@@ -746,14 +773,15 @@ export function partitionTodayPortfolioSignals(
     todaySignals: stats.signals,
     gainers10: stats.gainers10,
     lossCoins: stats.lossCoins,
+    beCoins: stats.beCoins,
     pendingCoins: stats.pendingCoins,
     classifications,
   };
 }
 
 /**
- * Computes canonical Portfolio Summary metrics (Total Coins, 10%+ ROI, Loss Coins, Pending,
- * Win Rate, Active/TP/SL totals) from the exact same shared daily selector as History Calendar.
+ * Computes canonical Portfolio Summary metrics (Total Coins, 10%+ ROI, Loss Coins, BE, Pending,
+ * strict Win Rate, cumulative Net ROI after fees) from the exact same shared daily selector.
  */
 export function computeCanonicalPortfolioSummary(
   signals: CentralSignalRecord[],
@@ -762,7 +790,7 @@ export function computeCanonicalPortfolioSummary(
   nowMs: number = Date.now()
 ): CanonicalPortfolioMetrics {
   const { dateKey } = getCanonicalBstDayBounds(nowMs);
-  const allSignals = signals || [];
+  const allSignals = (signals || []).filter((s) => isValidCryptoTicker(s.symbol));
   const partition = partitionTodayPortfolioSignals(
     allSignals,
     { livePrices, discoveredPriceMap },
@@ -778,21 +806,26 @@ export function computeCanonicalPortfolioSummary(
   const activeSignalsCount = allSignals.filter(
     (s) => partition.classifications[s.id]?.bucket === 'PENDING'
   ).length;
-  const resolvedCount = tpHitCount + slHitCount;
-  const winRatePct =
-    resolvedCount > 0 ? Number(((tpHitCount / resolvedCount) * 100).toFixed(1)) : 0;
+  const winRatePct = computeStrictWinRatePct(tpHitCount, slHitCount);
+  const netRoiPct = Number(
+    allSignals
+      .reduce((acc, s) => acc + (partition.classifications[s.id]?.displayRoiPct ?? 0), 0)
+      .toFixed(2)
+  );
 
   return {
     dateKey,
     totalCoins: partition.todaySignals.length,
     gainers10Count: partition.gainers10.length,
     lossCount: partition.lossCoins.length,
+    beCount: partition.beCoins.length,
     pendingCount: partition.pendingCoins.length,
     totalSignalsAllTime: allSignals.length,
     activeSignalsCount,
     tpHitCount,
     slHitCount,
     winRatePct,
+    netRoiPct,
   };
 }
 
@@ -813,7 +846,12 @@ export function mapGlobalPortfolioDoc(
     Math.max(0, totalCoins - gainers10Count),
     Math.max(0, Number(data.lossCount) || 0)
   );
-  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount);
+  const beCount = Math.min(
+    Math.max(0, totalCoins - gainers10Count - lossCount),
+    Math.max(0, Number(data.beCount) || 0)
+  );
+  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount - beCount);
+  const netRoiPct = Number(data.netRoiPct ?? 0);
 
   return {
     id: typeof data.id === 'string' ? data.id : GLOBAL_PORTFOLIO_DOC_ID,
@@ -821,12 +859,14 @@ export function mapGlobalPortfolioDoc(
     totalCoins,
     gainers10Count,
     lossCount,
+    beCount,
     pendingCount,
     totalSignalsAllTime: Math.max(0, Number(data.totalSignalsAllTime) || 0),
     activeSignalsCount: Math.max(0, Number(data.activeSignalsCount) || 0),
     tpHitCount: Math.max(0, Number(data.tpHitCount) || 0),
     slHitCount: Math.max(0, Number(data.slHitCount) || 0),
-    winRatePct: Math.min(100, Math.max(0, Number(data.winRatePct) || 0)),
+    winRatePct: computeStrictWinRatePct(gainers10Count, lossCount),
+    netRoiPct: Number.isFinite(netRoiPct) ? Number(netRoiPct.toFixed(2)) : 0,
     sharedFeed: data.sharedFeed !== false,
     ownerId: typeof data.ownerId === 'string' ? data.ownerId : 'cloud-scanner',
     updatedAtMs:

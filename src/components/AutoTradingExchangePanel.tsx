@@ -1,5 +1,30 @@
-import React, { useEffect, useState } from 'react';
-import { Bot, ShieldCheck, CheckCircle2, AlertTriangle, RefreshCw, Activity, Lock } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Bot,
+  ShieldCheck,
+  CheckCircle2,
+  AlertTriangle,
+  RefreshCw,
+  Activity,
+  Lock,
+  TrendingUp,
+  TrendingDown,
+} from 'lucide-react';
+import { CentralSignalRecord, formatSignalPrice } from '../utils/signalCenterStore';
+import {
+  calculateTradeMetrics,
+  getDefaultLeverage,
+  getRoundTripFeeRate,
+  isValidCryptoTicker,
+  subscribeTradeSettingsChange,
+} from '../utils/tradeMetrics';
+import { postSignalAutoClose } from '../services/supabaseSync';
+
+export interface AutoTradingExchangePanelProps {
+  signals?: CentralSignalRecord[];
+  livePrices?: Record<string, number>;
+  onSignalAutoClosed?: (updated: CentralSignalRecord) => void;
+}
 
 interface LiveExchangeProbe {
   id: string;
@@ -16,7 +41,11 @@ const SUPPORTED_EXCHANGES: Array<{ id: string; name: string; probeMatch: string 
   { id: 'okx', name: 'OKX SWAP & Spot', probeMatch: 'okx' },
 ];
 
-export const AutoTradingExchangePanel: React.FC = () => {
+export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> = ({
+  signals = [],
+  livePrices = {},
+  onSignalAutoClosed,
+}) => {
   const [exchanges, setExchanges] = useState<LiveExchangeProbe[]>(() =>
     SUPPORTED_EXCHANGES.map((ex) => ({
       ...ex,
@@ -33,6 +62,13 @@ export const AutoTradingExchangePanel: React.FC = () => {
     activeSignalsCount: number;
     uptimeSec: number;
   } | null>(null);
+  const [settingsVersion, setSettingsVersion] = useState(0);
+  const [closingIds, setClosingIds] = useState<Record<string, boolean>>({});
+  const [autoCloseLog, setAutoCloseLog] = useState<string[]>([]);
+
+  useEffect(() => {
+    return subscribeTradeSettingsChange(() => setSettingsVersion((v) => v + 1));
+  }, []);
 
   // Clean up any legacy browser-stored exchange secrets from earlier builds
   useEffect(() => {
@@ -111,7 +147,91 @@ export const AutoTradingExchangePanel: React.FC = () => {
     void probeLiveExchanges();
   }, []);
 
+  const evaluatedPositions = useMemo(() => {
+    const feeRate = getRoundTripFeeRate();
+    const defaultLev = getDefaultLeverage();
+    return signals
+      .filter((s) => isValidCryptoTicker(s.symbol))
+      .slice(0, 30)
+      .map((sig) => {
+        const sym = sig.symbol.toUpperCase();
+        const livePx =
+          livePrices[sym] ||
+          sig.livePriceAtSignal ||
+          sig.closedPrice ||
+          sig.entryPrice;
+        const metrics = calculateTradeMetrics({
+          entryPrice: sig.entryPrice || sig.entry || 0,
+          currentPrice: livePx,
+          direction: sig.direction,
+          leverage: sig.recommendedLeverage || defaultLev,
+          feeRate,
+          highSinceSignal: sig.highSinceSignal,
+          lowSinceSignal: sig.lowSinceSignal,
+          closedPrice: sig.closedPrice,
+          slHitPrice: sig.slHitPrice,
+          status: sig.signalStatus,
+          closeReason: sig.closeReason,
+          slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+          roi10Hit: Boolean(sig.roi10Hit || sig.tp1Hit),
+          lockedNetRoiPct: sig.finalRoiPct,
+          closedAt: sig.closedAt,
+        });
+        return { sig, livePx, metrics };
+      });
+  }, [signals, livePrices, settingsVersion]);
+
+  // Enforce immediate auto-close when netRoiPct >= +10.0% (WIN_10 / NET_TP_10) or <= -5.0% (LOSS_5 / NET_SL_5)
+  useEffect(() => {
+    const toClose = evaluatedPositions.filter(
+      ({ sig, metrics }) =>
+        metrics.autoCloseAction !== null &&
+        (sig.signalStatus === 'ACTIVE' || sig.signalStatus === 'QUALIFIED') &&
+        !closingIds[sig.id]
+    );
+    if (toClose.length === 0) return;
+
+    toClose.forEach(({ sig, livePx, metrics }) => {
+      const action = metrics.autoCloseAction;
+      if (!action) return;
+      const closeReason: 'NET_TP_10' | 'NET_SL_5' =
+        action === 'WIN_10' ? 'NET_TP_10' : 'NET_SL_5';
+      const closedAtMs = Date.now();
+      setClosingIds((prev) => ({ ...prev, [sig.id]: true }));
+      void postSignalAutoClose({
+        signalId: sig.id,
+        status: action,
+        closeReason,
+        netRoiPct: metrics.netRoiPct,
+        closedPrice: livePx,
+        closedAtMs,
+      }).then((res) => {
+        if (res.ok) {
+          const updatedRecord: CentralSignalRecord = {
+            ...sig,
+            signalStatus: action === 'WIN_10' ? 'TP HIT' : 'SL HIT',
+            closeReason,
+            finalRoiPct: Number(metrics.netRoiPct.toFixed(2)),
+            roiPct: Number(metrics.netRoiPct.toFixed(2)),
+            closedPrice: livePx,
+            closedAt: closedAtMs,
+            roi10Hit: action === 'WIN_10' ? true : sig.roi10Hit,
+            tp1Hit: action === 'WIN_10' ? true : sig.tp1Hit,
+            slHitAt: action === 'LOSS_5' ? closedAtMs : sig.slHitAt,
+            slHitPrice: action === 'LOSS_5' ? livePx : sig.slHitPrice,
+          };
+          onSignalAutoClosed?.(updatedRecord);
+          setAutoCloseLog((prev) => [
+            `${new Date().toLocaleTimeString()} • ${sig.symbol} ${action} (${closeReason}) locked @ ${metrics.netRoiPct >= 0 ? '+' : ''}${metrics.netRoiPct.toFixed(2)}% Net ROI`,
+            ...prev.slice(0, 7),
+          ]);
+        }
+      });
+    });
+  }, [evaluatedPositions, closingIds, onSignalAutoClosed]);
+
   const currentExchange = exchanges.find((e) => e.id === activeTab) || exchanges[0];
+  const activeFeePct = Number((getRoundTripFeeRate() * 100).toFixed(2));
 
   return (
     <div className="space-y-6">
@@ -121,9 +241,9 @@ export const AutoTradingExchangePanel: React.FC = () => {
             <Bot className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-xl font-extrabold text-white">Live Multi-Exchange Connectivity &amp; 24/7 Feed Hub</h2>
+            <h2 className="text-xl font-extrabold text-white">Auto Trading &amp; Live Fee-Adjusted Monitor</h2>
             <p className="text-xs text-slate-400">
-              Real-time server latency diagnostics for public exchange market data feeds. Zero simulated balances or fake fills.
+              Immediate auto-close at +10.0% Net TP (<span className="text-emerald-400 font-mono">NET_TP_10</span>) and -5.0% Net SL (<span className="text-rose-400 font-mono">NET_SL_5</span>) after {activeFeePct.toFixed(2)}% round-trip fee &amp; slippage.
             </p>
           </div>
         </div>
@@ -131,7 +251,7 @@ export const AutoTradingExchangePanel: React.FC = () => {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#0D1424] border border-slate-800 text-xs font-mono">
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="text-slate-300">24/7 Server Worker:</span>
+            <span className="text-slate-300">24/7 Worker:</span>
             <span className="text-emerald-400 font-bold">
               {workerMeta ? `${workerMeta.scansCompleted} scans • ${workerMeta.activeSignalsCount} tracked` : 'LIVE'}
             </span>
@@ -147,6 +267,99 @@ export const AutoTradingExchangePanel: React.FC = () => {
         </div>
       </div>
 
+      {/* Live Fee-Adjusted Futures Positions Monitor */}
+      <div className="bg-[#151A23] border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
+          <div>
+            <h3 className="text-sm sm:text-base font-extrabold text-white">
+              Live Fee-Deducted Futures Auto-Close Monitor ({evaluatedPositions.length})
+            </h3>
+            <p className="text-[11px] text-slate-400">
+              Rules sync directly from Settings via <span className="font-mono text-cyan-300">calculateTradeMetrics()</span>.
+            </p>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[11px] font-mono font-bold">
+            Fee {activeFeePct.toFixed(2)}% • TP +10% Net • SL -5% Net
+          </span>
+        </div>
+
+        {autoCloseLog.length > 0 && (
+          <div className="rounded-xl bg-[#0B111E] border border-cyan-500/35 p-3 space-y-1 font-mono text-[11px]">
+            <div className="text-cyan-300 font-bold uppercase text-[10px]">Recent Immediate Auto-Closes</div>
+            {autoCloseLog.map((line, idx) => (
+              <div key={idx} className="text-slate-200">{line}</div>
+            ))}
+          </div>
+        )}
+
+        {evaluatedPositions.length === 0 ? (
+          <div className="py-6 text-center text-xs font-mono text-slate-500">
+            No active or recent crypto signals in `signals_history` yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#0B111E]">
+            <table className="w-full text-left text-[11px] font-mono tabular-nums">
+              <thead className="bg-[#0F172A] text-slate-400 uppercase text-[10px] border-b border-slate-800">
+                <tr>
+                  <th className="p-2.5">Pair / Side</th>
+                  <th className="p-2.5">Entry</th>
+                  <th className="p-2.5">Live / Exit</th>
+                  <th className="p-2.5">Lev / Fee %</th>
+                  <th className="p-2.5">TP (+10% Net)</th>
+                  <th className="p-2.5">SL (-5% Net)</th>
+                  <th className="p-2.5">Net ROI %</th>
+                  <th className="p-2.5">Status / Reason</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {evaluatedPositions.slice(0, 20).map(({ sig, livePx, metrics }) => {
+                  const isLong = metrics.direction === 'LONG';
+                  const isPos = metrics.netRoiPct >= 0;
+                  return (
+                    <tr key={sig.id} className="hover:bg-[#111B30]">
+                      <td className="p-2.5 whitespace-nowrap">
+                        <span className="font-bold text-white">{sig.symbol.replace(/USDT$/, '/USDT')}</span>{' '}
+                        <span className={`inline-flex items-center gap-0.5 text-[10px] font-bold ${isLong ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {isLong ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
+                          {metrics.direction}
+                        </span>
+                      </td>
+                      <td className="p-2.5 text-slate-200">${formatSignalPrice(metrics.entryPrice)}</td>
+                      <td className="p-2.5 text-white">${formatSignalPrice(metrics.closedPrice ?? livePx)}</td>
+                      <td className="p-2.5 text-amber-300">
+                        {metrics.leverage}x · {metrics.feeOnMarginPct.toFixed(2)}%
+                      </td>
+                      <td className="p-2.5 text-emerald-400">${formatSignalPrice(metrics.tpPrice)}</td>
+                      <td className="p-2.5 text-rose-400">${formatSignalPrice(metrics.slPrice)}</td>
+                      <td className={`p-2.5 font-bold ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {isPos ? '+' : ''}{metrics.netRoiPct.toFixed(2)}%
+                      </td>
+                      <td className="p-2.5 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded border text-[10px] font-bold ${
+                            metrics.status === 'WIN_10'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : metrics.status === 'LOSS_5'
+                              ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                              : metrics.status === 'BE_SL_HIT'
+                              ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                              : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          }`}
+                        >
+                          {metrics.status}
+                          {metrics.closeReason ? ` (${metrics.closeReason})` : ''}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Exchange Feed Probes */}
       <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
         {exchanges.map((ex) => {
           const isOnline = ex.status === 'ONLINE';
@@ -226,7 +439,7 @@ export const AutoTradingExchangePanel: React.FC = () => {
             <span>Private Order Execution Requires Server-Side Signed Credentials</span>
           </div>
           <p className="text-slate-400 leading-relaxed">
-            For account security, private exchange API secrets are never stored in browser storage, and simulated balances or fake fills have been completely disabled. Live 24/7 signal generation, TP/SL wick monitoring, and Telegram delivery operate continuously on real exchange market data.
+            For account security, private exchange API secrets are never stored in browser storage, and simulated balances or fake fills are disabled. Live 24/7 signal generation, Net +10% TP / -5% SL monitoring, and Telegram delivery operate continuously on real exchange market data.
           </p>
         </div>
 

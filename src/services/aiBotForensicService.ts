@@ -16,7 +16,7 @@ import { getSupabaseBrowserClient } from './supabaseClient';
 export interface ForensicAuditDataset {
   configured: boolean;
   ok: boolean;
-  dataSource: 'DEDICATED_TABLES' | 'ACSB_SIGNALS_FALLBACK' | 'EMPTY';
+  dataSource: 'DEDICATED_TABLES' | 'SIGNALS_HISTORY_FALLBACK' | 'EMPTY';
   schemaMissing: boolean;
   trades: ForensicTradeRecord[];
   signalsHistory: ForensicSignalHistoryRecord[];

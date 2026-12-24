@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Copy, Check, ExternalLink, Send, ShieldAlert, ArrowUpRight, Trophy } from 'lucide-react';
 import {
   CentralSignalRecord,
@@ -11,6 +11,11 @@ import { formatPlainVipSignal } from '../utils/telegramNotifier';
 import { evaluateNewsMacroGate } from '../services/freeNewsEngine';
 import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
 import { formatDisplaySignalId } from '../utils/telegramDeepLink';
+import {
+  calculateTradeMetrics,
+  getRoundTripFeeRate,
+  subscribeTradeSettingsChange,
+} from '../utils/tradeMetrics';
 
 interface VipSignalCardProps {
   signal: CentralSignalRecord;
@@ -34,6 +39,11 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   onOpenTpWinAnalysis,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [settingsVersion, setSettingsVersion] = useState(0);
+
+  useEffect(() => {
+    return subscribeTradeSettingsChange(() => setSettingsVersion((v) => v + 1));
+  }, []);
 
   const sig = normalizeSignalRecord(rawSignal);
   const baseCoin = sig.symbol.replace(/USDT$/i, '');
@@ -46,16 +56,30 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   const formattedDhaka = getSignalFormattedDhakaTime(sig);
   const rel = getRelativeTime(sig.createdAt);
 
+  const feeRate = settingsVersion >= 0 ? getRoundTripFeeRate() : getRoundTripFeeRate();
+  const metrics = calculateTradeMetrics({
+    entryPrice: sig.entryPrice,
+    currentPrice: sig.livePriceAtSignal || sig.entryPrice,
+    direction: sig.direction,
+    leverage,
+    feeRate,
+    closedPrice: sig.closedPrice,
+    status: sig.signalStatus,
+    closeReason: sig.closeReason,
+    slTrailedToBreakeven: sig.slTrailedToBreakeven,
+    roi10Hit: sig.roi10Hit,
+    lockedNetRoiPct: sig.finalRoiPct,
+  });
+
   const entryStart = formatSignalPrice(sig.entryStart ?? sig.entryPrice);
   const entryEnd = formatSignalPrice(sig.entryEnd ?? sig.entryPrice);
-  const stopLoss = formatSignalPrice(sig.stopLoss);
-  const slPercent = sig.slPercent || '-1.00';
-  const slPercentAbs = sig.slPercentAbs || '1.00';
-  const slRoiPercent = sig.slRoiPercent || '-6.0';
-  const tp1Target = sig.tpTargets[0];
-  const tp1Price = formatSignalPrice(tp1Target?.price ?? sig.tp1 ?? sig.entryPrice);
-  const tp1RoiPct = (tp1Target?.leveragedRoiPct ?? 10).toFixed(1);
-  const slBasisText = sig.slBasisLabel || sig.telemetry?.slBasisLabel || (isLong ? 'Swing Low + 0.3x ATR' : 'Swing High + 0.3x ATR');
+  const stopLoss = formatSignalPrice(metrics.slPrice > 0 ? metrics.slPrice : sig.stopLoss);
+  const slPercent = sig.slPercent || '-0.50';
+  const slPercentAbs = sig.slPercentAbs || '0.50';
+  const slRoiPercent = '-5.0';
+  const tp1Price = formatSignalPrice(metrics.tpPrice > 0 ? metrics.tpPrice : sig.tp1 ?? sig.entryPrice);
+  const tp1RoiPct = '10.0';
+  const slBasisText = sig.slBasisLabel || sig.telemetry?.slBasisLabel || (isLong ? 'Fee-Adj -5% Net SL' : 'Fee-Adj -5% Net SL');
 
   const scalpingTargets = sig.tpTargets.slice(0, 3);
   const dayTradingTargets = sig.tpTargets.slice(3, 6);
@@ -258,19 +282,23 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
           </span>
         </div>
 
-        {/* At-a-Glance Entry Zone, TP1 (+10% ROI), Structural SL Grid */}
+        {/* At-a-Glance Entry Zone, TP Price (+10% Net), SL Price (-5.0% Net), Est. Fee % */}
         <div className="grid grid-cols-2 gap-1.5 pt-1 text-[10.5px]">
           <div className="col-span-2 rounded-lg bg-[#0B1019] border border-slate-800 px-2.5 py-1.5 flex items-center justify-between gap-2">
             <span className="text-[9px] text-slate-400 uppercase font-bold">Entry Zone</span>
             <span className="text-white font-bold truncate">{entryStart} - {entryEnd}</span>
           </div>
           <div className="rounded-lg bg-emerald-950/25 border border-emerald-500/35 px-2.5 py-1.5">
-            <div className="text-[9px] text-emerald-300 uppercase font-bold">TP1 (+{tp1RoiPct}% ROI)</div>
+            <div className="text-[9px] text-emerald-300 uppercase font-bold">TP Price (+{tp1RoiPct}% Net)</div>
             <div className="text-emerald-400 font-extrabold truncate">{tp1Price}</div>
           </div>
           <div className="rounded-lg bg-rose-950/25 border border-rose-500/35 px-2.5 py-1.5">
-            <div className="text-[9px] text-rose-300 uppercase font-bold truncate">Structural SL ({slBasisText})</div>
-            <div className="text-rose-400 font-extrabold truncate">{stopLoss} ({slRoiPercent}%)</div>
+            <div className="text-[9px] text-rose-300 uppercase font-bold truncate">SL Price ({slRoiPercent}% Net)</div>
+            <div className="text-rose-400 font-extrabold truncate">{stopLoss}</div>
+          </div>
+          <div className="col-span-2 rounded-lg bg-sky-950/20 border border-sky-500/30 px-2.5 py-1 flex items-center justify-between gap-2 text-[9.5px]">
+            <span className="text-sky-300 font-semibold">Est. Round-Trip Fee ({metrics.feeRatePct.toFixed(2)}% × {leverage}x)</span>
+            <span className="text-sky-200 font-extrabold tabular-nums">{metrics.feeOnMarginPct.toFixed(2)}% on Margin</span>
           </div>
         </div>
 

@@ -19,6 +19,13 @@ import {
   getBstMonthInfo,
   groupSignalsByBstDate,
 } from '../services/globalPortfolioSync';
+import {
+  computeStrictWinRatePct,
+  getRoundTripFeePct,
+  getRoundTripFeeRate,
+  isValidCryptoTicker,
+  subscribeTradeSettingsChange,
+} from '../utils/tradeMetrics';
 
 export interface CalendarAnalyticsPanelProps {
   signals: CentralSignalRecord[];
@@ -50,7 +57,19 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
   onSelectSignal,
 }) => {
   const [subTab, setSubTab] = useState<'calendar' | 'insights' | 'heatmap'>('calendar');
+  const [settingsVersion, setSettingsVersion] = useState(0);
   const userPickedDateRef = useRef(false);
+
+  useEffect(() => {
+    return subscribeTradeSettingsChange(() => setSettingsVersion((v) => v + 1));
+  }, []);
+
+  const activeFeePct = getRoundTripFeePct();
+  const activeFeeRate = getRoundTripFeeRate();
+  const cryptoSignals = useMemo(
+    () => (signals || []).filter((s) => isValidCryptoTicker(s.symbol)),
+    [signals]
+  );
 
   const discoveredPriceMap = useMemo(() => {
     const map: Record<string, number> = {};
@@ -119,11 +138,12 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
   // Single Source of Truth grouping strictly by sig.createdAt in Asia/Dhaka (BST, UTC+6)
   const groupedSignals = useMemo(
     () =>
-      groupSignalsByBstDate(signals, {
+      groupSignalsByBstDate(cryptoSignals, {
         livePrices,
         discoveredPriceMap,
+        feeRateOverride: activeFeeRate,
       }),
-    [signals, livePrices, discoveredPriceMap]
+    [cryptoSignals, livePrices, discoveredPriceMap, activeFeeRate, settingsVersion]
   );
 
   const evaluatedSignals = groupedSignals.evaluated;
@@ -145,14 +165,18 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
     [evaluatedSignals, prevMonthYear, prevMonthIdx]
   );
 
-  // Month summary cards using the exact same WIN_10 / LOSS / PENDING buckets
+  // Month summary cards using the exact same WIN_10 / LOSS / BE_SL_HIT / PENDING buckets
   const summarySource = monthSignals.length > 0 ? monthSignals : evaluatedSignals;
   const totalSignalsCount = monthSignals.length;
   const winsCount = summarySource.filter((item) => item.info.bucket === 'WIN_10').length;
   const lossesCount = summarySource.filter((item) => item.info.bucket === 'LOSS').length;
+  const beCount = summarySource.filter((item) => item.info.bucket === 'BE_SL_HIT').length;
   const pendingCount = summarySource.filter((item) => item.info.bucket === 'PENDING').length;
   const resolvedTotal = winsCount + lossesCount;
-  const overallWinRate = resolvedTotal > 0 ? (winsCount / resolvedTotal) * 100 : 0;
+  const overallWinRate = computeStrictWinRatePct(winsCount, lossesCount);
+  const cumulativeNetRoiPct = Number(
+    summarySource.reduce((acc, item) => acc + item.info.displayRoiPct, 0).toFixed(2)
+  );
 
   const monthDeltaPct = useMemo(() => {
     if (prevMonthSignalsCount === 0) {
@@ -170,7 +194,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
 
   // Map canonical BST daily stats directly to calendar day cells
   const dayStatsMap = useMemo(() => {
-    const emptyDir: DirectionWinBreakdown = { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 };
+    const emptyDir: DirectionWinBreakdown = { wins: 0, losses: 0, beCount: 0, pending: 0, resolved: 0, total: 0 };
     const map: Record<
       number,
       {
@@ -247,8 +271,8 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
     breakevenEarlyExitCount: 0,
     beTrailedCount: 0,
     staleTradeCount: 0,
-    longBreakdown: { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 },
-    shortBreakdown: { wins: 0, losses: 0, pending: 0, resolved: 0, total: 0 },
+    longBreakdown: { wins: 0, losses: 0, beCount: 0, pending: 0, resolved: 0, total: 0 },
+    shortBreakdown: { wins: 0, losses: 0, beCount: 0, pending: 0, resolved: 0, total: 0 },
     bestCoin: null,
     worstCoin: null,
   };
@@ -474,16 +498,23 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
               </div>
             </div>
 
-            {/* Card 3: 10%+ ROI / Loss / Pending */}
+            {/* Card 3: 10%+ Net Win / -5% Net Loss / BE / Pending */}
             <div className="bg-[#121722] border border-slate-800/90 p-5 rounded-2xl shadow-xl space-y-2">
-              <div className="text-[11px] text-slate-400 font-sans flex items-center gap-1.5">
-                <Award className="w-3.5 h-3.5 text-emerald-400" />
-                <span>10%+ ROI / Loss / Pending</span>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-sans">
+                <span className="flex items-center gap-1.5">
+                  <Award className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Cumulative Net ROI</span>
+                </span>
+                <span className={`font-mono font-bold ${cumulativeNetRoiPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {cumulativeNetRoiPct >= 0 ? '+' : ''}{cumulativeNetRoiPct.toFixed(2)}%
+                </span>
               </div>
-              <div className="text-xl sm:text-2xl font-black text-white tracking-tight tabular-nums">
+              <div className="text-base sm:text-xl font-black text-white tracking-tight tabular-nums">
                 <span className="text-emerald-400">{winsCount} Win</span>{' '}
                 <span className="text-slate-600">/</span>{' '}
                 <span className="text-rose-400">{lossesCount} Loss</span>{' '}
+                <span className="text-slate-600">/</span>{' '}
+                <span className="text-sky-300">{beCount} BE</span>{' '}
                 <span className="text-slate-600">/</span>{' '}
                 <span className="text-amber-400">{pendingCount} Open</span>
               </div>
@@ -830,7 +861,7 @@ export const CalendarAnalyticsPanel: React.FC<CalendarAnalyticsPanelProps> = ({
               <div className={`text-2xl font-black mt-1 ${insightsData.expectancy >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                 {insightsData.expectancy >= 0 ? '+' : ''}{insightsData.expectancy.toFixed(1)}%
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">Average leveraged NET ROI (0.10% fee)</div>
+              <div className="text-[11px] text-slate-500 mt-1">Average leveraged NET ROI ({activeFeePct.toFixed(2)}% fee)</div>
             </div>
             <div className="bg-[#121722] border border-slate-800 p-5 rounded-2xl">
               <div className="text-[11px] text-slate-400 font-sans">LONG Win Rate</div>

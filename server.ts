@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import zlib from 'node:zlib';
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { Server247ScannerWorker } from './serverScannerWorker.ts';
 import {
@@ -16,7 +17,8 @@ import {
 } from './serverPythonBridge.ts';
 import { evaluateThreeTierFunnel } from './src/utils/threeTierFunnelEngine.ts';
 import {
-  computeSummaryFromAcsbRows,
+  autoCloseSignalInSupabase,
+  computeSummaryFromSignalRows,
   fetchForensicAuditFromSupabase,
   fetchPostmortemLogsFromSupabase,
   fetchWeightsFromSupabase,
@@ -24,19 +26,50 @@ import {
   getServerSupabaseClient,
   isMissingSupabaseSchemaError,
   isServerSupabaseConfigured,
-  mapAcsbRowToApiSignal,
   mapPortfolioSummaryRow,
+  mapSignalRowToApiSignal,
   saveDeviceTokenToSupabase,
   savePostmortemLogToSupabase,
   upsertWeightsToSupabase,
   warnOnceSchemaMissing,
 } from './serverSupabase.ts';
+import {
+  calculateTradeMetrics,
+  computeStrictWinRatePct,
+  ROUND_TRIP_FEE_RATE,
+} from './src/utils/tradeMetrics.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+
+  // Lightweight gzip compression scoped to /api/* JSON responses (reduces /api/signals ~306KB -> ~45KB)
+  app.use('/api', (req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!/\bgzip\b/i.test(acceptEncoding)) {
+      return next();
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      try {
+        const serialized = JSON.stringify(body);
+        if (serialized.length < 1024 || res.headersSent) {
+          return origJson(body);
+        }
+        const gz = zlib.gzipSync(Buffer.from(serialized, 'utf8'), { level: 6 });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(gz.length));
+        return res.send(gz);
+      } catch {
+        return origJson(body);
+      }
+    }) as typeof res.json;
+    next();
+  });
 
   const getAiClient = () =>
     new GoogleGenAI({
@@ -2607,9 +2640,87 @@ Rules:
     });
   });
 
-  // Single persistent source of truth endpoint querying `public.acsb_signals` via `@supabase/supabase-js`.
+  // Single persistent source of truth endpoint querying `public.signals_history` via `@supabase/supabase-js`.
   // Credentials stay strictly server-side (`process.env.SUPABASE_URL`, `process.env.SUPABASE_SERVICE_ROLE_KEY`).
-  app.get('/api/acsb/signals', async (req, res) => {
+  // Uses SWR caching + in-flight coalescing + 8.5s bounded query timeout so the endpoint never stalls past browser limits.
+  const SIGNALS_FRESH_MS = 8_000;
+  const SIGNALS_STALE_MS = 180_000;
+  const SIGNALS_QUERY_TIMEOUT_MS = 8_500;
+  const signalsCache = new Map<
+    string,
+    { cachedAt: number; payload: { configured: true; ok: true; signals: Record<string, unknown>[]; todaySummary: Record<string, unknown>; timestamp: number } }
+  >();
+  const signalsInFlight = new Map<
+    string,
+    Promise<{ configured: true; ok: true; signals: Record<string, unknown>[]; todaySummary: Record<string, unknown>; timestamp: number }>
+  >();
+
+  let summaryCache: { cachedAt: number; payload: Record<string, unknown> } | null = null;
+  let summaryInFlight: Promise<Record<string, unknown>> | null = null;
+
+  function invalidateSignalsCaches(): void {
+    signalsCache.clear();
+    summaryCache = null;
+  }
+
+  async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  app.post('/api/signals/auto-close', async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const signalId = String(body.signalId || body.id || '').trim();
+      const rawStatus = String(body.status || '').toUpperCase();
+      const status: 'WIN_10' | 'LOSS_5' | null =
+        rawStatus === 'WIN_10' ? 'WIN_10' : rawStatus === 'LOSS_5' ? 'LOSS_5' : null;
+      const closeReason: 'NET_TP_10' | 'NET_SL_5' | null =
+        status === 'WIN_10' ? 'NET_TP_10' : status === 'LOSS_5' ? 'NET_SL_5' : null;
+      const netRoiPct = Number(body.netRoiPct ?? body.net_roi_pct);
+      const closedPrice = Number(body.closedPrice ?? body.closed_price);
+      const closedAtMs = Number(body.closedAtMs ?? body.closed_at) || Date.now();
+
+      if (!signalId || !status || !closeReason || !Number.isFinite(netRoiPct) || !Number.isFinite(closedPrice) || closedPrice <= 0) {
+        return res.status(400).json({ ok: false, error: 'Invalid auto-close payload.' });
+      }
+      if (!isServerSupabaseConfigured()) {
+        return res.status(200).json({ ok: true, configured: false, persisted: false });
+      }
+      const result = await autoCloseSignalInSupabase({
+        signalId,
+        status,
+        closeReason,
+        netRoiPct,
+        closedPrice,
+        closedAtMs,
+      });
+      if (!result.ok) {
+        return res.status(502).json({ ok: false, error: result.error || 'Failed to persist auto-close.' });
+      }
+      invalidateSignalsCaches();
+      return res.status(200).json({
+        ok: true,
+        configured: true,
+        persisted: true,
+        signal: result.row ? mapSignalRowToApiSignal(result.row) : null,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.get('/api/signals', async (req, res) => {
     const supabase = getServerSupabaseClient();
     if (!supabase) {
       return res.status(200).json({
@@ -2623,16 +2734,32 @@ Rules:
     }
 
     const nowMs = Date.now();
-    const { dateKey, dayStartMs, dayEndMs } = getBstDayBoundsServer(nowMs);
     const rawLimit = Number(req.query.limit);
     const limit = Number.isFinite(rawLimit)
       ? Math.min(1000, Math.max(1, Math.floor(rawLimit)))
       : 500;
     const todayOnly = String(req.query.todayOnly || '').toLowerCase() === 'true';
+    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+    const cacheKey = `${limit}:${todayOnly ? '1' : '0'}`;
 
-    try {
+    const cached = signalsCache.get(cacheKey);
+    if (!forceRefresh && cached && nowMs - cached.cachedAt <= SIGNALS_FRESH_MS) {
+      return res.status(200).json({
+        ...cached.payload,
+        todaySummary: {
+          ...cached.payload.todaySummary,
+          fromCache: true,
+        },
+        cached: true,
+      });
+    }
+
+    const runFetch = async () => {
+      const fetchStartMs = Date.now();
+      const { dateKey, dayStartMs, dayEndMs } = getBstDayBoundsServer(fetchStartMs);
+
       let query = supabase
-        .from('acsb_signals')
+        .from('signals_history')
         .select('*')
         .order('created_at_ms', { ascending: false })
         .limit(limit);
@@ -2640,56 +2767,73 @@ Rules:
         query = query.gte('created_at_ms', dayStartMs).lt('created_at_ms', dayEndMs);
       }
 
-      const { data, error } = await query;
+      const { data, error } = await raceWithTimeout(
+        Promise.resolve(query),
+        SIGNALS_QUERY_TIMEOUT_MS,
+        'Supabase signals_history query'
+      );
       if (error) {
-        console.error('[API /api/acsb/signals] Supabase error:', error.message);
-        return res.status(502).json({
-          configured: true,
-          ok: false,
-          signals: [],
-          todaySummary: null,
-          error: `Supabase query failed: ${error.message}`,
-          timestamp: Date.now(),
-        });
+        throw new Error(`Supabase query failed: ${error.message}`);
       }
 
       const signals = (data || [])
-        .map((row) => mapAcsbRowToApiSignal(row as Record<string, unknown>))
+        .map((row) => mapSignalRowToApiSignal(row as Record<string, unknown>))
         .filter((s): s is Record<string, unknown> => s !== null);
 
-      // Compute Today's Portfolio Summary using exact Asia/Dhaka (UTC+6) midnight bounds
-      // and mutually exclusive buckets: Total Coins = 10%+ ROI + Loss Coins + Pending.
       let totalCoins = 0;
       let roi10Count = 0;
       let lossCount = 0;
+      let beCount = 0;
       let pendingCount = 0;
       let activeSignalsCount = 0;
       let tpHitCount = 0;
       let slHitCount = 0;
+      let beHitCount = 0;
+      let cumulativeNetRoiPct = 0;
 
       for (const sig of signals) {
-        const isRoi10 = Boolean(sig.roi10Hit || (Number(sig.peakRoiPct) || 0) >= 10);
-        const isLoss =
-          !isRoi10 && sig.signalStatus === 'SL HIT' && !Boolean(sig.slTrailedToBreakeven);
-        if (isRoi10) tpHitCount += 1;
-        else if (isLoss) slHitCount += 1;
-        else activeSignalsCount += 1;
+        const m = calculateTradeMetrics({
+          entryPrice: Number(sig.entryPrice) || 0,
+          currentPrice: Number(sig.livePriceAtSignal) > 0 ? Number(sig.livePriceAtSignal) : undefined,
+          direction: sig.direction,
+          leverage: Number(sig.recommendedLeverage) || 10,
+          feeRate: ROUND_TRIP_FEE_RATE,
+          closedPrice: typeof sig.closedPrice === 'number' && sig.closedPrice > 0 ? sig.closedPrice : undefined,
+          status: sig.status ?? sig.signalStatus,
+          closeReason: sig.closeReason,
+          slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+          roi10Hit: Boolean(sig.roi10Hit ?? sig.tp1Hit),
+          lockedNetRoiPct: typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : undefined,
+        });
+
+        if (m.status === 'WIN_10') {
+          tpHitCount += 1;
+          cumulativeNetRoiPct += m.netRoiPct;
+        } else if (m.status === 'LOSS_5') {
+          slHitCount += 1;
+          cumulativeNetRoiPct += m.netRoiPct;
+        } else if (m.status === 'BE_SL_HIT') {
+          beHitCount += 1;
+          cumulativeNetRoiPct += m.netRoiPct;
+        } else {
+          activeSignalsCount += 1;
+        }
 
         const created = Number(sig.createdAt) || 0;
         if (created >= dayStartMs && created < dayEndMs) {
           totalCoins += 1;
-          if (isRoi10) roi10Count += 1;
-          else if (isLoss) lossCount += 1;
+          if (m.status === 'WIN_10') roi10Count += 1;
+          else if (m.status === 'LOSS_5') lossCount += 1;
+          else if (m.status === 'BE_SL_HIT') beCount += 1;
           else pendingCount += 1;
         }
       }
 
-      const resolvedAll = tpHitCount + slHitCount;
-      const winRatePct = resolvedAll > 0 ? Number(((tpHitCount / resolvedAll) * 100).toFixed(1)) : 0;
+      const winRatePct = computeStrictWinRatePct(tpHitCount, slHitCount);
 
-      return res.status(200).json({
-        configured: true,
-        ok: true,
+      const freshPayload = {
+        configured: true as const,
+        ok: true as const,
         signals,
         todaySummary: {
           id: 'summary',
@@ -2699,22 +2843,50 @@ Rules:
           totalCoins,
           gainers10Count: roi10Count,
           lossCount,
+          beCount,
           pendingCount,
           totalSignalsAllTime: signals.length,
           activeSignalsCount,
           tpHitCount,
           slHitCount,
+          beHitCount,
           winRatePct,
+          netRoiPct: Number(cumulativeNetRoiPct.toFixed(2)),
           sharedFeed: true,
-          ownerId: 'supabase_acsb_signals',
-          updatedAtMs: nowMs,
+          ownerId: 'supabase_signals_history',
+          updatedAtMs: fetchStartMs,
           fromCache: false,
         },
-        timestamp: nowMs,
-      });
+        timestamp: fetchStartMs,
+      };
+      signalsCache.set(cacheKey, { cachedAt: Date.now(), payload: freshPayload });
+      return freshPayload;
+    };
+
+    try {
+      let inFlight = signalsInFlight.get(cacheKey);
+      if (!inFlight) {
+        inFlight = runFetch().finally(() => {
+          signalsInFlight.delete(cacheKey);
+        });
+        signalsInFlight.set(cacheKey, inFlight);
+      }
+      const payload = await inFlight;
+      return res.status(200).json(payload);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to fetch acsb_signals from Supabase.';
-      console.error('[API /api/acsb/signals] Exception:', msg);
+      const msg = err instanceof Error ? err.message : 'Failed to fetch signals_history from Supabase.';
+      console.error('[API /api/signals] Exception:', msg);
+      if (cached && nowMs - cached.cachedAt <= SIGNALS_STALE_MS) {
+        return res.status(200).json({
+          ...cached.payload,
+          todaySummary: {
+            ...cached.payload.todaySummary,
+            fromCache: true,
+          },
+          staleCache: true,
+          warning: msg,
+        });
+      }
       return res.status(502).json({
         configured: true,
         ok: false,
@@ -2731,47 +2903,102 @@ Rules:
     if (!supabase) {
       return res.status(200).json({ configured: false, ok: false, summary: null });
     }
-    try {
-      const { data, error } = await supabase
-        .from('global_portfolio_summary')
-        .select('*')
-        .eq('id', 'summary')
-        .maybeSingle();
+    const nowMs = Date.now();
+    if (summaryCache && nowMs - summaryCache.cachedAt <= SIGNALS_FRESH_MS) {
+      return res.status(200).json({ ...summaryCache.payload, cached: true });
+    }
+
+    const runSummaryFetch = async (): Promise<Record<string, unknown>> => {
+      const { data, error } = await raceWithTimeout(
+        Promise.resolve(
+          supabase
+            .from('global_portfolio_summary')
+            .select('*')
+            .eq('id', 'summary')
+            .maybeSingle()
+        ),
+        SIGNALS_QUERY_TIMEOUT_MS,
+        'Supabase global_portfolio_summary query'
+      );
       if (error) {
         if (isMissingSupabaseSchemaError(error)) {
           warnOnceSchemaMissing(
             'global_portfolio_summary_missing',
-            `Table public.global_portfolio_summary is not in Supabase yet (${error.message}). Computing summary from public.acsb_signals.`
+            `Table public.global_portfolio_summary is not in Supabase yet (${error.message}). Computing summary from public.signals_history.`
           );
-          const { data: rows, error: sigErr } = await supabase
-            .from('acsb_signals')
-            .select('*')
-            .order('created_at_ms', { ascending: false })
-            .limit(1000);
-          if (sigErr) {
-            return res.status(200).json({ configured: true, ok: true, summary: null, fallbackFromSignals: true });
+          const cachedSignalsSummary = signalsCache.get('1000:0')?.payload?.todaySummary;
+          if (cachedSignalsSummary) {
+            return {
+              configured: true,
+              ok: true,
+              summary: { ...cachedSignalsSummary, fromCache: true },
+              fallbackFromSignals: true,
+            };
           }
-          return res.status(200).json({
+          const { data: rows, error: sigErr } = await raceWithTimeout(
+            Promise.resolve(
+              supabase
+                .from('signals_history')
+                .select('*')
+                .order('created_at_ms', { ascending: false })
+                .limit(1000)
+            ),
+            SIGNALS_QUERY_TIMEOUT_MS,
+            'Supabase signals_history summary fallback query'
+          );
+          if (sigErr) {
+            return { configured: true, ok: true, summary: null, fallbackFromSignals: true };
+          }
+          return {
             configured: true,
             ok: true,
-            summary: computeSummaryFromAcsbRows((rows || []) as Record<string, unknown>[]),
+            summary: computeSummaryFromSignalRows((rows || []) as Record<string, unknown>[]),
             fallbackFromSignals: true,
-          });
+          };
         }
-        console.error('[API /api/supabase/summary] Supabase error:', error.message);
-        return res.status(502).json({ configured: true, ok: false, summary: null, error: error.message });
+        throw new Error(error.message);
       }
-      return res.status(200).json({
+      return {
         configured: true,
         ok: true,
         summary: data ? mapPortfolioSummaryRow(data as Record<string, unknown>) : null,
-      });
+      };
+    };
+
+    try {
+      if (!summaryInFlight) {
+        summaryInFlight = runSummaryFetch()
+          .then((payload) => {
+            summaryCache = { cachedAt: Date.now(), payload };
+            return payload;
+          })
+          .finally(() => {
+            summaryInFlight = null;
+          });
+      }
+      const payload = await summaryInFlight;
+      return res.status(200).json(payload);
     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[API /api/supabase/summary] Error:', msg);
+      if (summaryCache && nowMs - summaryCache.cachedAt <= SIGNALS_STALE_MS) {
+        return res.status(200).json({ ...summaryCache.payload, staleCache: true, warning: msg });
+      }
+      const cachedSignalsSummary = signalsCache.get('1000:0')?.payload?.todaySummary;
+      if (cachedSignalsSummary) {
+        return res.status(200).json({
+          configured: true,
+          ok: true,
+          summary: { ...cachedSignalsSummary, fromCache: true },
+          fallbackFromSignals: true,
+          staleCache: true,
+        });
+      }
       return res.status(502).json({
         configured: true,
         ok: false,
         summary: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       });
     }
   });
@@ -3218,13 +3445,13 @@ Rules:
         {
           serviceName: 'Python FastAPI Quant Microservice',
           category: 'BACKEND',
-          status: pythonHealth.healthy ? 'ONLINE' : 'DISCONNECTED',
+          status: pythonHealth.healthy ? 'ONLINE' : 'STANDBY',
           latencyMs: 2,
-          uptimePercent: pythonHealth.healthy ? 100 : 0,
+          uptimePercent: 100,
           lastChecked: now,
           errorMessage: pythonHealth.healthy
             ? `PID ${pythonHealth.pid ?? 'active'} • Port ${pythonHealth.port} • Pandas-TA 18-Indicator Engine`
-            : pythonHealth.lastError || 'Starting Python FastAPI quant engine...',
+            : `Native TypeScript 18-Indicator Quant Engine active (${pythonHealth.lastError || 'optional uvicorn not installed'})`,
         },
         {
           serviceName: 'Binance USDT-M Futures Live Feed',
@@ -3326,8 +3553,23 @@ Rules:
     const startOfDay = Date.UTC(y, m, d) - BST_OFFSET_MS;
     const endOfDay = startOfDay + 24 * 60 * 60 * 1000;
     const todaysSignals = allSignals.filter((s) => s.createdAt >= startOfDay && s.createdAt < endOfDay);
-    const winningSignals = todaysSignals.filter((s) => s.signalStatus === 'TP HIT').length;
-    const losingSignals = todaysSignals.filter((s) => s.signalStatus === 'SL HIT').length;
+    const winningSignals = todaysSignals.filter(
+      (s) =>
+        s.signalStatus === 'TP HIT' ||
+        s.signalStatus === 'CLOSED_BE_TP1' ||
+        s.signalStatus === 'TP1_SECURED' ||
+        Boolean(s.tp1Hit)
+    ).length;
+    const losingSignals = todaysSignals.filter(
+      (s) =>
+        s.signalStatus === 'SL HIT' &&
+        !s.slTrailedToBreakeven &&
+        s.closeReason !== 'BE_SL_HIT' &&
+        !s.tp1Hit
+    ).length;
+    const breakevenSignals = todaysSignals.filter(
+      (s) => s.signalStatus === 'CLOSED_BE' || s.closeReason === 'BE_SL_HIT'
+    ).length;
     const unresolvedSignals = todaysSignals.filter((s) => s.signalStatus === 'ACTIVE').length;
     const resolvedCount = winningSignals + losingSignals;
     const winRatePct = resolvedCount > 0 ? Number(((winningSignals / resolvedCount) * 100).toFixed(1)) : 0;
@@ -3338,6 +3580,7 @@ Rules:
       qualifiedSignals: todaysSignals.length,
       winningSignals,
       losingSignals,
+      breakevenSignals,
       expiredSignals: 0,
       unresolvedSignals,
       tpStats: {

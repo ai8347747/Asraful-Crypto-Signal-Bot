@@ -1,14 +1,20 @@
 /**
- * Supabase Data & Realtime Service (`public.acsb_signals`, `public.global_portfolio_summary`, `public.indicator_weights`)
+ * Supabase Data & Realtime Service (`public.signals_history`, `public.global_portfolio_summary`, `public.indicator_weights`)
+ * App: Asraful Crypto Signal
  *
- * Replaces all Firestore `onSnapshot`, REST fallbacks, and composite-index queries.
  * Uses direct Supabase Realtime (`postgres_changes`) when `VITE_SUPABASE_URL` /
  * `VITE_SUPABASE_ANON_KEY` are configured, and seamlessly falls back to our server-side
- * `/api/acsb/signals` & `/api/supabase/summary` endpoints so the dashboard updates live
+ * `/api/signals` & `/api/supabase/summary` endpoints so the dashboard updates live
  * even when credentials are kept exclusively on the server.
  */
 
 import { CentralSignalRecord, normalizeSignalRecord } from '../utils/signalCenterStore';
+import {
+  calculateTradeMetrics,
+  computeStrictWinRatePct,
+  getRoundTripFeeRate,
+  isValidCryptoTicker,
+} from '../utils/tradeMetrics';
 import {
   getSupabaseBrowserClient,
   getSupabaseBrowserConfig,
@@ -32,12 +38,14 @@ export interface SupabaseGlobalSummary {
   totalCoins: number;
   gainers10Count: number;
   lossCount: number;
+  beCount: number;
   pendingCount: number;
   totalSignalsAllTime: number;
   activeSignalsCount: number;
   tpHitCount: number;
   slHitCount: number;
   winRatePct: number;
+  netRoiPct: number;
   sharedFeed: boolean;
   ownerId: string;
   updatedAtMs: number;
@@ -67,58 +75,21 @@ function getTodayBstDateKey(nowMs: number = Date.now()): string {
   ).padStart(2, '0')}`;
 }
 
-function normalizeStatus(raw: unknown, slTrailed: boolean): CentralSignalRecord['signalStatus'] {
-  const upper = String(raw ?? 'ACTIVE').toUpperCase().replace(/[_-]+/g, ' ').trim();
-  if (upper === 'CLOSED BE TP1') return 'CLOSED_BE_TP1';
-  if (upper === 'CLOSED BE' || upper === 'BE SL HIT' || upper === 'BREAK EVEN' || upper === 'BREAKEVEN') {
-    return 'CLOSED_BE';
-  }
-  if (upper === 'TP1 SECURED') return 'TP1_SECURED';
-  if (
-    upper === 'TP HIT' ||
-    upper === 'TPHIT' ||
-    upper === 'TP1' ||
-    upper === 'TP2' ||
-    upper === 'TP3' ||
-    upper === 'WIN' ||
-    upper === 'WON'
-  ) {
-    return 'TP HIT';
-  }
-  if (
-    upper === 'SL HIT' ||
-    upper === 'SLHIT' ||
-    upper === 'LOSS' ||
-    upper === 'LOST' ||
-    upper === 'STOPPED' ||
-    upper === 'STOP LOSS' ||
-    upper === 'LOSS SL'
-  ) {
-    return 'SL HIT';
-  }
-  if (upper === 'COMPLETED') return slTrailed ? 'ACTIVE' : 'COMPLETED';
-  if (upper === 'EXPIRED' || upper === 'CLOSED') return 'EXPIRED';
-  if (upper === 'REJECTED') return 'REJECTED';
-  return 'ACTIVE';
-}
-
-export function mapAcsbRowToSignalRecord(row: Record<string, unknown>): CentralSignalRecord | null {
-  const id = String(row.id || '').trim();
+export function mapSignalHistoryRowToRecord(
+  row: Record<string, unknown>
+): CentralSignalRecord | null {
+  const id = String(row.id || row.signal_id || '').trim();
   const symbol = String(row.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const entryPrice = Number(row.entry_price ?? row.entryPrice ?? row.entry) || 0;
-  if (!id || !symbol || !Number.isFinite(entryPrice) || entryPrice <= 0) return null;
+  if (!id || !symbol || !isValidCryptoTicker(symbol) || !Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return null;
+  }
 
   const createdAtMs = Number(row.created_at_ms ?? row.createdAtMs ?? row.createdAt) || 0;
   const slTrailedToBreakeven = Boolean(row.sl_trailed_to_breakeven ?? row.slTrailedToBreakeven);
-  const signalStatus = normalizeStatus(row.signal_status ?? row.signalStatus, slTrailedToBreakeven);
-  const peakRaw = Number(row.peak_roi_pct ?? row.peakRoiPct);
-  const finitePeak = Number.isFinite(peakRaw) ? peakRaw : 0;
-  const tp1Hit =
-    Boolean(row.tp1_hit ?? row.tp1Hit) ||
-    signalStatus === 'TP HIT' ||
-    signalStatus === 'CLOSED_BE_TP1' ||
-    signalStatus === 'TP1_SECURED';
-  const roi10Hit = Boolean(row.roi_10_hit ?? row.roi10Hit) || tp1Hit;
+  const closeReasonRaw = row.close_reason ?? row.closeReason;
+  const rawStatus = row.status ?? row.signal_status ?? row.signalStatus;
+  const rawRoi10 = Boolean(row.roi_10_hit ?? row.roi10Hit ?? row.tp1_hit ?? row.tp1Hit);
 
   const numOrUndef = (v: unknown): number | undefined => {
     const n = Number(v);
@@ -130,26 +101,62 @@ export function mapAcsbRowToSignalRecord(row: Record<string, unknown>): CentralS
     return Number.isFinite(n) ? n : undefined;
   };
 
-  const tp1 = Number(row.tp1) || entryPrice;
-  const tp2 = Number(row.tp2) || tp1;
-  const tp3 = Number(row.tp3) || tp2;
-  const stopLoss = Number(row.stop_loss ?? row.stopLoss) || 0;
-  const originalStopLoss = Number(row.original_stop_loss ?? row.originalStopLoss) || stopLoss;
   const direction: 'LONG' | 'SHORT' =
     String(row.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
   const leverage = Math.min(
     50,
-    Math.max(1, Number(row.recommended_leverage ?? row.recommendedLeverage) || 10)
+    Math.max(1, Number(row.recommended_leverage ?? row.recommendedLeverage ?? row.leverage) || 10)
   );
+  const closedPrice = numOrUndef(row.closed_price ?? row.closedPrice ?? row.exit_price);
+  const slHitPrice = numOrUndef(row.sl_hit_price ?? row.slHitPrice);
+  const finalRoi = finiteOrUndef(row.final_roi_pct ?? row.finalRoiPct ?? row.net_roi_pct ?? row.netRoiPct);
+  const livePx = numOrUndef(row.live_price ?? row.livePriceAtSignal);
+  const highSince = numOrUndef(row.high_since_signal ?? row.highSinceSignal);
+  const lowSince = numOrUndef(row.low_since_signal ?? row.lowSinceSignal);
+  const closedAt = numOrUndef(row.closed_at ?? row.closedAt ?? row.closed_at_ms);
+
+  const metrics = calculateTradeMetrics({
+    entryPrice,
+    currentPrice: livePx,
+    direction,
+    leverage,
+    feeRate: getRoundTripFeeRate(),
+    highSinceSignal: highSince,
+    lowSinceSignal: lowSince,
+    closedPrice,
+    slHitPrice,
+    status: rawStatus,
+    closeReason: closeReasonRaw,
+    slTrailedToBreakeven,
+    roi10Hit: rawRoi10,
+    lockedNetRoiPct: finalRoi,
+    closedAt,
+  });
+
+  const signalStatus: CentralSignalRecord['signalStatus'] =
+    metrics.status === 'WIN_10'
+      ? 'TP HIT'
+      : metrics.status === 'LOSS_5'
+      ? 'SL HIT'
+      : metrics.status === 'BE_SL_HIT'
+      ? 'CLOSED_BE'
+      : 'ACTIVE';
+
+  const tp1 = Number(row.tp1) || metrics.tpPrice;
+  const tp2 = Number(row.tp2) || tp1;
+  const tp3 = Number(row.tp3) || tp2;
+  const stopLoss = Number(row.stop_loss ?? row.stopLoss) || metrics.slPrice;
+  const originalStopLoss = Number(row.original_stop_loss ?? row.originalStopLoss) || stopLoss;
   const tgMsgId = numOrUndef(row.telegram_message_id ?? row.telegramMessageId);
-  const closedPrice = numOrUndef(row.closed_price ?? row.closedPrice);
+  const peakRaw = Number(row.peak_roi_pct ?? row.peakRoiPct);
+  const finitePeak = Number.isFinite(peakRaw) ? peakRaw : Math.max(0, metrics.netRoiPct);
 
   const raw: CentralSignalRecord = {
     id,
     symbol,
     exchange: String(row.exchange || 'Binance Futures'),
     direction,
-    confidence: Math.min(100, Math.max(0, Math.round(Number(row.confidence) || 70))),
+    confidence: Math.min(100, Math.max(0, Math.round(Number(row.confidence ?? row.score) || 70))),
     entryPrice,
     entry: entryPrice,
     entryZone: String(entryPrice),
@@ -168,53 +175,48 @@ export function mapAcsbRowToSignalRecord(row: Record<string, unknown>): CentralS
     tp2,
     tp3,
     tpTargets: [],
-    riskRewardRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:1.67'),
-    rrRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:1.67'),
+    riskRewardRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:2.0'),
+    rrRatio: String(row.risk_reward_ratio ?? row.riskRewardRatio ?? '1:2.0'),
     estimatedFeesUsdt: 0,
     createdAt: createdAtMs,
     formattedDhakaTime:
       typeof (row.formatted_bst_time ?? row.formattedDhakaTime) === 'string'
         ? String(row.formatted_bst_time ?? row.formattedDhakaTime)
         : undefined,
-    telegramStatus: (String(
-      row.telegram_status ?? row.telegramStatus ?? 'SENT'
-    ).toUpperCase() as CentralSignalRecord['telegramStatus']) || 'SENT',
+    telegramStatus:
+      (String(row.telegram_status ?? row.telegramStatus ?? 'SENT').toUpperCase() as CentralSignalRecord['telegramStatus']) ||
+      'SENT',
     signalStatus,
-    smcReason: String(row.smc_reason ?? row.smcReason ?? 'Supabase 24/7 Scanner Setup'),
+    smcReason: String(row.smc_reason ?? row.smcReason ?? 'Asraful Crypto Signal 24/7 Setup'),
     timeframe: String(row.timeframe || '15M'),
-    source: (String(row.source || 'CLOUD_SCANNER') as CentralSignalRecord['source']),
+    source: String(row.source || 'CLOUD_SCANNER') as CentralSignalRecord['source'],
     signalTier:
       String(row.signal_tier ?? row.signalTier ?? '').toUpperCase() === 'SNIPER'
         ? 'SNIPER'
         : 'HIGH_PROBABILITY',
-    slTrailedToBreakeven,
-    tp1Hit,
+    slTrailedToBreakeven: slTrailedToBreakeven || metrics.status === 'BE_SL_HIT',
+    tp1Hit: metrics.status === 'WIN_10',
     tp1HitAt: numOrUndef(row.tp1_hit_at ?? row.tp1HitAt),
-    roi10Hit,
+    roi10Hit: metrics.status === 'WIN_10',
     roi10HitAt: numOrUndef(row.roi_10_hit_at ?? row.roi10HitAt ?? row.tp1_hit_at),
-    slHitAt: numOrUndef(row.sl_hit_at ?? row.slHitAt),
-    slHitPrice:
-      numOrUndef(row.sl_hit_price ?? row.slHitPrice) ??
-      (signalStatus === 'SL HIT' ? closedPrice : undefined),
+    slHitAt: numOrUndef(row.sl_hit_at ?? row.slHitAt) ?? (metrics.status === 'LOSS_5' ? metrics.closedAt ?? undefined : undefined),
+    slHitPrice: slHitPrice ?? (metrics.status === 'LOSS_5' ? metrics.closedPrice ?? undefined : undefined),
     slHitReasonSummary:
       typeof (row.sl_hit_reason_summary ?? row.slHitReasonSummary) === 'string'
         ? String(row.sl_hit_reason_summary ?? row.slHitReasonSummary)
         : undefined,
-    roiPct: finiteOrUndef(row.roi_pct ?? row.roiPct),
+    roiPct: metrics.netRoiPct,
     peakRoiPct: finitePeak,
-    finalRoiPct: finiteOrUndef(row.final_roi_pct ?? row.finalRoiPct),
+    finalRoiPct: metrics.lockedNetRoiPct ?? undefined,
     maxFavorableExcursionPct: finiteOrUndef(
       row.max_favorable_excursion_pct ?? row.maxFavorableExcursionPct
     ),
-    highSinceSignal: numOrUndef(row.high_since_signal ?? row.highSinceSignal),
-    lowSinceSignal: numOrUndef(row.low_since_signal ?? row.lowSinceSignal),
-    livePriceAtSignal: numOrUndef(row.live_price ?? row.livePriceAtSignal),
-    closedAt: numOrUndef(row.closed_at ?? row.closedAt),
-    closedPrice,
-    closeReason:
-      typeof (row.close_reason ?? row.closeReason) === 'string'
-        ? String(row.close_reason ?? row.closeReason)
-        : undefined,
+    highSinceSignal: highSince,
+    lowSinceSignal: lowSince,
+    livePriceAtSignal: livePx,
+    closedAt: metrics.closedAt ?? undefined,
+    closedPrice: metrics.closedPrice ?? undefined,
+    closeReason: metrics.closeReason ?? undefined,
     timeStopTriggered: Boolean(row.time_stop_triggered ?? row.timeStopTriggered),
     timeStopAlertAt: numOrUndef(row.time_stop_alert_at ?? row.timeStopAlertAt),
     earlyExitReason:
@@ -243,8 +245,13 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): SupabaseGl
     Math.max(0, totalCoins - gainers10Count),
     Math.max(0, Number(row.loss_count ?? row.lossCount) || 0)
   );
-  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount);
+  const beCount = Math.min(
+    Math.max(0, totalCoins - gainers10Count - lossCount),
+    Math.max(0, Number(row.be_count ?? row.beCount) || 0)
+  );
+  const pendingCount = Math.max(0, totalCoins - gainers10Count - lossCount - beCount);
   const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : Number(row.updatedAtMs);
+  const netRoiPct = Number(row.net_roi_pct ?? row.netRoiPct ?? 0);
 
   return {
     id: String(row.id || 'summary'),
@@ -252,6 +259,7 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): SupabaseGl
     totalCoins,
     gainers10Count,
     lossCount,
+    beCount,
     pendingCount,
     totalSignalsAllTime: Math.max(
       0,
@@ -263,7 +271,8 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): SupabaseGl
     ),
     tpHitCount: Math.max(0, Number(row.tp_hit_count ?? row.tpHitCount) || 0),
     slHitCount: Math.max(0, Number(row.sl_hit_count ?? row.slHitCount) || 0),
-    winRatePct: Math.min(100, Math.max(0, Number(row.win_rate_pct ?? row.winRatePct) || 0)),
+    winRatePct: computeStrictWinRatePct(gainers10Count, lossCount),
+    netRoiPct: Number.isFinite(netRoiPct) ? Number(netRoiPct.toFixed(2)) : 0,
     sharedFeed: row.shared_feed !== false,
     ownerId: String(row.owner_id ?? row.ownerId ?? 'server_scanner_bot'),
     updatedAtMs: Number.isFinite(updatedMs) ? updatedMs : Date.now(),
@@ -271,7 +280,7 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): SupabaseGl
   };
 }
 
-const SUPABASE_FETCH_TIMEOUT_MS = 12_000;
+export const SUPABASE_FETCH_TIMEOUT_MS = 22_000;
 let loggedBrowserConfigIssue = false;
 
 export function diagnoseSupabaseFetchError(
@@ -301,70 +310,123 @@ export function diagnoseSupabaseFetchError(
   return `Failed contacting ${endpoint}: ${rawMsg}`;
 }
 
+export async function postSignalAutoClose(params: {
+  signalId: string;
+  status: 'WIN_10' | 'LOSS_5';
+  closeReason: 'NET_TP_10' | 'NET_SL_5';
+  netRoiPct: number;
+  closedPrice: number;
+  closedAtMs?: number;
+}): Promise<{ ok: boolean; persisted?: boolean; error?: string }> {
+  try {
+    const res = await fetch('/api/signals/auto-close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        signalId: params.signalId,
+        status: params.status,
+        closeReason: params.closeReason,
+        netRoiPct: Number(params.netRoiPct.toFixed(2)),
+        closedPrice: params.closedPrice,
+        closedAtMs: params.closedAtMs ?? Date.now(),
+      }),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: `Non-JSON response (HTTP ${res.status})` };
+    }
+    const payload = await res.json();
+    if (!res.ok || !payload?.ok) {
+      return { ok: false, error: String(payload?.error || `HTTP ${res.status}`) };
+    }
+    return { ok: true, persisted: Boolean(payload.persisted) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export async function fetchSignalsFromSupabaseProxy(
   limit = 1000
 ): Promise<{ configured: boolean; signals: CentralSignalRecord[]; todaySummary?: unknown }> {
   const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit)));
-  const endpoint = `/api/acsb/signals?limit=${encodeURIComponent(String(safeLimit))}`;
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), SUPABASE_FETCH_TIMEOUT_MS);
+  const endpoint = `/api/signals?limit=${encodeURIComponent(String(safeLimit))}`;
+  let lastError: Error | null = null;
 
-  try {
-    const res = await fetch(endpoint, {
-      method: 'GET',
-      cache: 'no-store',
-      credentials: 'same-origin',
-      headers: {
-        Accept: 'application/json',
-      },
-      signal: controller.signal,
-    });
-
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      const msg = `Server proxy returned non-JSON (${contentType || 'unknown content-type'}, HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}) at ${endpoint}. Backend API may not be running at this origin.`;
-      console.error('[Supabase Proxy Error]', msg);
-      throw new Error(msg);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 650));
     }
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), SUPABASE_FETCH_TIMEOUT_MS);
 
-    const payload = await res.json();
-    if (!res.ok) {
-      const serverMsg = String(payload?.error || `HTTP ${res.status}`);
-      const msg = diagnoseSupabaseFetchError(serverMsg, endpoint, res.status, res.statusText);
-      console.error('[Supabase Proxy Error]', msg, payload);
-      throw new Error(msg);
-    }
+    try {
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
 
-    if (!payload?.configured) {
-      return { configured: false, signals: [] };
-    }
-    if (!payload?.ok || !Array.isArray(payload.signals)) {
-      const msg = diagnoseSupabaseFetchError(
-        String(payload?.error || 'Malformed response from /api/acsb/signals.'),
-        endpoint,
-        res.status,
-        res.statusText
-      );
-      console.error('[Supabase Proxy Error]', msg, payload);
-      throw new Error(msg);
-    }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        const msg = `Server proxy returned non-JSON (${contentType || 'unknown content-type'}, HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}) at ${endpoint}. Backend API may not be running at this origin.`;
+        throw new Error(msg);
+      }
 
-    return {
-      configured: true,
-      signals: (payload.signals as CentralSignalRecord[]).map(normalizeSignalRecord),
-      todaySummary: payload.todaySummary,
-    };
-  } catch (err) {
-    const msg =
-      err instanceof Error &&
-      (err.message.startsWith('HTTP ') || err.message.startsWith('Server proxy returned non-JSON'))
-        ? err.message
-        : diagnoseSupabaseFetchError(err, endpoint);
-    console.error('[Supabase Proxy Fetch Failed]', { endpoint, error: err, diagnostic: msg });
-    throw new Error(msg);
-  } finally {
-    globalThis.clearTimeout(timer);
+      const payload = await res.json();
+      if (!res.ok) {
+        const serverMsg = String(payload?.error || `HTTP ${res.status}`);
+        const msg = diagnoseSupabaseFetchError(serverMsg, endpoint, res.status, res.statusText);
+        if (attempt === 0 && res.status >= 500) {
+          lastError = new Error(msg);
+          continue;
+        }
+        console.error('[Supabase Proxy Error]', msg, payload);
+        throw new Error(msg);
+      }
+
+      if (!payload?.configured) {
+        return { configured: false, signals: [] };
+      }
+      if (!payload?.ok || !Array.isArray(payload.signals)) {
+        const msg = diagnoseSupabaseFetchError(
+          String(payload?.error || 'Malformed response from /api/signals.'),
+          endpoint,
+          res.status,
+          res.statusText
+        );
+        console.error('[Supabase Proxy Error]', msg, payload);
+        throw new Error(msg);
+      }
+
+      return {
+        configured: true,
+        signals: (payload.signals as CentralSignalRecord[])
+          .map(normalizeSignalRecord)
+          .filter((s) => isValidCryptoTicker(s.symbol)),
+        todaySummary: payload.todaySummary,
+      };
+    } catch (err) {
+      const msg =
+        err instanceof Error &&
+        (err.message.startsWith('HTTP ') || err.message.startsWith('Server proxy returned non-JSON'))
+          ? err.message
+          : diagnoseSupabaseFetchError(err, endpoint);
+      lastError = new Error(msg);
+      if (attempt === 0 && !msg.includes('non-JSON')) {
+        continue;
+      }
+      console.error('[Supabase Proxy Fetch Failed]', { endpoint, attempt, error: err, diagnostic: msg });
+      throw lastError;
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
   }
+
+  throw lastError ?? new Error(`Failed contacting ${endpoint}`);
 }
 
 export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSignalsSnapshot> {
@@ -378,10 +440,10 @@ export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSi
   const client = getSupabaseBrowserClient();
   let directErrorMessage = '';
   if (client && cfg.url) {
-    const restEndpoint = `${cfg.url}/rest/v1/acsb_signals`;
+    const restEndpoint = `${cfg.url}/rest/v1/signals_history`;
     try {
       const { data, error, status, statusText } = await client
-        .from('acsb_signals')
+        .from('signals_history')
         .select('*')
         .order('created_at_ms', { ascending: false })
         .limit(safeLimit);
@@ -405,7 +467,7 @@ export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSi
         });
       } else {
         const mapped = (data || [])
-          .map((row) => mapAcsbRowToSignalRecord(row as Record<string, unknown>))
+          .map((row) => mapSignalHistoryRowToRecord(row as Record<string, unknown>))
           .filter((s): s is CentralSignalRecord => s !== null);
         return { signals: mapped, fromCache: false };
       }
@@ -419,7 +481,6 @@ export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSi
     }
   }
 
-  // Fallback to server-side Supabase proxy endpoint (`/api/acsb/signals`)
   try {
     const proxyRes = await fetchSignalsFromSupabaseProxy(safeLimit);
     if (!proxyRes.configured) {
@@ -444,7 +505,8 @@ export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSi
 export function subscribeSignalsRealtime(
   onSignalsUpdate: (signals: CentralSignalRecord[]) => void,
   onError?: (err: SupabaseSyncFailure) => void,
-  onSingleChange?: (record: CentralSignalRecord) => void
+  onSingleChange?: (record: CentralSignalRecord) => void,
+  onDeleteId?: (deletedId: string) => void
 ): () => void {
   const client = getSupabaseBrowserClient();
   if (!client) {
@@ -462,7 +524,7 @@ export function subscribeSignalsRealtime(
         onError({
           code: 'supabase-read-error',
           message: err instanceof Error ? err.message : String(err),
-          path: 'public.acsb_signals',
+          path: 'public.signals_history',
         });
       }
     }
@@ -471,15 +533,25 @@ export function subscribeSignalsRealtime(
   void loadFullList();
 
   const channel = client
-    .channel('acsb_signals_realtime_feed')
+    .channel('signals_history_realtime_feed')
     .on(
       'postgres_changes',
-      { event: '*', schema: 'public', table: 'acsb_signals' },
+      { event: '*', schema: 'public', table: 'signals_history' },
       (payload) => {
         if (disposed) return;
+        if (payload.eventType === 'DELETE') {
+          const oldRow = payload.old as Record<string, unknown> | undefined;
+          const deletedId = String(oldRow?.id || oldRow?.signal_id || '').trim();
+          if (deletedId && onDeleteId) {
+            onDeleteId(deletedId);
+            return;
+          }
+          void loadFullList();
+          return;
+        }
         const nextRow = payload.new as Record<string, unknown> | undefined;
         if (nextRow && typeof nextRow === 'object' && onSingleChange) {
-          const mapped = mapAcsbRowToSignalRecord(nextRow);
+          const mapped = mapSignalHistoryRowToRecord(nextRow);
           if (mapped) {
             onSingleChange(mapped);
             return;
@@ -491,11 +563,11 @@ export function subscribeSignalsRealtime(
     .subscribe((status, err) => {
       if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !disposed && onError) {
         const reason = err?.message ? ` (${err.message})` : '';
-        console.warn(`[Supabase Realtime] ${status} on public.acsb_signals${reason}`);
+        console.warn(`[Supabase Realtime] ${status} on public.signals_history${reason}`);
         onError({
           code: 'supabase-realtime-error',
-          message: `Supabase Realtime ${status} on public.acsb_signals${reason}.`,
-          path: 'public.acsb_signals',
+          message: `Supabase Realtime ${status} on public.signals_history${reason}.`,
+          path: 'public.signals_history',
         });
       }
     });

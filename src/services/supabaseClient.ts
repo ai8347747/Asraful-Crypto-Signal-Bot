@@ -52,7 +52,7 @@ export function getSupabaseBrowserConfig(): SupabaseBrowserConfig {
       url: '',
       anonKey: '',
       configured: false,
-      issue: 'VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are not set in the browser bundle (using /api/acsb/signals server proxy).',
+      issue: 'VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are not set in the browser bundle (using /api/signals server proxy).',
     };
   }
   if (!rawUrl || isPlaceholderValue(rawUrl)) {

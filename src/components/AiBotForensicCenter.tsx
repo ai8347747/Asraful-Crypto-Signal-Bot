@@ -73,7 +73,7 @@ export const AiBotForensicCenter: React.FC<AiBotForensicCenterProps> = ({
   const [trades, setTrades] = useState<ForensicTradeRecord[]>([]);
   const [signalsHistory, setSignalsHistory] = useState<ForensicSignalHistoryRecord[]>([]);
   const [postmortemLogs, setPostmortemLogs] = useState<PostmortemLogRecord[]>([]);
-  const [dataSource, setDataSource] = useState<'DEDICATED_TABLES' | 'ACSB_SIGNALS_FALLBACK' | 'EMPTY'>('EMPTY');
+  const [dataSource, setDataSource] = useState<'DEDICATED_TABLES' | 'SIGNALS_HISTORY_FALLBACK' | 'EMPTY'>('EMPTY');
   const [schemaWarning, setSchemaWarning] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -282,7 +282,7 @@ export const AiBotForensicCenter: React.FC<AiBotForensicCenterProps> = ({
       showToast(EMPTY_BN_MESSAGE);
       return;
     }
-    exportSlAuditToCsv(slAuditRows, `acsb_sl_audit_${dateFilter.toLowerCase()}.csv`);
+    exportSlAuditToCsv(slAuditRows, `asraful_sl_audit_${dateFilter.toLowerCase()}.csv`);
     showToast('CSV ডাউনলোড হয়েছে ✅');
   };
 
@@ -300,7 +300,7 @@ export const AiBotForensicCenter: React.FC<AiBotForensicCenterProps> = ({
       pairRankings,
       bstSessions: sessionRows,
     };
-    exportForensicJson(payload, `acsb_forensic_audit_${dateFilter.toLowerCase()}.json`);
+    exportForensicJson(payload, `asraful_forensic_audit_${dateFilter.toLowerCase()}.json`);
     showToast('JSON ডাউনলোড হয়েছে ✅');
   };
 
@@ -379,8 +379,8 @@ export const AiBotForensicCenter: React.FC<AiBotForensicCenterProps> = ({
   const sourceBadgeLabel =
     dataSource === 'DEDICATED_TABLES'
       ? 'trades_portfolio + signals_history'
-      : dataSource === 'ACSB_SIGNALS_FALLBACK'
-      ? 'acsb_signals (read-only)'
+      : dataSource === 'SIGNALS_HISTORY_FALLBACK'
+      ? 'signals_history (read-only)'
       : 'No Supabase Data';
 
   return (
@@ -413,7 +413,7 @@ export const AiBotForensicCenter: React.FC<AiBotForensicCenterProps> = ({
               <span>AIBot • Forensic Audit &amp; Performance Analytics</span>
             </h1>
             <p className="text-[11px] text-slate-400">
-              AMTOLA CRYPTO SIGNALS BOT (ACSB) — 100% Offline Saved Supabase Analytics (No Live Price / No Telegram)
+              ASRAFUL CRYPTO SIGNAL — 100% Offline Saved Supabase Analytics (No Live Price / No Telegram)
             </p>
           </div>
         </div>

@@ -1,5 +1,5 @@
 /**
- * AMTOLA CRYPTO SIGNALS BOT (ACSB) — Offline Forensic Audit & Performance Analytics Engine
+ * ASRAFUL CRYPTO SIGNAL — Offline Forensic Audit & Performance Analytics Engine
  *
  * Strictly zero live API calls, zero Telegram calls, zero mock data.
  * Operates exclusively on saved Supabase records (`trades_portfolio`, `signals_history`, `postmortem_logs`).
@@ -929,7 +929,7 @@ export function formatForensicMarkdownReport(params: {
   const wr = resolved > 0 ? ((winCount / resolved) * 100).toFixed(1) : '0.0';
 
   const lines: string[] = [
-    `# AMTOLA CRYPTO SIGNALS BOT (ACSB) — ${title}`,
+    `# ASRAFUL CRYPTO SIGNAL — ${title}`,
     `তারিখ ফিল্টার (Asia/Dhaka BST): ${dateFilter} | জেনারেটেড: ${new Date().toLocaleString('en-GB', { timeZone: 'Asia/Dhaka' })} BST`,
     ``,
     `## সারসংক্ষেপ (Locked 10%+ ROI Policy)`,
@@ -978,7 +978,7 @@ export function formatForensicMarkdownReport(params: {
   return lines.join('\n');
 }
 
-export function exportSlAuditToCsv(rows: SlAuditRow[], filename = 'acsb_sl_forensic_audit.csv'): void {
+export function exportSlAuditToCsv(rows: SlAuditRow[], filename = 'asraful_sl_forensic_audit.csv'): void {
   const header = [
     'Date (BST)',
     'Indicator Name',
@@ -1021,7 +1021,7 @@ export function exportSlAuditToCsv(rows: SlAuditRow[], filename = 'acsb_sl_foren
   URL.revokeObjectURL(url);
 }
 
-export function exportForensicJson(payload: unknown, filename = 'acsb_sl_forensic_audit.json'): void {
+export function exportForensicJson(payload: unknown, filename = 'asraful_sl_forensic_audit.json'): void {
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

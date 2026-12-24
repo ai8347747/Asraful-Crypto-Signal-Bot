@@ -301,11 +301,11 @@ test('groupSignalsByBstDate computes all 8 detailed BST daily metrics accurately
   assert.equal(day.breakevenEarlyExitCount, 2); // 1 BE + 1 STALE_TRADE
   assert.equal(day.beTrailedCount, 1);
   assert.equal(day.staleTradeCount, 1);
-  assert.equal(day.netRoiPct, 5.0); // (14-1) + (-10-1) + (4-1) + (1-1) = 13 - 11 + 3 + 0
-  assert.equal(day.avgRoiPct, 1.3); // 5 / 4 = 1.25 -> 1.3
+  assert.equal(day.netRoiPct, 5); // (14-1.0) + (-10-1.0) + (4-1.0) + (1-1.0) = 13.0 - 11.0 + 3.0 + 0.0
+  assert.equal(day.avgRoiPct, 1.25); // 5 / 4 = 1.25
 
-  assert.deepEqual(day.longBreakdown, { wins: 1, losses: 1, pending: 1, resolved: 2, total: 3 });
-  assert.deepEqual(day.shortBreakdown, { wins: 0, losses: 0, pending: 1, resolved: 0, total: 1 });
+  assert.deepEqual(day.longBreakdown, { wins: 1, losses: 1, beCount: 0, pending: 1, resolved: 2, total: 3 });
+  assert.deepEqual(day.shortBreakdown, { wins: 0, losses: 0, beCount: 0, pending: 1, resolved: 0, total: 1 });
 
   assert.equal(day.bestCoin?.symbol, 'SOLUSDT');
   assert.equal(day.bestCoin?.roiPct, 13);
@@ -450,7 +450,7 @@ test('classifyTodayPortfolioSignal honors persisted tp1HitAt & peakRoiPct and bu
     signalStatus: 'ACTIVE',
     entryPrice: 0.10,
     stopLoss: 0.098,
-    tp1: 0.1011,
+    tp1: 0.10112,
     recommendedLeverage: 10,
     peakRoiPct: 10.5, // stale gross peak without server roi10Hit / tp1Hit
     maxFavorableExcursionPct: 1.05,
