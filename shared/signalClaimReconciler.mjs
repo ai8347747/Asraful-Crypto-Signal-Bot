@@ -18,7 +18,7 @@
  */
 
 export const PHASE10A_ALLOWED_SOURCES = Object.freeze([
-  'CLOUD_SCANNER',
+  'CLASSIC_SCANNER',
   'AUTO_SCANNER',
   'LIVE_SCANNER',
   'TEST_SIGNAL',
@@ -135,6 +135,9 @@ export function normalizeDirection(direction) {
 
 export function normalizeScannerSource(source) {
   const up = String(source || '').trim().toUpperCase();
+  if (up === 'CLOUD_SCANNER') {
+    throw new Error('Legacy CLOUD_SCANNER is permanently disabled. Only CLASSIC_SCANNER may claim signals.');
+  }
   if (!ALLOWED_SOURCE_SET.has(up)) {
     throw new Error(`Disallowed scanner source owner: "${source}"`);
   }

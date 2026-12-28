@@ -73,7 +73,7 @@ export interface CentralSignalRecord {
   rejectionReason?: string;
   smcReason?: string;
   timeframe?: string;
-  source?: 'LIVE_SCANNER' | 'AUTO_SCANNER' | 'CLOUD_SCANNER' | 'TEST_SIGNAL' | 'HISTORICAL';
+  source?: 'CLASSIC_SCANNER' | 'LIVE_SCANNER' | 'AUTO_SCANNER' | 'CLOUD_SCANNER' | 'TEST_SIGNAL' | 'HISTORICAL';
   sizing?: KellyPositionSizing;
   telemetry?: InstitutionalQuantTelemetry;
   exchangeAvailability?: {
@@ -122,6 +122,11 @@ export interface CentralSignalRecord {
   entryPlusDI?: number;
   entryMinusDI?: number;
   entryRsi?: number;
+  hit_10_pct_roi?: boolean;
+  sl_hit_before_10?: boolean;
+  portfolioBucket?: 'WIN_10' | 'LOSS' | 'BE_SL_HIT' | 'PENDING';
+  portfolioSource?: 'trades_portfolio';
+  dateKey?: string;
 }
 
 export type SignalItem = CentralSignalRecord;
@@ -606,7 +611,12 @@ export function mergeSignalsById(
       continue;
     }
 
-    const beActive = Boolean(existing.slTrailedToBreakeven || inc.slTrailedToBreakeven);
+    const incIsPortfolioAuth = inc.portfolioSource === 'trades_portfolio';
+    const existingIsPortfolioAuth = existing.portfolioSource === 'trades_portfolio';
+
+    const beActive = incIsPortfolioAuth
+      ? inc.portfolioBucket === 'BE_SL_HIT'
+      : Boolean(existing.slTrailedToBreakeven || inc.slTrailedToBreakeven);
     const rawExistingStatus =
       existing.signalStatus === 'COMPLETED' && beActive ? 'ACTIVE' : existing.signalStatus;
     const rawIncomingStatus =
@@ -615,14 +625,17 @@ export function mergeSignalsById(
     const existingTerminal = isTerminalStatus(rawExistingStatus, beActive);
     const incomingTerminal = isTerminalStatus(rawIncomingStatus, beActive);
 
-    const resolvedStatus: CentralSignalRecord['signalStatus'] =
-      incomingTerminal
-        ? isClosedBeTp1Status(rawExistingStatus) && isSlHitStatus(rawIncomingStatus)
-          ? rawExistingStatus
-          : rawIncomingStatus
-        : existingTerminal
+    const resolvedStatus: CentralSignalRecord['signalStatus'] = incIsPortfolioAuth
+      ? rawIncomingStatus
+      : existingIsPortfolioAuth && !incomingTerminal
+      ? rawExistingStatus
+      : incomingTerminal
+      ? isClosedBeTp1Status(rawExistingStatus) && isSlHitStatus(rawIncomingStatus)
         ? rawExistingStatus
-        : rawIncomingStatus;
+        : rawIncomingStatus
+      : existingTerminal
+      ? rawExistingStatus
+      : rawIncomingStatus;
 
     const mergedPeakRoi = Math.max(
       Number(existing.peakRoiPct) || 0,
@@ -632,18 +645,21 @@ export function mergeSignalsById(
       Number(existing.maxFavorableExcursionPct) || 0,
       Number(inc.maxFavorableExcursionPct) || 0
     );
-    const mergedTp1Hit = Boolean(
-      existing.tp1Hit ||
-        inc.tp1Hit ||
-        resolvedStatus === 'TP HIT' ||
-        isClosedBeTp1Status(resolvedStatus)
-    );
-    const mergedRoi10Hit = Boolean(
-      existing.roi10Hit ||
-        inc.roi10Hit ||
-        mergedTp1Hit ||
-        mergedPeakRoi >= 10
-    );
+    const mergedTp1Hit = incIsPortfolioAuth
+      ? inc.portfolioBucket === 'WIN_10' || inc.hit_10_pct_roi === true
+      : Boolean(
+          existing.tp1Hit ||
+            inc.tp1Hit ||
+            resolvedStatus === 'TP HIT' ||
+            isClosedBeTp1Status(resolvedStatus)
+        );
+    const mergedRoi10Hit = incIsPortfolioAuth
+      ? inc.portfolioBucket === 'WIN_10' || inc.hit_10_pct_roi === true
+      : Boolean(
+          existing.roi10Hit ||
+            inc.roi10Hit ||
+            mergedTp1Hit
+        );
 
     const earliestPositive = (a?: number, b?: number): number | undefined => {
       const va = typeof a === 'number' && Number.isFinite(a) && a > 0 ? a : undefined;
@@ -699,6 +715,14 @@ export function mergeSignalsById(
       maxFavorableExcursionPct: mergedMfe > 0 ? mergedMfe : undefined,
       highSinceSignal: highCandidates.length > 0 ? Math.max(...highCandidates) : undefined,
       lowSinceSignal: lowCandidates.length > 0 ? Math.min(...lowCandidates) : undefined,
+      telegramStatus:
+        existing.telegramStatus === 'SENT' ||
+        inc.telegramStatus === 'SENT' ||
+        existing.newAlertSent ||
+        inc.newAlertSent ||
+        Boolean(inc.telegramMessageId ?? existing.telegramMessageId ?? inc.messageId ?? existing.messageId)
+          ? 'SENT'
+          : inc.telegramStatus || existing.telegramStatus || 'PENDING',
       telegramMessageId: inc.telegramMessageId ?? existing.telegramMessageId,
       messageId: inc.messageId ?? inc.telegramMessageId ?? existing.messageId,
       newAlertSent: Boolean(existing.newAlertSent || inc.newAlertSent),

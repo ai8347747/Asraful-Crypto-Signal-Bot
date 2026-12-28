@@ -1,5 +1,6 @@
 import { CentralSignalRecord } from '../utils/signalCenterStore';
 import {
+  classifyTradeOutcomeBucket,
   computeStrictWinRatePct,
   getRoundTripFeeRate,
   isValidCryptoTicker,
@@ -444,52 +445,78 @@ export function classifyTodayPortfolioSignal(
   const reached10Pct = !isClosedBeOnly && (explicitRoi10Locked || tp10Hit || netPeakRoiPct >= 10);
   const slHit = !reached10Pct && !isClosedBeOnly && (validExplicitSlHit || liveSlBreached);
 
-  if (reached10Pct) {
+  const authSource = (sig as unknown as { portfolioSource?: unknown }).portfolioSource;
+  const authBucket = (sig as unknown as { portfolioBucket?: unknown }).portfolioBucket;
+  const authHit10 = (sig as unknown as { hit_10_pct_roi?: unknown }).hit_10_pct_roi === true;
+  const authSlBefore10 = (sig as unknown as { sl_hit_before_10?: unknown }).sl_hit_before_10 === true;
+
+  const closedAtRaw = Number(sig.closedAt) || 0;
+  const isClosed =
+    closedAtRaw > 0 ||
+    isExplicitClosedStatus ||
+    isExplicitSlStatus ||
+    isExplicitTpHit ||
+    isClosedBeOnly;
+
+  const candidateFinalRoi =
+    lockedFinalRoi !== null
+      ? lockedFinalRoi
+      : isClosed
+      ? roiPct
+      : null;
+
+  // Use the exact same shared classifier used by Home Dashboard & /api/trades-portfolio/today-summary.
+  // When a row is backed by public.trades_portfolio, never let stale local live-tick checks flip its bucket.
+  const sharedBucket =
+    authSource === 'trades_portfolio' &&
+    (authBucket === 'WIN_10' || authBucket === 'LOSS' || authBucket === 'BE_SL_HIT' || authBucket === 'PENDING')
+      ? authBucket
+      : classifyTradeOutcomeBucket({
+          hit10PctRoi: authHit10 || reached10Pct,
+          roi10Hit: explicitRoi10Locked,
+          tp1Hit: isExplicitTpHit,
+          slHitBefore10: authSlBefore10 || slHit,
+          status: rawStatusField ?? sig.signalStatus,
+          closeReason: closeReasonUpper,
+          slTrailedToBreakeven: isBreakevenActive,
+          finalRoiPct: candidateFinalRoi,
+          closedAtMs: closedAtRaw > 0 ? closedAtRaw : null,
+          isClosed,
+        });
+
+  if (sharedBucket === 'WIN_10') {
     const winDisplayRoiPct = isClosedBeTp1
       ? lockedFinalRoi !== null
         ? lockedFinalRoi
-        : 0
+        : Math.max(10, roiPct)
+      : lockedFinalRoi !== null
+      ? Math.max(10, lockedFinalRoi)
       : tp10Hit
       ? Math.max(liveRoiPct, highestHitTpRoiPct, 10)
       : Math.max(liveRoiPct, netPeakRoiPct);
     const outcomeLabel = isClosedBeTp1
       ? status === 'TP1 SECURED'
-        ? 'TP1 SECURED (BE)'
-        : 'CLOSED BE (TP1)'
-      : highestTpLevel > 0
-      ? `TP${highestTpLevel} HIT (Win)`
-      : tp10Hit
-      ? 'TP HIT (Win)'
-      : '10%+ ROI (Win)';
+        ? 'TP1 SECURED (+10%)'
+        : 'TP HIT (+10% Net)'
+      : 'TP HIT (+10% Net)';
 
     return {
       bucket: 'WIN_10',
-      roiPct: isClosedBeTp1 ? winDisplayRoiPct : liveRoiPct,
+      roiPct: isClosed ? winDisplayRoiPct : liveRoiPct,
       displayRoiPct: Number(winDisplayRoiPct.toFixed(1)),
       peakRoiPct,
-      tp10Hit,
+      tp10Hit: true,
       slHit: false,
       isClosedLoss: false,
-      isBreakeven: isBreakevenActive || isClosedBeTp1,
-      highestTpLevel: Math.max(highestTpLevel, tp10Hit ? 1 : 0),
+      isBreakeven: false,
+      highestTpLevel: 1,
       outcomeLabel,
       sparklinePath: 'M 0 26 L 20 20 L 40 15 L 60 9 L 80 4',
       livePrice,
     };
   }
 
-  // Strictly include in LOSS ONLY if:
-  // 1) Real SL_HIT occurred (`slHit === true`), OR
-  // 2) Explicitly `CLOSED` (not `COMPLETED` / BE-active / active) with a confirmed negative exit loss (< -0.25% ROI) and non-positive live ROI.
-  const closedWithRealNegativeLoss =
-    !isBreakevenActive &&
-    status === 'CLOSED' &&
-    typeof sig.slHitPrice === 'number' &&
-    sig.slHitPrice > 0 &&
-    roiPct < -0.25 &&
-    liveRoiPct <= 0;
-
-  if (slHit || closedWithRealNegativeLoss) {
+  if (sharedBucket === 'LOSS') {
     const lockedLossRoi = lockedFinalRoi !== null ? lockedFinalRoi : roiPct;
     return {
       bucket: 'LOSS',
@@ -497,7 +524,7 @@ export function classifyTodayPortfolioSignal(
       displayRoiPct: Number(lockedLossRoi.toFixed(1)),
       peakRoiPct,
       tp10Hit: false,
-      slHit,
+      slHit: true,
       isClosedLoss: true,
       isBreakeven: false,
       highestTpLevel: 0,
@@ -507,7 +534,7 @@ export function classifyTodayPortfolioSignal(
     };
   }
 
-  if (isClosedBeOnly) {
+  if (sharedBucket === 'BE_SL_HIT') {
     const beFinalRoi = lockedFinalRoi !== null ? lockedFinalRoi : roiPct;
     return {
       bucket: 'BE_SL_HIT',
@@ -519,7 +546,7 @@ export function classifyTodayPortfolioSignal(
       isClosedLoss: false,
       isBreakeven: true,
       highestTpLevel: 0,
-      outcomeLabel: 'BE_SL_HIT (Break-Even)',
+      outcomeLabel: 'Break-Even (0% Net)',
       sparklinePath: 'M 0 18 L 20 12 L 42 15 L 62 16 L 80 16',
       livePrice,
     };
@@ -708,11 +735,14 @@ export function groupSignalsByBstDate(
     }
 
     const bst = getBstDateInfo(createdAtMs);
-    evaluated.push({ sig, info, bst });
-    if (!groupedItems[bst.dateKey]) {
-      groupedItems[bst.dateKey] = [];
+    const sigDateKey = typeof sig.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sig.dateKey.trim())
+      ? sig.dateKey.trim()
+      : bst.dateKey;
+    evaluated.push({ sig, info, bst: { ...bst, dateKey: sigDateKey } });
+    if (!groupedItems[sigDateKey]) {
+      groupedItems[sigDateKey] = [];
     }
-    groupedItems[bst.dateKey].push({ sig, info });
+    groupedItems[sigDateKey].push({ sig, info });
   }
 
   const byDate: Record<string, DailySignalPartitionAndStats> = {};

@@ -202,7 +202,7 @@ export const AnalyticsIndicatorsPanel: React.FC<AnalyticsIndicatorsPanelProps> =
   // All-market scan state
   const [scanScope, setScanScope] = useState<'TOP50' | 'TOP150' | 'ALL'>('ALL');
   const [isScanning, setIsScanning] = useState<boolean>(true);
-  const [autoSignalEnabled, setAutoSignalEnabled] = useState<boolean>(true);
+  const [autoSignalEnabled, setAutoSignalEnabled] = useState<boolean>(false);
   const [scanTriggerVersion, setScanTriggerVersion] = useState<number>(0);
   const [cacheRevision, setCacheRevision] = useState<number>(0);
   const [scanProgress, setScanProgress] = useState<{ done: number; total: number; current: string }>({

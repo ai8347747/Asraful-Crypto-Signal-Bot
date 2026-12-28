@@ -18,6 +18,8 @@ export const MIN_FEE_PCT = 0;
 export const MAX_FEE_PCT = 2.0;
 export const TP_NET_TARGET_PCT = 10.0;
 export const SL_NET_TARGET_PCT = -5.0;
+export const BREAK_EVEN_ROI_TOLERANCE_PCT = 0.2; // Net ROI in [-0.2%, +0.2%] qualifies as fee-adjusted Break-Even
+export const DUPLICATE_SYMBOL_WINDOW_MS = 4 * 60 * 60 * 1000; // 4-hour cooldown per symbol
 
 export const STORAGE_KEY_FEE_RATE = 'asraful_round_trip_fee_rate_v1';
 export const STORAGE_KEY_DEFAULT_LEVERAGE = 'asraful_default_leverage_v1';
@@ -35,6 +37,7 @@ export const TRADFI_AND_NON_CRYPTO_BASES = new Set<string>([
   'FOOTBALL', 'BLUEBIRD', 'KORU', 'SKHYNIX', 'SKHY',
   'TSLA', 'NVDA', 'AAPL', 'AMZN', 'GOOG', 'GOOGL', 'META', 'MSFT', 'NFLX', 'AMD',
   'COIN', 'MSTR', 'HOOD', 'SPY', 'QQQ', 'TQQQ', 'SQQQ', 'PLTR', 'GME', 'AMC',
+  'INTC', 'CRML', 'USAR', 'CRCL', 'RKLB', 'BABA',
   'ANTHROPIC', 'OPENAI', 'SPACEX', 'SPCX', 'SAMSUNG', 'MRNA', 'SOXS', 'SNDK', 'AVGO',
   'MRVL', 'ORCL', 'CRWV', 'ASTS', 'SNXX', 'MU', 'EWY', 'NBIS', 'AXTI', 'ZHIPU', 'ZHONGJI', 'MINIMAX', 'UNITREE',
 ]);
@@ -58,6 +61,17 @@ export function clampLeverage(rawLev: unknown): number {
   const n = Number(rawLev);
   if (!Number.isFinite(n) || n < MIN_TRADE_LEVERAGE) return DEFAULT_LEVERAGE;
   return Math.min(MAX_TRADE_LEVERAGE, Math.max(MIN_TRADE_LEVERAGE, Math.round(n)));
+}
+
+/**
+ * Preserves a trade's exact recorded leverage (e.g., legacy 6x or 10x rows)
+ * for accurate fee-adjusted ROI and SL/TP price calculation.
+ * Only new signal generation and user default settings clamp to MAX_TRADE_LEVERAGE (5x).
+ */
+export function resolveTradeLeverage(rawLev: unknown): number {
+  const n = Number(rawLev);
+  if (!Number.isFinite(n) || n < MIN_TRADE_LEVERAGE) return DEFAULT_LEVERAGE;
+  return Math.min(125, Math.max(MIN_TRADE_LEVERAGE, Math.round(n)));
 }
 
 function hasBrowserStorage(): boolean {
@@ -261,7 +275,7 @@ export function calculateTradeMetrics(input: CalculateTradeMetricsInput): TradeM
   const direction = normalizeDirection(input.direction);
   const isLong = direction === 'LONG';
   const entryPrice = Number(input.entryPrice) > 0 ? Number(input.entryPrice) : 0;
-  const leverage = clampLeverage(input.leverage ?? DEFAULT_LEVERAGE);
+  const leverage = resolveTradeLeverage(input.leverage ?? DEFAULT_LEVERAGE);
   const feeRate =
     typeof input.feeRate === 'number' && Number.isFinite(input.feeRate) && input.feeRate >= 0
       ? clampFeeRate(input.feeRate)
@@ -358,19 +372,28 @@ export function calculateTradeMetrics(input: CalculateTradeMetricsInput): TradeM
       status = 'LOSS_5';
       autoCloseAction = 'LOSS_5';
       closeReason = 'NET_SL_5';
-      lockedNetRoiPct = Number(Math.min(SL_NET_TARGET_PCT, computedNetRoiPct).toFixed(2));
-      closedPrice = livePriceIn ?? slPrice;
+      // Close cleanly at the fee-adjusted -5.0% Net SL price (avoids poll-interval overshoot to -8%+)
+      lockedNetRoiPct = SL_NET_TARGET_PCT;
+      closedPrice = slPrice > 0 ? slPrice : livePriceIn ?? entryPrice;
       closedAt = closedAtIn ?? (input.nowMs || Date.now());
     }
   } else if (status === 'WIN_10') {
-    closeReason = closeReason || 'NET_TP_10';
-    if (lockedNetRoiPct === null) {
+    // Once +10% Net ROI is reached, permanently lock WIN_10 / NET_TP_10 >= +10.0%
+    // (rescues legacy BE_SL_HIT_AFTER_TP1 rows that recorded ~-0.01% breakeven exits)
+    closeReason = 'NET_TP_10';
+    if (lockedNetRoiPct === null || lockedNetRoiPct < TP_NET_TARGET_PCT) {
       lockedNetRoiPct = Number(Math.max(TP_NET_TARGET_PCT, computedNetRoiPct).toFixed(2));
+    }
+    if (closedPrice === null && tpPrice > 0) {
+      closedPrice = tpPrice;
     }
   } else if (status === 'LOSS_5') {
     closeReason = closeReason || 'NET_SL_5';
     if (lockedNetRoiPct === null) {
-      lockedNetRoiPct = Number(Math.min(SL_NET_TARGET_PCT, computedNetRoiPct).toFixed(2));
+      lockedNetRoiPct = closedPriceIn !== null ? computedNetRoiPct : SL_NET_TARGET_PCT;
+    }
+    if (closedPrice === null && slPrice > 0) {
+      closedPrice = slPrice;
     }
   } else if (status === 'BE_SL_HIT') {
     closeReason = closeReason || 'BE_SL_HIT';
@@ -421,4 +444,127 @@ export function computeStrictWinRatePct(win10Count: number, loss5Count: number):
   const denom = wins + losses;
   if (denom <= 0) return 0;
   return Number(((wins / denom) * 100).toFixed(1));
+}
+
+/**
+ * Exact fee-adjusted break-even exit price where Net ROI after round-trip fees ≈ 0.0%.
+ * LONG:  entry * (1 + feeRate)
+ * SHORT: entry * (1 - feeRate)
+ */
+export function computeBreakEvenPrice(
+  entryPrice: number,
+  direction: unknown,
+  feeRate: number = ROUND_TRIP_FEE_RATE
+): number {
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0) return 0;
+  const isLong = normalizeDirection(direction) === 'LONG';
+  const rate = clampFeeRate(feeRate);
+  return roundPricePrecision(isLong ? entryPrice * (1 + rate) : Math.max(1e-9, entryPrice * (1 - rate)));
+}
+
+export function isBreakEvenNetRoi(netRoiPct: number | null | undefined): boolean {
+  return (
+    typeof netRoiPct === 'number' &&
+    Number.isFinite(netRoiPct) &&
+    netRoiPct >= -BREAK_EVEN_ROI_TOLERANCE_PCT &&
+    netRoiPct <= BREAK_EVEN_ROI_TOLERANCE_PCT
+  );
+}
+
+export type SharedTradeOutcomeBucket = 'WIN_10' | 'LOSS' | 'BE_SL_HIT' | 'PENDING';
+
+export interface SharedOutcomeClassificationInput {
+  hit10PctRoi?: boolean;
+  roi10Hit?: boolean;
+  tp1Hit?: boolean;
+  slHitBefore10?: boolean;
+  status?: unknown;
+  closeReason?: unknown;
+  slTrailedToBreakeven?: boolean;
+  finalRoiPct?: number | null;
+  closedAtMs?: number | null;
+  isClosed?: boolean;
+}
+
+/**
+ * Single shared outcome classifier used across Home summary cards, Portfolio filter tabs,
+ * Calendar analytics, server worker, and Telegram alerts:
+ * - WIN_10:    +10% fee-adjusted Net ROI target hit
+ * - BE_SL_HIT: Closed at fee-adjusted break-even (Net ROI within [-0.2%, +0.2%])
+ * - LOSS:      Hit SL or closed with negative fee-adjusted Net ROI (< -0.2%)
+ * - PENDING:   Still open / unclosed
+ */
+export function classifyTradeOutcomeBucket(
+  input: SharedOutcomeClassificationInput
+): SharedTradeOutcomeBucket {
+  const statusNorm = String(input.status || '')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  const reasonNorm = String(input.closeReason || '')
+    .toUpperCase()
+    .replace(/[_-]+/g, ' ')
+    .trim();
+
+  const roiVal =
+    input.finalRoiPct !== null && input.finalRoiPct !== undefined && Number.isFinite(Number(input.finalRoiPct))
+      ? Number(input.finalRoiPct)
+      : null;
+  const closedFlag =
+    Boolean(input.isClosed) ||
+    (typeof input.closedAtMs === 'number' && Number.isFinite(input.closedAtMs) && input.closedAtMs > 0);
+
+  // 1. WIN_10 (+10% Net ROI locked)
+  const isWin =
+    input.hit10PctRoi === true ||
+    input.roi10Hit === true ||
+    input.tp1Hit === true ||
+    statusNorm === 'WIN 10' ||
+    statusNorm === 'ROI 10 PLUS' ||
+    statusNorm === 'TP HIT' ||
+    statusNorm === 'TP1 SECURED' ||
+    statusNorm === 'CLOSED BE TP1' ||
+    statusNorm === 'WIN' ||
+    statusNorm === 'WON' ||
+    reasonNorm === 'NET TP 10' ||
+    reasonNorm === 'BE SL HIT AFTER TP1';
+  if (isWin) return 'WIN_10';
+
+  // 2. Explicit Break-Even close or closed trade within fee-adjusted 0% tolerance [-0.2%, +0.2%]
+  const explicitBe =
+    statusNorm === 'BE SL HIT' ||
+    statusNorm === 'CLOSED BE' ||
+    statusNorm === 'BREAK EVEN' ||
+    statusNorm === 'BREAKEVEN' ||
+    reasonNorm === 'BE SL HIT' ||
+    reasonNorm === 'BREAK EVEN' ||
+    reasonNorm === 'BE';
+  if (explicitBe && (roiVal === null || isBreakEvenNetRoi(roiVal))) {
+    return 'BE_SL_HIT';
+  }
+  if (closedFlag && roiVal !== null && isBreakEvenNetRoi(roiVal) && !input.slHitBefore10) {
+    return 'BE_SL_HIT';
+  }
+
+  // 3. LOSS (any SL hit OR closed with negative fee-adjusted Net ROI < -0.2%)
+  const explicitLoss =
+    input.slHitBefore10 === true ||
+    statusNorm === 'LOSS 5' ||
+    statusNorm === 'SL 5 NET' ||
+    statusNorm === 'SL HIT' ||
+    statusNorm === 'LOSS' ||
+    statusNorm === 'LOST' ||
+    statusNorm === 'STOPPED' ||
+    reasonNorm === 'NET SL 5' ||
+    reasonNorm === 'SL HIT' ||
+    reasonNorm === 'SL 5 NET';
+  if (explicitLoss) return 'LOSS';
+  if (roiVal !== null && roiVal < -BREAK_EVEN_ROI_TOLERANCE_PCT && (closedFlag || statusNorm === 'CLOSED')) {
+    return 'LOSS';
+  }
+  if (roiVal !== null && roiVal < -BREAK_EVEN_ROI_TOLERANCE_PCT && !input.slTrailedToBreakeven && statusNorm === '') {
+    return 'LOSS';
+  }
+
+  return 'PENDING';
 }

@@ -70,16 +70,16 @@
   "indicators": [
     {
       "rank": 1,
-      "id": "ai_gemini",
-      "name": "Gemini Deep AI & Crowd Cross-Check",
-      "category": "AI & Quantitative Suite",
-      "cluster": "ai_pattern_advisory",
-      "role": "ADVISORY",
-      "isHardSafetyGate": false,
-      "baseWeight": 1.0,
-      "minBars": 30,
+      "id": "cvd_taker_delta",
+      "name": "Taker Buy/Sell CVD Delta",
+      "category": "Volume, VPVR & Orderflow",
+      "cluster": "liquidity_smc",
+      "role": "GATE",
+      "isHardSafetyGate": true,
+      "baseWeight": 1.2,
+      "minBars": 5,
       "enabledDefault": true,
-      "regimeMultipliers": { "TRENDING": 1.0, "RANGING": 1.0, "HIGH_VOL_SHOCK": 1.1 }
+      "regimeMultipliers": { "TRENDING": 1.15, "RANGING": 1.0, "HIGH_VOL_SHOCK": 1.2 }
     },
     {
       "rank": 2,
@@ -148,16 +148,16 @@
     },
     {
       "rank": 7,
-      "id": "ai_finbert_guard",
-      "name": "Macro News, Fear & Funding Guard",
-      "category": "AI & Quantitative Suite",
+      "id": "funding_oi_delta",
+      "name": "Funding Rate & OI Delta Guard",
+      "category": "Volume, VPVR & Orderflow",
       "cluster": "macro_basis_regime",
-      "role": "SCORED",
-      "isHardSafetyGate": false,
-      "baseWeight": 1.05,
-      "minBars": 20,
+      "role": "GATE",
+      "isHardSafetyGate": true,
+      "baseWeight": 1.15,
+      "minBars": 5,
       "enabledDefault": true,
-      "regimeMultipliers": { "TRENDING": 1.0, "RANGING": 1.0, "HIGH_VOL_SHOCK": 1.25 }
+      "regimeMultipliers": { "TRENDING": 1.1, "RANGING": 1.0, "HIGH_VOL_SHOCK": 1.25 }
     },
     {
       "rank": 8,
@@ -174,16 +174,16 @@
     },
     {
       "rank": 9,
-      "id": "check_spot_perp_basis",
-      "name": "Spot vs. Perp Basis Premium",
+      "id": "real_spot_perp_basis",
+      "name": "Real Spot-Perp Basis Spread",
       "category": "Confluence Checks",
       "cluster": "macro_basis_regime",
       "role": "GATE",
       "isHardSafetyGate": true,
-      "baseWeight": 1.05,
-      "minBars": 10,
+      "baseWeight": 1.15,
+      "minBars": 1,
       "enabledDefault": true,
-      "regimeMultipliers": { "TRENDING": 1.0, "RANGING": 1.0, "HIGH_VOL_SHOCK": 1.2 }
+      "regimeMultipliers": { "TRENDING": 1.05, "RANGING": 1.0, "HIGH_VOL_SHOCK": 1.2 }
     },
     {
       "rank": 10,

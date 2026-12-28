@@ -3,9 +3,10 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import zlib from 'node:zlib';
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import { Server247ScannerWorker } from './serverScannerWorker.ts';
+import { ProSuiteLiveEngine } from './serverProSuiteLive.ts';
+import { runFullProSuiteAnalysis } from './src/utils/proOrderflowSuiteEngine.ts';
 import {
   startPythonQuantService,
   stopPythonQuantService,
@@ -17,27 +18,55 @@ import {
 } from './serverPythonBridge.ts';
 import { evaluateThreeTierFunnel } from './src/utils/threeTierFunnelEngine.ts';
 import {
+  acquireSupabaseClaim,
   autoCloseSignalInSupabase,
   computeSummaryFromSignalRows,
+  fetchExchangeConfigsMasked,
   fetchForensicAuditFromSupabase,
   fetchPostmortemLogsFromSupabase,
+  fetchTodayTradesPortfolioSummary,
   fetchWeightsFromSupabase,
+  getAllowedSignalsHistoryColumns,
+  getAllowedTableColumns,
   getBstDayBoundsServer,
+  getExchangeRuntimeConfigFromSupabase,
   getServerSupabaseClient,
+  hasOpenTradeForSymbolInPortfolio,
+  isGlobalAutoTradingMasterEnabled,
   isMissingSupabaseSchemaError,
+  isMissingSupabaseTableError,
   isServerSupabaseConfigured,
   mapPortfolioSummaryRow,
   mapSignalRowToApiSignal,
   saveDeviceTokenToSupabase,
   savePostmortemLogToSupabase,
+  setGlobalAutoTradingMasterSwitch,
+  updateExchangeConnectionTestResult,
+  upsertExchangeConfigInSupabase,
   upsertWeightsToSupabase,
   warnOnceSchemaMissing,
 } from './serverSupabase.ts';
 import {
+  clampExchangeLeverage,
+  clampPositionSizeUsdt,
+  EXCHANGE_REGISTRY,
+  executeSafeFuturesSignalOrder,
+  isSupportedExchangeId,
+  normalizeExchangeMode,
+  testFuturesConnection,
+} from './serverExchangeAdapter.ts';
+import {
   calculateTradeMetrics,
+  classifyTradeOutcomeBucket,
   computeStrictWinRatePct,
+  DEFAULT_LEVERAGE,
   ROUND_TRIP_FEE_RATE,
 } from './src/utils/tradeMetrics.ts';
+import {
+  indexTradesPortfolioRowsBySignalId,
+  mapStandalonePortfolioTradeToSignal,
+  overlayTradesPortfolioRowOntoSignal,
+} from './src/utils/tradesPortfolioSummary.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -45,29 +74,9 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
-  // Lightweight gzip compression scoped to /api/* JSON responses (reduces /api/signals ~306KB -> ~45KB)
-  app.use('/api', (req, res, next) => {
-    const acceptEncoding = String(req.headers['accept-encoding'] || '');
-    if (!/\bgzip\b/i.test(acceptEncoding)) {
-      return next();
-    }
-    const origJson = res.json.bind(res);
-    res.json = ((body: unknown) => {
-      try {
-        const serialized = JSON.stringify(body);
-        if (serialized.length < 1024 || res.headersSent) {
-          return origJson(body);
-        }
-        const gz = zlib.gzipSync(Buffer.from(serialized, 'utf8'), { level: 6 });
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Length', String(gz.length));
-        return res.send(gz);
-      } catch {
-        return origJson(body);
-      }
-    }) as typeof res.json;
+  // Ensure API responses are never buffered or double-compressed by reverse proxies
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-Accel-Buffering', 'no');
     next();
   });
 
@@ -255,90 +264,12 @@ Rules:
     }
   });
 
-  app.post('/api/telegram/send', async (req, res) => {
-    try {
-      const botToken = String(req.body?.botToken || '').trim();
-      const chatId = String(req.body?.chatId || '').trim();
-      const message = String(req.body?.message || '');
-      const replyMarkup =
-        req.body?.reply_markup && typeof req.body.reply_markup === 'object'
-          ? req.body.reply_markup
-          : undefined;
-      const rawReplyToId = Number(req.body?.reply_to_message_id);
-      const replyToMessageId =
-        Number.isInteger(rawReplyToId) && rawReplyToId > 0 ? rawReplyToId : undefined;
-      const disablePreview = req.body?.disable_web_page_preview !== false;
-
-      if (!botToken || !chatId || !message) {
-        return res.status(400).json({ success: false, error: 'Missing botToken, chatId, or message' });
-      }
-      const postTelegram = async (textPayload: string) => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-        try {
-          const tgBody: Record<string, unknown> = {
-            chat_id: chatId,
-            text: textPayload,
-            parse_mode: 'HTML',
-            disable_web_page_preview: disablePreview,
-          };
-          if (replyMarkup) tgBody.reply_markup = replyMarkup;
-          if (replyToMessageId) {
-            tgBody.reply_to_message_id = replyToMessageId;
-            tgBody.allow_sending_without_reply = true;
-          }
-          const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(tgBody),
-            signal: controller.signal,
-          });
-          clearTimeout(timer);
-          const rawText = await tgRes.text();
-          try {
-            return { status: tgRes.status, data: JSON.parse(rawText) };
-          } catch {
-            return { status: tgRes.status, data: null };
-          }
-        } catch (err) {
-          clearTimeout(timer);
-          throw err;
-        }
-      };
-
-      let result = await postTelegram(message);
-      if (
-        result.data &&
-        !result.data.ok &&
-        typeof result.data.description === 'string' &&
-        /can't parse entities/i.test(result.data.description)
-      ) {
-        const wireSafe = message.replace(/&(?!amp;|lt;|gt;|quot;|#\d+;)/g, '&amp;');
-        result = await postTelegram(wireSafe);
-      }
-
-      if (!result.data) {
-        return res.status(200).json({
-          success: false,
-          error: `Unexpected Telegram response (HTTP ${result.status})`,
-        });
-      }
-      if (!result.data.ok) {
-        return res.status(200).json({
-          success: false,
-          error: result.data.description || `Telegram API error (HTTP ${result.status})`,
-          data: result.data,
-        });
-      }
-      res.json({ success: true, messageId: result.data.result?.message_id, data: result.data });
-    } catch (err: any) {
-      res.status(200).json({
-        success: false,
-        error: err?.name === 'AbortError'
-          ? 'Telegram Bot API request timed out (10s)'
-          : (err?.message || 'Failed to reach Telegram Bot API from server'),
-      });
-    }
+  app.post('/api/telegram/send', async (_req, res) => {
+    return res.status(410).json({
+      success: false,
+      error:
+        'Express/frontend signal Telegram dispatch is disabled. Telegram notifications and telegram_status are handled solely by backend Edge Function (swift-function).',
+    });
   });
 
   app.post('/api/telegram/test', async (req, res) => {
@@ -384,7 +315,7 @@ Rules:
         `🟢 Bot : <code>@${botUsername}</code>\n` +
         `📡 Engine : <b>Ultra-Fast Real-Time Tick Stream</b>\n` +
         `🕒 Time : <code>${new Date().toUTCString()}</code>\n` +
-        `✅ Instant auto-forwarding is active.`;
+        `✅ Connection verified (signal alerts managed solely by swift-function).`;
 
       const sendCtrl = new AbortController();
       const sendTimer = setTimeout(() => sendCtrl.abort(), 8000);
@@ -1287,15 +1218,20 @@ Rules:
     }
     const rawInterval = String(req.query.interval || '15m');
     const source = String(req.query.source || 'AUTO').toUpperCase();
-    const limit = Math.min(1000, Math.max(20, Number(req.query.limit) || 600));
+    const limit = Math.min(1000, Math.max(10, Number(req.query.limit) || 600));
+    const startTimeNum = Number(req.query.startTime);
+    const endTimeNum = Number(req.query.endTime);
+    const hasStartTime = Number.isFinite(startTimeNum) && startTimeNum > 0;
+    const hasEndTime = Number.isFinite(endTimeNum) && endTimeNum > 0;
 
-    const binanceMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1h', '2h': '2h', '4h': '4h', '1d': '1d' };
-    const bybitMap: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D' };
-    const okxMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D' };
-    const bitgetMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D' };
+    const binanceMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1h', '2h': '2h', '4h': '4h', '1d': '1d', '1w': '1w' };
+    const bybitMap: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '1d': 'D', '1w': 'W' };
+    const okxMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D', '1w': '1W' };
+    const bitgetMap: Record<string, string> = { '1m': '1m', '3m': '3m', '5m': '5m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '4h': '4H', '1d': '1D', '1w': '1W' };
 
     const tf = binanceMap[rawInterval] ? rawInterval : '15m';
-    const cacheKey = `${symbol}_${tf}_${source}_${limit}`;
+    const minBarsRequired = tf === '1w' || hasStartTime || hasEndTime ? 4 : 20;
+    const cacheKey = `${symbol}_${tf}_${source}_${limit}_${hasStartTime ? Math.floor(startTimeNum) : 0}_${hasEndTime ? Math.floor(endTimeNum) : 0}`;
     const nowMs = Date.now();
     const cached = klinesCache.get(cacheKey);
     if (cached && cached.expiresAt > nowMs) {
@@ -1305,15 +1241,18 @@ Rules:
     const baseCoin = symbol.replace(/USDT$/, '').replace(/^1000/, '');
     const okxInstId = `${baseCoin}-USDT-SWAP`;
 
-    const normalizeCandles = (rows: { time: number; open: number; high: number; low: number; close: number; volume: number }[]) =>
+    const normalizeCandles = (rows: { time: number; open: number; high: number; low: number; close: number; volume: number; takerBuyVolume?: number }[]) =>
       rows
         .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close) && c.close > 0 && Number.isFinite(c.open) && Number.isFinite(c.high) && Number.isFinite(c.low))
         .sort((a, b) => a.time - b.time);
 
     const fetchBinance = async () => {
+      const rangeQs =
+        `${hasStartTime ? `&startTime=${Math.floor(startTimeNum)}` : ''}` +
+        `${hasEndTime ? `&endTime=${Math.floor(endTimeNum)}` : ''}`;
       for (const base of [
-        `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${binanceMap[tf]}&limit=${limit}`,
-        `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${binanceMap[tf]}&limit=${limit}`,
+        `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${binanceMap[tf]}&limit=${limit}${rangeQs}`,
+        `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${binanceMap[tf]}&limit=${limit}${rangeQs}`,
       ]) {
         try {
           const ctrl = new AbortController();
@@ -1322,18 +1261,22 @@ Rules:
           clearTimeout(t);
           if (!r.ok) continue;
           const d = await r.json();
-          if (Array.isArray(d) && d.length >= 20) {
+          if (Array.isArray(d) && d.length >= minBarsRequired) {
             const candles = normalizeCandles(
-              d.map((k: any) => ({
-                time: Number(k[0]),
-                open: parseFloat(k[1]),
-                high: parseFloat(k[2]),
-                low: parseFloat(k[3]),
-                close: parseFloat(k[4]),
-                volume: parseFloat(k[5]),
-              }))
+              d.map((k: any) => {
+                const tb = parseFloat(k[9]);
+                return {
+                  time: Number(k[0]),
+                  open: parseFloat(k[1]),
+                  high: parseFloat(k[2]),
+                  low: parseFloat(k[3]),
+                  close: parseFloat(k[4]),
+                  volume: parseFloat(k[5]),
+                  ...(Number.isFinite(tb) && tb >= 0 ? { takerBuyVolume: tb } : {}),
+                };
+              })
             );
-            if (candles.length >= 20) {
+            if (candles.length >= minBarsRequired) {
               return { source: 'BINANCE', candles };
             }
           }
@@ -1346,17 +1289,20 @@ Rules:
 
     const fetchBybit = async () => {
       try {
+        const rangeQs =
+          `${hasStartTime ? `&start=${Math.floor(startTimeNum)}` : ''}` +
+          `${hasEndTime ? `&end=${Math.floor(endTimeNum)}` : ''}`;
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 4500);
         const r = await fetch(
-          `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitMap[tf]}&limit=${limit}`,
+          `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitMap[tf]}&limit=${limit}${rangeQs}`,
           { signal: ctrl.signal }
         );
         clearTimeout(t);
         if (!r.ok) return null;
         const d: any = await r.json();
         const list = d?.result?.list;
-        if (Array.isArray(list) && list.length >= 20) {
+        if (Array.isArray(list) && list.length >= minBarsRequired) {
           const candles = normalizeCandles(
             list.map((k: any) => ({
               time: Number(k[0]),
@@ -1367,7 +1313,7 @@ Rules:
               volume: parseFloat(k[5]),
             }))
           );
-          if (candles.length >= 20) {
+          if (candles.length >= minBarsRequired) {
             return { source: 'BYBIT', candles };
           }
         }
@@ -1379,17 +1325,18 @@ Rules:
 
     const fetchOkx = async () => {
       try {
+        const afterQs = hasEndTime ? `&after=${Math.floor(endTimeNum)}` : '';
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 4500);
         const r = await fetch(
-          `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${okxMap[tf]}&limit=${Math.min(300, limit)}`,
+          `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxInstId)}&bar=${okxMap[tf]}&limit=${Math.min(300, limit)}${afterQs}`,
           { signal: ctrl.signal }
         );
         clearTimeout(t);
         if (!r.ok) return null;
         const d: any = await r.json();
         const list = d?.data;
-        if (Array.isArray(list) && list.length >= 20) {
+        if (Array.isArray(list) && list.length >= minBarsRequired) {
           const okxScale = /^1000[A-Z]/.test(symbol) ? 1000 : 1;
           const candles = normalizeCandles(
             list.map((k: any) => ({
@@ -1401,7 +1348,7 @@ Rules:
               volume: parseFloat(k[5]),
             }))
           );
-          if (candles.length >= 20) {
+          if (candles.length >= minBarsRequired) {
             return { source: 'OKX', candles };
           }
         }
@@ -1413,18 +1360,19 @@ Rules:
 
     const fetchBitget = async () => {
       try {
+        const endQs = hasEndTime ? `&endTime=${Math.floor(endTimeNum)}` : '';
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 4500);
         const bitgetLimit = Math.min(200, limit);
         const r = await fetch(
-          `https://api.bitget.com/api/v2/mix/market/candles?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES&granularity=${bitgetMap[tf]}&limit=${bitgetLimit}`,
+          `https://api.bitget.com/api/v2/mix/market/candles?symbol=${encodeURIComponent(symbol)}&productType=USDT-FUTURES&granularity=${bitgetMap[tf]}&limit=${bitgetLimit}${endQs}`,
           { signal: ctrl.signal }
         );
         clearTimeout(t);
         if (!r.ok) return null;
         const d: any = await r.json();
         const list = d?.data;
-        if (Array.isArray(list) && list.length >= 20) {
+        if (Array.isArray(list) && list.length >= minBarsRequired) {
           const candles = normalizeCandles(
             list.map((k: any) => ({
               time: Number(k[0]),
@@ -1435,7 +1383,7 @@ Rules:
               volume: parseFloat(k[5]),
             }))
           );
-          if (candles.length >= 20) {
+          if (candles.length >= minBarsRequired) {
             return { source: 'BITGET', candles };
           }
         }
@@ -1450,6 +1398,8 @@ Rules:
         ? [fetchBinance, fetchBybit, fetchOkx, fetchBitget]
         : source === 'BITGET'
         ? [fetchBitget, fetchBybit, fetchOkx, fetchBinance]
+        : hasStartTime || hasEndTime
+        ? [fetchBinance, fetchBybit, fetchOkx, fetchBitget]
         : [fetchBybit, fetchBinance, fetchOkx, fetchBitget];
 
     for (const fn of order) {
@@ -2249,6 +2199,117 @@ Rules:
     }
   });
 
+  // Unified Pro Suite Intelligence Endpoint (Bookmap + CoinGlass Pro + DeltaRiver GOSHA)
+  // Fetches authentic live public feeds across Binance Futures/Spot, Bybit V5, OKX V5, Hyperliquid DEX, and Deribit Options.
+  const proSuiteLiveEngine = new ProSuiteLiveEngine();
+  proSuiteLiveEngine.start();
+
+  // Live Real-Time Tri-Platform Orderflow Signals (NO shadow mode)
+  app.get('/api/market/pro-suite/live-signals', (_req, res) => {
+    res.json(proSuiteLiveEngine.getLiveSignalsSummary());
+  });
+
+  app.post('/api/market/pro-suite/generate-signal', async (req, res) => {
+    const rawSym = String(req.body?.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(rawSym) || !isAllowedCryptoSymbol(rawSym)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+    const interval = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'].includes(String(req.body?.interval || '15m').toLowerCase())
+      ? String(req.body?.interval || '15m').toLowerCase()
+      : '15m';
+    try {
+      const payload = await proSuiteLiveEngine.fetchProSuitePayload(rawSym, interval, true);
+      const analysis = runFullProSuiteAnalysis(payload);
+      const created = proSuiteLiveEngine.recordLiveSignalFromAnalysis(analysis, 58, false);
+      res.json({
+        created,
+        signal: analysis.signal,
+        summary: proSuiteLiveEngine.getLiveSignalsSummary(),
+      });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed to generate live orderflow signal' });
+    }
+  });
+
+  // Real-Time All-Pair Screener Matrix (Bookmap Multiview + CoinGlass Screener)
+  app.get('/api/market/pro-suite-screener', async (req, res) => {
+    const refresh = String(req.query.refresh || '') === '1';
+    if (refresh || proSuiteLiveEngine.getScreenerRows().length === 0) {
+      await proSuiteLiveEngine.runScreenerAndSignalCycle(
+        ['1m', '5m', '15m', '30m', '1h', '4h', '1d'].includes(String(req.query.interval || '15m').toLowerCase())
+          ? String(req.query.interval || '15m').toLowerCase()
+          : '15m',
+        refresh
+      );
+    }
+    res.json({
+      updatedAt: Date.now(),
+      health: proSuiteLiveEngine.getStreamHealth(),
+      rows: proSuiteLiveEngine.getScreenerRows(),
+    });
+  });
+
+  // 100% Real-Time 2-Second SSE Stream for Bookmap / CoinGlass / DeltaRiver Pro Suite
+  app.get('/api/market/pro-suite/stream/:symbol', async (req, res) => {
+    const symbol = String(req.params.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+    const tfRaw = String(req.query.interval || '15m').toLowerCase();
+    const interval = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'].includes(tfRaw) ? tfRaw : '15m';
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    let closed = false;
+    req.on('close', () => {
+      closed = true;
+    });
+
+    const pushTick = async () => {
+      if (closed) return;
+      try {
+        const payload = await proSuiteLiveEngine.fetchProSuitePayload(symbol, interval, false);
+        if (closed) return;
+        res.write(`data: ${JSON.stringify({ payload, liveSignals: proSuiteLiveEngine.getLiveSignalsSummary() })}\n\n`);
+      } catch {
+        // skip transient tick error
+      }
+    };
+
+    await pushTick();
+    const timer = setInterval(() => {
+      void pushTick();
+    }, 2_500);
+    req.on('close', () => {
+      clearInterval(timer);
+    });
+  });
+
+  app.get('/api/market/pro-suite/:symbol', async (req, res) => {
+    const symbol = String(req.params.symbol || 'BTCUSDT').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{4,18}$/.test(symbol) || !isAllowedCryptoSymbol(symbol)) {
+      return res.status(400).json({ error: 'Invalid or non-crypto symbol' });
+    }
+    const tfRaw = String(req.query.interval || '15m').toLowerCase();
+    const interval = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'].includes(tfRaw) ? tfRaw : '15m';
+    try {
+      const payload = await proSuiteLiveEngine.fetchProSuitePayload(symbol, interval, false);
+      res.json(payload);
+    } catch (err: any) {
+      res.status(502).json({
+        symbol,
+        interval,
+        fetchedAt: Date.now(),
+        sourcesOnline: [],
+        error: err?.message || 'Pro suite data fetch error',
+      });
+    }
+  });
+
+
   // Keyless Free News, Macro Calendar & Market Sentiment Proxy (/api/news/sentinel)
   // Aggregates 5 allowlisted free public endpoints with server-side caching & CORS-safe delivery:
   // 1. ForexFactory USD High-Impact Economic Calendar (https://nfs.faireconomy.media/ff_calendar_thisweek.json)
@@ -2538,57 +2599,8 @@ Rules:
     lastTelegramApiError: undefined as string | undefined,
   };
 
-  // Background 24/7 Telegram Queue Dispatcher Loop (started after Express binds PORT)
-  const startTelegramQueueLoop = () => setInterval(async () => {
-    try {
-      for (const item of telegramQueue) {
-        if (item.status === 'PENDING') {
-          try {
-            const botToken = process.env.TELEGRAM_BOT_TOKEN;
-            const chatId = process.env.TELEGRAM_CHAT_ID;
-            if (botToken && chatId) {
-              const ctrl = new AbortController();
-              const timer = setTimeout(() => ctrl.abort(), 10000);
-              const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ chat_id: chatId, text: item.message, parse_mode: 'HTML' }),
-                signal: ctrl.signal,
-              }).finally(() => clearTimeout(timer));
-              const data = await tgRes.json();
-              if (data.ok) {
-                item.status = 'SENT';
-                deliveryMonitor.successfullyDelivered += 1;
-                deliveryMonitor.lastSuccessfulBroadcast = Date.now();
-              } else {
-                item.retryCount += 1;
-                deliveryMonitor.lastTelegramApiError = data?.description || 'Telegram API rejected message';
-                if (item.retryCount >= 3) {
-                  item.status = 'FAILED';
-                  deliveryMonitor.failedMessages += 1;
-                }
-              }
-            } else {
-              item.status = 'FAILED';
-              item.error = 'TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured on server';
-              deliveryMonitor.failedMessages += 1;
-            }
-          } catch (err: any) {
-            item.retryCount += 1;
-            item.error = err.message;
-            deliveryMonitor.lastTelegramApiError = err.message;
-            if (item.retryCount >= 3) {
-              item.status = 'FAILED';
-              deliveryMonitor.failedMessages += 1;
-            }
-          }
-        }
-      }
-      deliveryMonitor.pendingMessages = telegramQueue.filter((q) => q.status === 'PENDING').length;
-    } catch (e) {
-      console.error('Background Telegram queue worker error:', e);
-    }
-  }, 30000);
+  // Background Telegram queue dispatcher permanently disabled on Express (handled solely by swift-function).
+  const startTelegramQueueLoop = (): NodeJS.Timeout | null => null;
 
   const getLiveWorkerStats = () => {
     const pendingCount = telegramQueue.filter((q) => q.status === 'PENDING').length;
@@ -2643,9 +2655,9 @@ Rules:
   // Single persistent source of truth endpoint querying `public.signals_history` via `@supabase/supabase-js`.
   // Credentials stay strictly server-side (`process.env.SUPABASE_URL`, `process.env.SUPABASE_SERVICE_ROLE_KEY`).
   // Uses SWR caching + in-flight coalescing + 8.5s bounded query timeout so the endpoint never stalls past browser limits.
-  const SIGNALS_FRESH_MS = 8_000;
-  const SIGNALS_STALE_MS = 180_000;
-  const SIGNALS_QUERY_TIMEOUT_MS = 8_500;
+  const SIGNALS_FRESH_MS = 15_000;
+  const SIGNALS_STALE_MS = 300_000;
+  const SIGNALS_QUERY_TIMEOUT_MS = 7_500;
   const signalsCache = new Map<
     string,
     { cachedAt: number; payload: { configured: true; ok: true; signals: Record<string, unknown>[]; todaySummary: Record<string, unknown>; timestamp: number } }
@@ -2657,10 +2669,20 @@ Rules:
 
   let summaryCache: { cachedAt: number; payload: Record<string, unknown> } | null = null;
   let summaryInFlight: Promise<Record<string, unknown>> | null = null;
+  let tradesPortfolioTodayCache: { cachedAt: number; payload: Record<string, unknown> } | null = null;
+  let tradesPortfolioTodayInFlight: Promise<Record<string, unknown>> | null = null;
 
   function invalidateSignalsCaches(): void {
-    signalsCache.clear();
-    summaryCache = null;
+    // Mark entries stale instead of deleting them so SWR continues serving fast responses while refreshing in the background.
+    for (const entry of signalsCache.values()) {
+      entry.cachedAt = 0;
+    }
+    if (summaryCache) {
+      summaryCache.cachedAt = 0;
+    }
+    if (tradesPortfolioTodayCache) {
+      tradesPortfolioTodayCache.cachedAt = 0;
+    }
   }
 
   async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -2676,6 +2698,270 @@ Rules:
       if (timer) clearTimeout(timer);
     }
   }
+
+  app.get('/api/trades-portfolio/today-summary', async (_req, res) => {
+    const now = Date.now();
+    if (tradesPortfolioTodayCache && now - tradesPortfolioTodayCache.cachedAt < SIGNALS_FRESH_MS) {
+      return res.status(200).json(tradesPortfolioTodayCache.payload);
+    }
+    try {
+      if (!tradesPortfolioTodayInFlight) {
+        tradesPortfolioTodayInFlight = raceWithTimeout(
+          fetchTodayTradesPortfolioSummary(now),
+          SIGNALS_QUERY_TIMEOUT_MS,
+          'Supabase trades_portfolio today summary'
+        )
+          .then((result) => {
+            const payload = {
+              configured: result.configured,
+              ok: result.ok,
+              schemaMissing: Boolean(result.schemaMissing),
+              source: 'trades_portfolio',
+              dateKey: result.summary.dateKey,
+              totalCoins: result.summary.totalCoinsToday,
+              totalCoinsToday: result.summary.totalCoinsToday,
+              gainers10Count: result.summary.gainers10Count,
+              lossCount: result.summary.lossCount,
+              pendingCount: result.summary.pendingCount,
+              beCount: result.summary.beCount,
+              updatedAtMs: result.summary.updatedAtMs,
+              ...(result.error ? { error: result.error } : {}),
+            };
+            if (result.ok) {
+              tradesPortfolioTodayCache = { cachedAt: Date.now(), payload };
+            }
+            return payload;
+          })
+          .finally(() => {
+            tradesPortfolioTodayInFlight = null;
+          });
+      }
+      const payload = await tradesPortfolioTodayInFlight;
+      return res.status(payload.ok ? 200 : payload.configured ? 502 : 200).json(payload);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (tradesPortfolioTodayCache && Date.now() - tradesPortfolioTodayCache.cachedAt < SIGNALS_STALE_MS) {
+        return res.status(200).json({ ...tradesPortfolioTodayCache.payload, stale: true });
+      }
+      return res.status(502).json({
+        configured: isServerSupabaseConfigured(),
+        ok: false,
+        source: 'trades_portfolio',
+        error: msg,
+      });
+    }
+  });
+
+  // =========================================================================
+  // Multi-Exchange Auto-Trading Manager API (Futures-only, zero raw secrets)
+  // =========================================================================
+
+  app.get('/api/auto-trading/configs', async (_req, res) => {
+    try {
+      const bundle = await fetchExchangeConfigsMasked();
+      const connectedCount = bundle.configs.filter((c) => c.connectionStatus === 'CONNECTED').length;
+      const testnetActiveCount = bundle.configs.filter((c) => c.isEnabled && c.mode === 'TESTNET').length;
+      const liveActiveCount = bundle.configs.filter((c) => c.isEnabled && c.mode === 'LIVE').length;
+      const totalPositionSizeUsdt = Number(
+        bundle.configs
+          .filter((c) => c.isEnabled)
+          .reduce((acc, c) => acc + c.positionSizeUsdt, 0)
+          .toFixed(2)
+      );
+      return res.status(bundle.ok || !bundle.configured ? 200 : 502).json({
+        configured: bundle.configured,
+        ok: bundle.ok,
+        schemaMissing: bundle.schemaMissing,
+        masterEnabled: bundle.masterEnabled,
+        signalLockActive: true,
+        summary: {
+          connectedCount,
+          testnetActiveCount,
+          liveActiveCount,
+          totalPositionSizeUsdt,
+        },
+        configs: bundle.configs,
+        ...(bundle.warning ? { warning: bundle.warning } : {}),
+        ...(bundle.error ? { error: bundle.error } : {}),
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load exchange configs.',
+      });
+    }
+  });
+
+  app.put('/api/auto-trading/master', async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      if (typeof body.enabled !== 'boolean') {
+        return res.status(400).json({ ok: false, error: 'enabled (boolean) is required.' });
+      }
+      const result = await setGlobalAutoTradingMasterSwitch(body.enabled);
+      return res.status(result.ok ? 200 : result.schemaMissing ? 409 : 502).json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update master kill switch.',
+      });
+    }
+  });
+
+  app.put('/api/auto-trading/configs/:exchange', async (req, res) => {
+    try {
+      const exchangeParam = String(req.params.exchange || '').toLowerCase();
+      if (!isSupportedExchangeId(exchangeParam)) {
+        return res.status(400).json({ ok: false, error: 'Unsupported exchange identifier.' });
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const isEnabled = typeof body.isEnabled === 'boolean' ? body.isEnabled : undefined;
+      const mode = body.mode !== undefined ? normalizeExchangeMode(body.mode) : undefined;
+      const apiKey = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : undefined;
+      const apiSecret = typeof body.apiSecret === 'string' && body.apiSecret.trim() ? body.apiSecret.trim() : undefined;
+      const passphrase =
+        typeof body.passphrase === 'string' && body.passphrase.trim() ? body.passphrase.trim() : undefined;
+      const positionSizeUsdt =
+        body.positionSizeUsdt !== undefined ? clampPositionSizeUsdt(body.positionSizeUsdt) : undefined;
+      const maxLeverage =
+        body.maxLeverage !== undefined ? clampExchangeLeverage(body.maxLeverage) : undefined;
+      const clearCredentials = body.clearCredentials === true;
+
+      const result = await upsertExchangeConfigInSupabase({
+        exchange: exchangeParam,
+        isEnabled,
+        mode,
+        apiKey,
+        apiSecret,
+        passphrase,
+        positionSizeUsdt,
+        maxLeverage,
+        clearCredentials,
+      });
+
+      return res.status(result.ok ? 200 : result.schemaMissing ? 409 : 502).json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to save exchange config.',
+      });
+    }
+  });
+
+  app.post('/api/auto-trading/configs/:exchange/test', async (req, res) => {
+    try {
+      const exchangeParam = String(req.params.exchange || '').toLowerCase();
+      if (!isSupportedExchangeId(exchangeParam)) {
+        return res.status(400).json({ ok: false, error: 'Unsupported exchange identifier.' });
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const saved = await getExchangeRuntimeConfigFromSupabase(exchangeParam);
+      const mode = body.mode !== undefined ? normalizeExchangeMode(body.mode) : saved?.mode || 'TESTNET';
+
+      const formApiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const formApiSecret = typeof body.apiSecret === 'string' ? body.apiSecret.trim() : '';
+      const formPassphrase = typeof body.passphrase === 'string' ? body.passphrase.trim() : '';
+
+      const apiKey = formApiKey || saved?.credentials?.apiKey || '';
+      const apiSecret = formApiSecret || saved?.credentials?.apiSecret || '';
+      const passphrase = formPassphrase || saved?.credentials?.passphrase || undefined;
+
+      const meta = EXCHANGE_REGISTRY[exchangeParam];
+      if (!apiKey || !apiSecret) {
+        return res.status(400).json({
+          ok: false,
+          exchange: exchangeParam,
+          mode,
+          status: 'ERROR',
+          balanceUsdt: null,
+          message: `Enter API Key and API Secret for ${meta.label} before testing.`,
+          error: `Missing API credentials for ${meta.label}.`,
+        });
+      }
+      if (meta.requiresPassphrase && !passphrase) {
+        return res.status(400).json({
+          ok: false,
+          exchange: exchangeParam,
+          mode,
+          status: 'ERROR',
+          balanceUsdt: null,
+          message: `${meta.label} requires a Passphrase.`,
+          error: `Missing passphrase for ${meta.label}.`,
+        });
+      }
+
+      const probe = await testFuturesConnection(exchangeParam, mode, {
+        apiKey,
+        apiSecret,
+        passphrase,
+      });
+
+      await updateExchangeConnectionTestResult({
+        exchange: exchangeParam,
+        status: probe.status,
+        balanceUsdt: probe.balanceUsdt,
+        error: probe.ok ? null : probe.error || probe.message,
+      }).catch(() => {});
+
+      return res.status(probe.ok ? 200 : 200).json(probe);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        status: 'ERROR',
+        balanceUsdt: null,
+        message: err instanceof Error ? err.message : 'Exchange connection test failed.',
+      });
+    }
+  });
+
+  app.post('/api/auto-trading/execute', async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const exchangeParam = String(body.exchange || '').toLowerCase();
+      if (!isSupportedExchangeId(exchangeParam)) {
+        return res.status(400).json({ executed: false, error: 'Unsupported exchange identifier.' });
+      }
+      const signalId = String(body.signalId || '').trim();
+      const symbol = String(body.symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const direction = String(body.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+      const entryPrice = Number(body.entryPrice);
+      const leverage = body.leverage !== undefined ? Number(body.leverage) : undefined;
+
+      if (!signalId || !symbol || !Number.isFinite(entryPrice) || entryPrice <= 0) {
+        return res.status(400).json({
+          executed: false,
+          error: 'signalId, symbol, and positive entryPrice are required.',
+        });
+      }
+
+      const outcome = await executeSafeFuturesSignalOrder(
+        { signalId, symbol, direction, entryPrice, leverage, exchange: exchangeParam },
+        {
+          isMasterEnabled: isGlobalAutoTradingMasterEnabled,
+          getExchangeRuntimeConfig: getExchangeRuntimeConfigFromSupabase,
+          acquireClaim: async (claimInput) => {
+            const supabase = getServerSupabaseClient();
+            if (!supabase) return { acquired: false, reason: 'SUPABASE_UNAVAILABLE' };
+            return acquireSupabaseClaim({
+              supabase,
+              signalId: claimInput.signalId,
+              symbol: claimInput.symbol,
+              direction: claimInput.direction,
+              ownerSource: claimInput.ownerSource,
+            });
+          },
+          hasOpenPositionForSymbol: hasOpenTradeForSymbolInPortfolio,
+        }
+      );
+
+      return res.status(outcome.executed ? 200 : 409).json(outcome);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        executed: false,
+        error: err instanceof Error ? err.message : 'Auto-trading execution failed.',
+      });
+    }
+  });
 
   app.post('/api/signals/auto-close', async (req, res) => {
     try {
@@ -2720,7 +3006,219 @@ Rules:
     }
   });
 
+  const fetchSignalsPayload = async (limit: number, todayOnly: boolean) => {
+    const supabase = getServerSupabaseClient();
+    if (!supabase) return null;
+    const fetchStartMs = Date.now();
+    const { dateKey, dayStartMs, dayEndMs } = getBstDayBoundsServer(fetchStartMs);
+    const [allowedAcsbCols, allowedHistoryCols] = await Promise.all([
+      getAllowedTableColumns(supabase, 'acsb_signals'),
+      getAllowedSignalsHistoryColumns(supabase),
+    ]);
+    const buildSelect = (cols: Set<string> | null) =>
+      cols && cols.size > 0
+        ? Array.from(cols)
+            .filter((c) => c !== 'indicators_snapshot')
+            .join(',') || '*'
+        : '*';
+
+    let acsbQuery = supabase
+      .from('acsb_signals')
+      .select(buildSelect(allowedAcsbCols))
+      .order('created_at_ms', { ascending: false })
+      .limit(limit);
+    let historyQuery = supabase
+      .from('signals_history')
+      .select(buildSelect(allowedHistoryCols))
+      .order('created_at_ms', { ascending: false })
+      .limit(limit);
+    if (todayOnly) {
+      acsbQuery = acsbQuery.gte('created_at_ms', dayStartMs).lt('created_at_ms', dayEndMs);
+      historyQuery = historyQuery.gte('created_at_ms', dayStartMs).lt('created_at_ms', dayEndMs);
+    }
+
+    let portfolioQuery = supabase
+      .from('trades_portfolio')
+      .select('*')
+      .order('created_at_ms', { ascending: false })
+      .limit(Math.max(limit, 5000));
+    if (todayOnly) {
+      portfolioQuery = portfolioQuery.or(`date_key.eq.${dateKey},created_at_ms.gte.${dayStartMs}`);
+    }
+
+    const [acsbResult, historyResult, portfolioResult] = await Promise.all([
+      raceWithTimeout(
+        Promise.resolve(acsbQuery),
+        SIGNALS_QUERY_TIMEOUT_MS,
+        'Supabase acsb_signals query'
+      ).catch((err) => ({ data: null, error: { message: err instanceof Error ? err.message : 'acsb_signals query failed' } })),
+      raceWithTimeout(
+        Promise.resolve(historyQuery),
+        SIGNALS_QUERY_TIMEOUT_MS,
+        'Supabase signals_history query'
+      ).catch((err) => ({ data: null, error: { message: err instanceof Error ? err.message : 'signals_history query failed' } })),
+      raceWithTimeout(
+        Promise.resolve(portfolioQuery),
+        SIGNALS_QUERY_TIMEOUT_MS,
+        'Supabase trades_portfolio overlay query'
+      ).catch(() => ({ data: null, error: { message: 'trades_portfolio overlay skipped' } })),
+    ]);
+
+    const acsbErr = acsbResult.error;
+    const historyErr = historyResult.error;
+    if (acsbErr && historyErr) {
+      throw new Error(`Supabase query failed: ${acsbErr.message || historyErr.message}`);
+    }
+
+    const portfolioRows =
+      !portfolioResult.error && Array.isArray(portfolioResult.data)
+        ? (portfolioResult.data as Record<string, unknown>[])
+        : [];
+    const portfolioBySignalId = indexTradesPortfolioRowsBySignalId(portfolioRows);
+
+    // Merge signals_history + acsb_signals by id (acsb_signals is primary when present)
+    const rawMergedById = new Map<string, Record<string, unknown>>();
+    for (const row of (!historyErr && Array.isArray(historyResult.data) ? historyResult.data : []) as unknown as Record<string, unknown>[]) {
+      const sid = String(row.id || row.signal_id || '').trim();
+      if (sid) rawMergedById.set(sid, row);
+    }
+    for (const row of (!acsbErr && Array.isArray(acsbResult.data) ? acsbResult.data : []) as unknown as Record<string, unknown>[]) {
+      const sid = String(row.id || row.signal_id || '').trim();
+      if (sid) {
+        const prev = rawMergedById.get(sid);
+        if (!prev) {
+          rawMergedById.set(sid, row);
+        } else {
+          const prevUpdated = prev.updated_at ? Date.parse(String(prev.updated_at)) || 0 : 0;
+          const nextUpdated = row.updated_at ? Date.parse(String(row.updated_at)) || 0 : 0;
+          rawMergedById.set(sid, nextUpdated >= prevUpdated ? { ...prev, ...row } : { ...row, ...prev });
+        }
+      }
+    }
+
+    const seenIds = new Set<string>();
+    const signals: Record<string, unknown>[] = [];
+    for (const row of rawMergedById.values()) {
+      const mapped = mapSignalRowToApiSignal(row);
+      if (!mapped) continue;
+      const sid = String(mapped.id || '').trim();
+      if (!sid) continue;
+      seenIds.add(sid);
+      const tradeRow = portfolioBySignalId.get(sid);
+      signals.push(
+        tradeRow
+          ? overlayTradesPortfolioRowOntoSignal(mapped, tradeRow, { apiFormat: true })
+          : mapped
+      );
+    }
+    // Include any standalone rows that exist in trades_portfolio without a matching acsb_signals/signals_history row
+    for (const [sid, tradeRow] of portfolioBySignalId.entries()) {
+      if (seenIds.has(sid)) continue;
+      const standalone = mapStandalonePortfolioTradeToSignal(tradeRow, { apiFormat: true });
+      if (!standalone) continue;
+      if (todayOnly && standalone.dateKey !== dateKey) continue;
+      signals.push(standalone);
+    }
+    signals.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+
+    let totalCoins = 0;
+    let roi10Count = 0;
+    let lossCount = 0;
+    let beCount = 0;
+    let pendingCount = 0;
+    let activeSignalsCount = 0;
+    let tpHitCount = 0;
+    let slHitCount = 0;
+    let beHitCount = 0;
+    let cumulativeNetRoiPct = 0;
+
+    for (const sig of signals) {
+      const m = calculateTradeMetrics({
+        entryPrice: Number(sig.entryPrice) || 0,
+        currentPrice: Number(sig.livePriceAtSignal) > 0 ? Number(sig.livePriceAtSignal) : undefined,
+        direction: sig.direction,
+        leverage: Number(sig.recommendedLeverage) || DEFAULT_LEVERAGE,
+        feeRate: ROUND_TRIP_FEE_RATE,
+        closedPrice: typeof sig.closedPrice === 'number' && sig.closedPrice > 0 ? sig.closedPrice : undefined,
+        status: sig.status ?? sig.signalStatus,
+        closeReason: sig.closeReason,
+        slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+        roi10Hit: Boolean(sig.roi10Hit ?? sig.tp1Hit ?? sig.hit_10_pct_roi),
+        lockedNetRoiPct: typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : undefined,
+      });
+      const bucket = classifyTradeOutcomeBucket({
+        hit10PctRoi: sig.hit_10_pct_roi === true || m.status === 'WIN_10',
+        roi10Hit: Boolean(sig.roi10Hit ?? sig.tp1Hit),
+        slHitBefore10: sig.sl_hit_before_10 === true || m.status === 'LOSS_5',
+        status: sig.status ?? m.status,
+        closeReason: sig.closeReason ?? m.closeReason,
+        slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
+        finalRoiPct: typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : m.lockedNetRoiPct,
+        closedAtMs: typeof sig.closedAt === 'number' ? sig.closedAt : null,
+        isClosed: Boolean(sig.closedAt) || m.status !== 'PENDING',
+      });
+      if (bucket === 'WIN_10') {
+        tpHitCount += 1;
+        cumulativeNetRoiPct += typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : m.netRoiPct;
+      } else if (bucket === 'LOSS') {
+        slHitCount += 1;
+        cumulativeNetRoiPct += typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : m.netRoiPct;
+      } else if (bucket === 'BE_SL_HIT') {
+        beHitCount += 1;
+        cumulativeNetRoiPct += typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : m.netRoiPct;
+      } else {
+        activeSignalsCount += 1;
+      }
+      const created = Number(sig.createdAt) || 0;
+      const dk = typeof sig.dateKey === 'string' && sig.dateKey ? sig.dateKey : '';
+      const isToday = dk ? dk === dateKey : created >= dayStartMs && created < dayEndMs;
+      if (isToday) {
+        totalCoins += 1;
+        if (bucket === 'WIN_10') roi10Count += 1;
+        else if (bucket === 'LOSS') lossCount += 1;
+        else if (bucket === 'BE_SL_HIT') beCount += 1;
+        else pendingCount += 1;
+      }
+    }
+
+    const freshPayload = {
+      configured: true as const,
+      ok: true as const,
+      signals,
+      todaySummary: {
+        id: 'summary',
+        dateKey,
+        dayStartMs,
+        dayEndMs,
+        totalCoins,
+        gainers10Count: roi10Count,
+        lossCount,
+        beCount,
+        pendingCount,
+        totalSignalsAllTime: signals.length,
+        activeSignalsCount,
+        tpHitCount,
+        slHitCount,
+        beHitCount,
+        winRatePct: computeStrictWinRatePct(tpHitCount, slHitCount),
+        netRoiPct: Number(cumulativeNetRoiPct.toFixed(2)),
+        sharedFeed: true,
+        ownerId: 'supabase_signals_history',
+        updatedAtMs: fetchStartMs,
+        fromCache: false,
+      },
+      timestamp: fetchStartMs,
+    };
+    signalsCache.set(`${limit}:${todayOnly ? '1' : '0'}`, { cachedAt: Date.now(), payload: freshPayload });
+    return freshPayload;
+  };
+
+  const warmSignalsCacheFn = () => fetchSignalsPayload(1000, false);
+
   app.get('/api/signals', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+
     const supabase = getServerSupabaseClient();
     if (!supabase) {
       return res.status(200).json({
@@ -2743,7 +3241,13 @@ Rules:
     const cacheKey = `${limit}:${todayOnly ? '1' : '0'}`;
 
     const cached = signalsCache.get(cacheKey);
-    if (!forceRefresh && cached && nowMs - cached.cachedAt <= SIGNALS_FRESH_MS) {
+    const cacheAgeMs = cached ? nowMs - cached.cachedAt : Infinity;
+    const isFresh = Boolean(cached && cached.cachedAt > 0 && cacheAgeMs <= SIGNALS_FRESH_MS);
+    const isUsableStale = Boolean(
+      cached && (cached.cachedAt === 0 || cacheAgeMs <= SIGNALS_STALE_MS)
+    );
+
+    if (!forceRefresh && isFresh && cached) {
       return res.status(200).json({
         ...cached.payload,
         todaySummary: {
@@ -2754,124 +3258,41 @@ Rules:
       });
     }
 
-    const runFetch = async () => {
-      const fetchStartMs = Date.now();
-      const { dateKey, dayStartMs, dayEndMs } = getBstDayBoundsServer(fetchStartMs);
-
-      let query = supabase
-        .from('signals_history')
-        .select('*')
-        .order('created_at_ms', { ascending: false })
-        .limit(limit);
-      if (todayOnly) {
-        query = query.gte('created_at_ms', dayStartMs).lt('created_at_ms', dayEndMs);
-      }
-
-      const { data, error } = await raceWithTimeout(
-        Promise.resolve(query),
-        SIGNALS_QUERY_TIMEOUT_MS,
-        'Supabase signals_history query'
-      );
-      if (error) {
-        throw new Error(`Supabase query failed: ${error.message}`);
-      }
-
-      const signals = (data || [])
-        .map((row) => mapSignalRowToApiSignal(row as Record<string, unknown>))
-        .filter((s): s is Record<string, unknown> => s !== null);
-
-      let totalCoins = 0;
-      let roi10Count = 0;
-      let lossCount = 0;
-      let beCount = 0;
-      let pendingCount = 0;
-      let activeSignalsCount = 0;
-      let tpHitCount = 0;
-      let slHitCount = 0;
-      let beHitCount = 0;
-      let cumulativeNetRoiPct = 0;
-
-      for (const sig of signals) {
-        const m = calculateTradeMetrics({
-          entryPrice: Number(sig.entryPrice) || 0,
-          currentPrice: Number(sig.livePriceAtSignal) > 0 ? Number(sig.livePriceAtSignal) : undefined,
-          direction: sig.direction,
-          leverage: Number(sig.recommendedLeverage) || 10,
-          feeRate: ROUND_TRIP_FEE_RATE,
-          closedPrice: typeof sig.closedPrice === 'number' && sig.closedPrice > 0 ? sig.closedPrice : undefined,
-          status: sig.status ?? sig.signalStatus,
-          closeReason: sig.closeReason,
-          slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
-          roi10Hit: Boolean(sig.roi10Hit ?? sig.tp1Hit),
-          lockedNetRoiPct: typeof sig.finalRoiPct === 'number' ? sig.finalRoiPct : undefined,
-        });
-
-        if (m.status === 'WIN_10') {
-          tpHitCount += 1;
-          cumulativeNetRoiPct += m.netRoiPct;
-        } else if (m.status === 'LOSS_5') {
-          slHitCount += 1;
-          cumulativeNetRoiPct += m.netRoiPct;
-        } else if (m.status === 'BE_SL_HIT') {
-          beHitCount += 1;
-          cumulativeNetRoiPct += m.netRoiPct;
-        } else {
-          activeSignalsCount += 1;
-        }
-
-        const created = Number(sig.createdAt) || 0;
-        if (created >= dayStartMs && created < dayEndMs) {
-          totalCoins += 1;
-          if (m.status === 'WIN_10') roi10Count += 1;
-          else if (m.status === 'LOSS_5') lossCount += 1;
-          else if (m.status === 'BE_SL_HIT') beCount += 1;
-          else pendingCount += 1;
-        }
-      }
-
-      const winRatePct = computeStrictWinRatePct(tpHitCount, slHitCount);
-
-      const freshPayload = {
-        configured: true as const,
-        ok: true as const,
-        signals,
-        todaySummary: {
-          id: 'summary',
-          dateKey,
-          dayStartMs,
-          dayEndMs,
-          totalCoins,
-          gainers10Count: roi10Count,
-          lossCount,
-          beCount,
-          pendingCount,
-          totalSignalsAllTime: signals.length,
-          activeSignalsCount,
-          tpHitCount,
-          slHitCount,
-          beHitCount,
-          winRatePct,
-          netRoiPct: Number(cumulativeNetRoiPct.toFixed(2)),
-          sharedFeed: true,
-          ownerId: 'supabase_signals_history',
-          updatedAtMs: fetchStartMs,
-          fromCache: false,
-        },
-        timestamp: fetchStartMs,
-      };
-      signalsCache.set(cacheKey, { cachedAt: Date.now(), payload: freshPayload });
-      return freshPayload;
-    };
-
-    try {
+    const startOrGetInFlight = () => {
       let inFlight = signalsInFlight.get(cacheKey);
       if (!inFlight) {
-        inFlight = runFetch().finally(() => {
-          signalsInFlight.delete(cacheKey);
-        });
+        inFlight = fetchSignalsPayload(limit, todayOnly)
+          .then((resPayload) => {
+            if (!resPayload) throw new Error('Supabase client is not configured.');
+            return resPayload;
+          })
+          .finally(() => {
+            signalsInFlight.delete(cacheKey);
+          });
         signalsInFlight.set(cacheKey, inFlight);
       }
-      const payload = await inFlight;
+      return inFlight;
+    };
+
+    // True Stale-While-Revalidate: serve warm cached snapshot instantly while refreshing in background
+    if (!forceRefresh && isUsableStale && cached) {
+      startOrGetInFlight().catch((bgErr: unknown) => {
+        const bgMsg = bgErr instanceof Error ? bgErr.message : String(bgErr);
+        console.warn('[API /api/signals] Background SWR refresh failed:', bgMsg);
+      });
+      return res.status(200).json({
+        ...cached.payload,
+        todaySummary: {
+          ...cached.payload.todaySummary,
+          fromCache: true,
+        },
+        cached: true,
+        revalidating: true,
+      });
+    }
+
+    try {
+      const payload = await startOrGetInFlight();
       return res.status(200).json(payload);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch signals_history from Supabase.';
@@ -2885,6 +3306,23 @@ Rules:
           },
           staleCache: true,
           warning: msg,
+        });
+      }
+      // Fast fallback to live hydrated in-memory scanner signals so the UI never hangs or blanks on transient DB timeouts
+      const workerSignals = serverScanner.getSignals();
+      if (workerSignals.length > 0) {
+        const mappedFallback = workerSignals
+          .slice(0, limit)
+          .map((s) => mapSignalRowToApiSignal(s as unknown as Record<string, unknown>))
+          .filter((s): s is Record<string, unknown> => s !== null);
+        return res.status(200).json({
+          configured: true,
+          ok: true,
+          signals: mappedFallback,
+          todaySummary: null,
+          fallbackSource: 'worker_memory',
+          warning: msg,
+          timestamp: Date.now(),
         });
       }
       return res.status(502).json({
@@ -2935,24 +3373,46 @@ Rules:
               fallbackFromSignals: true,
             };
           }
-          const { data: rows, error: sigErr } = await raceWithTimeout(
-            Promise.resolve(
-              supabase
-                .from('signals_history')
-                .select('*')
-                .order('created_at_ms', { ascending: false })
-                .limit(1000)
-            ),
-            SIGNALS_QUERY_TIMEOUT_MS,
-            'Supabase signals_history summary fallback query'
-          );
-          if (sigErr) {
+          const [acsbSumRes, histSumRes] = await Promise.all([
+            raceWithTimeout(
+              Promise.resolve(
+                supabase
+                  .from('acsb_signals')
+                  .select('*')
+                  .order('created_at_ms', { ascending: false })
+                  .limit(1000)
+              ),
+              SIGNALS_QUERY_TIMEOUT_MS,
+              'Supabase acsb_signals summary fallback query'
+            ).catch(() => ({ data: null, error: { message: 'acsb_signals skipped' } })),
+            raceWithTimeout(
+              Promise.resolve(
+                supabase
+                  .from('signals_history')
+                  .select('*')
+                  .order('created_at_ms', { ascending: false })
+                  .limit(1000)
+              ),
+              SIGNALS_QUERY_TIMEOUT_MS,
+              'Supabase signals_history summary fallback query'
+            ).catch(() => ({ data: null, error: { message: 'signals_history skipped' } })),
+          ]);
+          if (acsbSumRes.error && histSumRes.error && isMissingSupabaseTableError(acsbSumRes.error)) {
             return { configured: true, ok: true, summary: null, fallbackFromSignals: true };
+          }
+          const sumMap = new Map<string, Record<string, unknown>>();
+          for (const r of (!histSumRes.error && Array.isArray(histSumRes.data) ? histSumRes.data : []) as Record<string, unknown>[]) {
+            const rid = String(r.id || r.signal_id || '').trim();
+            if (rid) sumMap.set(rid, r);
+          }
+          for (const r of (!acsbSumRes.error && Array.isArray(acsbSumRes.data) ? acsbSumRes.data : []) as Record<string, unknown>[]) {
+            const rid = String(r.id || r.signal_id || '').trim();
+            if (rid) sumMap.set(rid, r);
           }
           return {
             configured: true,
             ok: true,
-            summary: computeSummaryFromSignalRows((rows || []) as Record<string, unknown>[]),
+            summary: computeSummaryFromSignalRows(Array.from(sumMap.values())),
             fallbackFromSignals: true,
           };
         }
@@ -3076,19 +3536,20 @@ Rules:
     }
   });
 
-  // Register a client-discovered signal into the 24/7 server monitor so TP/SL stays tracked even when browser closes
-  app.post('/api/scanner/track-signal', (req, res) => {
-    const body = req.body;
-    if (!body || typeof body !== 'object') {
-      return res.status(400).json({ success: false, error: 'Invalid signal payload' });
-    }
-    const items = Array.isArray(body.signals) ? body.signals : [body];
-    const tracked: any[] = [];
-    for (const item of items.slice(0, 50)) {
-      const saved = serverScanner.trackSignal(item);
-      if (saved) tracked.push(saved);
-    }
-    res.json({ success: true, trackedCount: tracked.length, stats: getLiveWorkerStats() });
+  // Legacy external/client signal injection & CLOUD_SCANNER endpoints are permanently disabled (410 Gone).
+  // Only the server-side CLASSIC_SCANNER (serverScannerWorker.ts) is permitted to generate and persist signals.
+  app.post('/api/scanner/track-signal', (_req, res) => {
+    return res.status(410).json({
+      success: false,
+      error: 'Legacy client/cloud signal tracking is disabled. Only CLASSIC_SCANNER (serverScannerWorker) may generate signals.',
+    });
+  });
+
+  app.all(['/api/cloud-scanner', '/api/cloud-scanner/*', '/api/scanner/cloud', '/api/scanner/cloud/*'], (_req, res) => {
+    return res.status(410).json({
+      success: false,
+      error: 'CLOUD_SCANNER is permanently disabled. Only CLASSIC_SCANNER is active.',
+    });
   });
 
   app.post('/api/scanner/remove-signal', (req, res) => {
@@ -3502,29 +3963,12 @@ Rules:
     });
   });
 
-  app.post('/api/telegram/queue-signal', (req, res) => {
-    const { id, symbol, direction, confidence, message } = req.body;
-    if (!id || !message) {
-      return res.status(400).json({ error: 'Missing signal id or message' });
-    }
-    if (telegramQueue.some((q) => q.id === id)) {
-      return res.json({ success: true, message: 'Signal already in queue (duplicate prevented).' });
-    }
-    telegramQueue.push({
-      id,
-      symbol: symbol || 'BTCUSDT',
-      direction: direction || 'LONG',
-      confidence: confidence || 85,
-      message,
-      status: 'PENDING',
-      retryCount: 0,
-      createdAt: Date.now(),
+  app.post('/api/telegram/queue-signal', (_req, res) => {
+    return res.status(410).json({
+      success: false,
+      error:
+        'Express Telegram queue-signal is disabled. Telegram notifications and telegram_status are handled solely by backend Edge Function (swift-function).',
     });
-    deliveryMonitor.totalSignalsGenerated += 1;
-    if (Number(confidence) >= 80) deliveryMonitor.qualifiedSignals80Plus += 1;
-    deliveryMonitor.riskApprovedSignals += 1;
-    deliveryMonitor.pendingMessages = telegramQueue.filter((q) => q.status === 'PENDING').length;
-    res.json({ success: true, queueSize: telegramQueue.length });
   });
 
   app.get('/api/telegram/monitor', (_req, res) => {
@@ -3696,6 +4140,12 @@ Rules:
     startPythonQuantService();
     // Start 24/7 autonomous market scanner after Express binds PORT
     serverScanner.start();
+    // Softly pre-warm /api/signals cache right after startup so the first browser load returns immediately
+    setTimeout(() => {
+      if (warmSignalsCacheFn) {
+        warmSignalsCacheFn().catch(() => {});
+      }
+    }, 500);
   });
 
   httpServer.on('error', (err) => {

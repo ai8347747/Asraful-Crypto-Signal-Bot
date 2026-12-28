@@ -219,8 +219,8 @@ export function mapFirestoreDocToSignal(
         ? data.formattedDhakaTime
         : undefined,
     telegramStatus:
-      (String(data.telegramStatus || 'SENT').toUpperCase() as CentralSignalRecord['telegramStatus']) ||
-      'SENT',
+      (String(data.telegramStatus || (data.newAlertSent ? 'SENT' : 'PENDING')).toUpperCase() as CentralSignalRecord['telegramStatus']) ||
+      'PENDING',
     signalStatus: normalizedStatus,
     smcReason:
       typeof data.smcReason === 'string'
@@ -228,7 +228,7 @@ export function mapFirestoreDocToSignal(
         : '24/7 Cloud Scanner +10% ROI Setup',
     timeframe: typeof data.timeframe === 'string' && data.timeframe ? data.timeframe : '15m',
     source:
-      (data.source as CentralSignalRecord['source']) || 'CLOUD_SCANNER',
+      (data.source as CentralSignalRecord['source']) || 'CLASSIC_SCANNER',
     signalTier:
       String(data.signalTier || '').toUpperCase() === 'SNIPER' ? 'SNIPER' : 'HIGH_PROBABILITY',
     slTrailedToBreakeven,
@@ -680,11 +680,11 @@ export function buildFirestoreSignalCreatePayload(
   const tp1RoiPct = Math.min(500, Math.max(0, Number(rawTp1RoiPct.toFixed(1))));
   const normalizedSymbol = signal.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const allowedSource =
+    signal.source === 'CLASSIC_SCANNER' ||
     signal.source === 'LIVE_SCANNER' ||
-    signal.source === 'AUTO_SCANNER' ||
-    signal.source === 'CLOUD_SCANNER'
+    signal.source === 'AUTO_SCANNER'
       ? signal.source
-      : 'LIVE_SCANNER';
+      : 'CLASSIC_SCANNER';
   const outcomeFields = computeSanitizedOutcomeFields(signal);
 
   return {

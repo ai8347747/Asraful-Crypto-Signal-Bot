@@ -15,10 +15,10 @@ import {
 } from '../src/services/firestoreSignalsSync.ts';
 import type { CentralSignalRecord } from '../src/utils/signalCenterStore.ts';
 
-test('formatServerBotTelegramMessage formats TP2, New, TP1, BE, and SL templates with clickable #SIG link and inline button', () => {
+test('formatServerBotTelegramMessage formats single +10% Net ROI closed TP alert (no TP2/BE trailing), New, BE close, and SL templates', () => {
   const baseUrl = 'https://ais-pre-example.run.app';
 
-  const tp2 = formatServerBotTelegramMessage({
+  const tpClosed = formatServerBotTelegramMessage({
     event: 'TP2_HIT',
     id: 'cloud_ARIAUSDT_SHORT_102',
     symbol: 'ARIAUSDT',
@@ -33,19 +33,21 @@ test('formatServerBotTelegramMessage formats TP2, New, TP1, BE, and SL templates
     baseUrl,
   });
 
-  assert.equal(tp2.displayId, '#SIG-102');
-  assert.equal(tp2.signalUrl, `${baseUrl}/?tab=signals&signalId=cloud_ARIAUSDT_SHORT_102`);
-  assert.ok(tp2.html.includes('Asraful Crypto Signal'));
-  assert.ok(tp2.html.includes('Source: 24/7 Server Bot'));
-  assert.ok(tp2.html.includes(`<a href="${tp2.signalUrl.replace(/&/g, '&amp;')}"><b>#SIG-102</b></a>`));
-  assert.ok(tp2.html.includes('TP2 HIT! — ARIA/USDT'));
-  assert.ok(tp2.html.includes('15m • SHORT 4x'));
-  assert.ok(tp2.html.includes('$0.17580'));
-  assert.ok(tp2.html.includes('$0.17140'));
-  assert.ok(tp2.html.includes('+10.0% ROI'));
-  assert.ok(tp2.html.includes('Moved to BE ✓'));
-  assert.deepEqual(tp2.replyMarkup, {
-    inline_keyboard: [[{ text: '📊 Open Signal in App', url: tp2.signalUrl }]],
+  assert.equal(tpClosed.displayId, '#SIG-102');
+  assert.equal(tpClosed.signalUrl, `${baseUrl}/?tab=signals&signalId=cloud_ARIAUSDT_SHORT_102`);
+  assert.ok(tpClosed.html.includes('Asraful Crypto Signal'));
+  assert.ok(tpClosed.html.includes('Source: 24/7 Server Bot'));
+  assert.ok(tpClosed.html.includes(`<a href="${tpClosed.signalUrl.replace(/&/g, '&amp;')}"><b>#SIG-102</b></a>`));
+  assert.ok(tpClosed.html.includes('TP HIT (+10% Net ROI — Trade Closed) — ARIA/USDT'));
+  assert.ok(!tpClosed.html.includes('TP2 HIT'));
+  assert.ok(!tpClosed.html.includes('Moved to BE'));
+  assert.ok(tpClosed.html.includes('15m • SHORT 4x'));
+  assert.ok(tpClosed.html.includes('$0.17580'));
+  assert.ok(tpClosed.html.includes('$0.17140'));
+  assert.ok(tpClosed.html.includes('+10.00% Net ROI'));
+  assert.ok(tpClosed.html.includes('WIN_10 (Locked &amp; Closed Permanently)'));
+  assert.deepEqual(tpClosed.replyMarkup, {
+    inline_keyboard: [[{ text: '📊 Open Signal in App', url: tpClosed.signalUrl }]],
   });
 
   for (const event of ['NEW_SIGNAL', 'TP1_HIT', 'BE_ACTIVATED', 'SL_HIT'] as const) {

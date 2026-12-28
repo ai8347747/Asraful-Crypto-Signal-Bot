@@ -95,12 +95,20 @@ export async function dispatchTelegramQueueItem(item: TelegramQueueItem, botToke
     return { success: false, error: 'Telegram Bot Token or Chat ID is not configured.' };
   }
 
+  // Only allow explicit synthetic connection-test items from UI; never flush PENDING or real signals.
+  if (!String(item?.id || '').startsWith('test_sig_')) {
+    return {
+      success: false,
+      error: 'UI Telegram signal flushing is disabled. Signal alerts & telegram_status are handled solely by backend Edge Function (swift-function).',
+    };
+  }
+
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken.trim())}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        chat_id: chatId,
+        chat_id: chatId.trim(),
         text: item.message,
         parse_mode: 'HTML',
       }),
@@ -117,32 +125,13 @@ export async function dispatchTelegramQueueItem(item: TelegramQueueItem, botToke
   }
 }
 
-export async function dispatchTelegramSignal(params: TelegramSignalMessageParams, botToken: string, chatId: string): Promise<{ success: boolean; error?: string; data?: any }> {
-  if (!botToken || !chatId || botToken.trim() === '' || chatId.trim() === '') {
-    return { success: false, error: 'Telegram Bot Token or Chat ID is not configured.' };
-  }
-
-  // 1. Validate confidence >= 80%
-  if (params.confidence < 80) {
-    return { success: false, error: `Signal rejected: Confidence ${params.confidence}% is below 80% minimum threshold.` };
-  }
-
-  // 2. Validate leverage <= 5x
-  if (params.leverage > 5) {
-    return { success: false, error: `Signal rejected: Leverage ${params.leverage}x exceeds absolute 5x hard limit.` };
-  }
-
-  const message = formatBrandedTelegramSignal(params);
-  const queueItem: TelegramQueueItem = {
-    id: params.signalId,
-    symbol: params.symbol,
-    direction: params.direction,
-    confidence: params.confidence,
-    message,
-    status: 'PENDING',
-    retryCount: 0,
-    createdAt: params.timestamp,
+export async function dispatchTelegramSignal(
+  _params: TelegramSignalMessageParams,
+  _botToken: string,
+  _chatId: string
+): Promise<{ success: boolean; error?: string; data?: any }> {
+  return {
+    success: false,
+    error: 'Frontend signal Telegram dispatch is disabled. Handled solely by backend Edge Function (swift-function).',
   };
-
-  return await dispatchTelegramQueueItem(queueItem, botToken, chatId);
 }

@@ -178,10 +178,6 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
 
   useEffect(() => {
     void loadServerBotStatus();
-    const timer = window.setInterval(() => {
-      void loadServerBotStatus();
-    }, 15_000);
-    return () => clearInterval(timer);
   }, [loadServerBotStatus]);
 
   const handleTriggerServerScan = async () => {
@@ -218,8 +214,6 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
     setTimeout(() => setCopiedCmd(null), 1800);
   };
 
-  const gitPushCommands = `git add .\ngit commit -m "Enable 24/7 Dual-Channel Push & Telegram Scanner"\ngit push origin main`;
-
   return (
     <div className="bg-[#151A23] border border-cyan-500/35 rounded-2xl p-5 sm:p-6 shadow-xl space-y-5 font-mono text-xs">
       {/* Header */}
@@ -233,13 +227,13 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
               24/7 Mobile Push, Telegram &amp; Cloud Automation
             </h3>
             <p className="text-[11px] text-slate-400 font-sans">
-              Dual-channel alerts via Supabase Edge Function &amp; 24/7 server worker: saves signals to Supabase Postgres, sends Telegram HTML alerts, and pushes optional FCM notifications even when the browser is closed.
+              Exclusive <code className="text-cyan-300 font-mono">CLASSIC_SCANNER</code> Express worker saves verified signals to Supabase <code className="text-emerald-300 font-mono">public.acsb_signals</code>; Telegram HTML alerts and <code className="text-cyan-300 font-mono">telegram_status</code> updates are handled solely by backend Edge Function (<code className="text-cyan-300 font-mono">swift-function</code>).
             </p>
           </div>
         </div>
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold self-start sm:self-auto">
           <Clock className="w-3 h-3" />
-          60s Server + 15m Cron
+          CLASSIC_SCANNER · 60s Server
         </span>
       </div>
 
@@ -259,14 +253,14 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
             onClick={handleResetTradeRules}
             className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[10px] font-bold self-start sm:self-auto cursor-pointer"
           >
-            Reset (0.12% / 10x)
+            Reset (0.10% / 5x)
           </button>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="text-[11px] text-slate-300 block mb-1 font-semibold">
-              Round-Trip Fee + Slippage % (Default 0.12%)
+              Round-Trip Fee + Slippage % (Default 0.10%)
             </label>
             <input
               type="number"
@@ -280,15 +274,15 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
           </div>
           <div>
             <label className="text-[11px] text-slate-300 block mb-1 font-semibold">
-              Default Leverage (1x–50x · Default 10x)
+              Default Leverage (1x–5x · Max Cap 5x)
             </label>
             <input
               type="number"
               min="1"
-              max="50"
+              max="5"
               step="1"
               value={defaultLevInput}
-              onChange={(e) => setDefaultLevInput(Math.min(50, Math.max(1, Math.round(Number(e.target.value) || 10))))}
+              onChange={(e) => setDefaultLevInput(Math.min(5, Math.max(1, Math.round(Number(e.target.value) || 5))))}
               className="w-full bg-[#0B1019] border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-emerald-500"
             />
           </div>
@@ -340,15 +334,25 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
               Continuously analyzes verified crypto USDT perpetuals every 60 seconds on the server and automatically syncs discovered setups and TP1/SL outcomes.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleTriggerServerScan}
-            disabled={isTriggeringServerScan}
-            className="px-3.5 py-2 rounded-xl bg-cyan-600/25 hover:bg-cyan-600/35 border border-cyan-400/50 text-cyan-200 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60 self-start sm:self-auto shrink-0"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isTriggeringServerScan ? 'animate-spin' : ''}`} />
-            <span>{isTriggeringServerScan ? 'Scanning Market...' : 'Run 24/7 Scan Now'}</span>
-          </button>
+          <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadServerBotStatus()}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleTriggerServerScan}
+              disabled={isTriggeringServerScan}
+              className="px-3.5 py-2 rounded-xl bg-cyan-600/25 hover:bg-cyan-600/35 border border-cyan-400/50 text-cyan-200 font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isTriggeringServerScan ? 'animate-spin' : ''}`} />
+              <span>{isTriggeringServerScan ? 'Scanning Market...' : 'Run 24/7 Scan Now'}</span>
+            </button>
+          </div>
         </div>
 
         {serverBotStats && (
@@ -683,47 +687,33 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
         )}
       </div>
 
-      {/* Step-by-Step GitHub Actions Cloud Setup Instructions */}
+      {/* CLASSIC_SCANNER Server & Supabase Architecture */}
       <div className="bg-[#111621] border border-slate-800 rounded-xl p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-bold text-cyan-300 uppercase tracking-wider flex items-center gap-1.5">
             <Terminal className="w-3.5 h-3.5" />
-            Step-by-Step GitHub Cloud Automation Guide
+            CLASSIC_SCANNER Server &amp; Supabase Architecture
           </span>
-          <span className="text-[10px] text-slate-400 font-sans">Runs free 24/7 even when browser is closed</span>
+          <span className="text-[10px] text-slate-400 font-sans">Legacy cron &amp; edge scanners permanently disabled</span>
         </div>
 
         <ol className="space-y-2.5 text-[11px] font-sans text-slate-300 list-decimal list-inside">
           <li>
-            <strong className="text-white">Push the repository to GitHub:</strong> Ensure{' '}
-            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">scanner.js</code>,{' '}
-            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">scanner/package.json</code>, and{' '}
-            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">.github/workflows/scanner.yml</code> are pushed to your GitHub repo.
-            <div className="mt-1.5 relative bg-[#0B1019] border border-slate-800 rounded-lg p-2.5 font-mono text-[10.5px] text-emerald-300 whitespace-pre">
-              {gitPushCommands}
-              <button
-                type="button"
-                onClick={() => handleCopyText(gitPushCommands, 'git')}
-                className="absolute right-2 top-2 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] flex items-center gap-1 cursor-pointer"
-              >
-                {copiedCmd === 'git' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                {copiedCmd === 'git' ? 'Copied' : 'Copy'}
-              </button>
-            </div>
+            <strong className="text-white">Single Active Engine:</strong> Only the Express backend worker (<code className="px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 font-mono">serverScannerWorker.ts</code>, source{' '}
+            <code className="px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 font-mono">CLASSIC_SCANNER</code>) evaluates pairs, runs live orderflow/volatility/BTC macro gates, and monitors active trades every 20 seconds.
           </li>
 
           <li>
-            <strong className="text-white">Add GitHub Repository Secrets:</strong> In GitHub open{' '}
-            <span className="text-cyan-300 font-semibold">Settings → Secrets and variables → Actions → New repository secret</span> and add:
+            <strong className="text-white">Server Environment Variables:</strong> Configure these secrets in your deployment environment so <code className="text-cyan-300 font-mono">CLASSIC_SCANNER</code> syncs directly to <code className="text-emerald-300 font-mono">public.acsb_signals</code> and Telegram:
             <div className="mt-1.5 grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[10.5px]">
               <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-2.5 py-2 flex items-center justify-between">
-                <span className="text-amber-300 font-bold truncate">FIREBASE_SERVICE_ACCOUNT</span>
+                <span className="text-amber-300 font-bold truncate">SUPABASE_SERVICE_ROLE_KEY</span>
                 <button
                   type="button"
-                  onClick={() => handleCopyText('FIREBASE_SERVICE_ACCOUNT', 'fsa')}
+                  onClick={() => handleCopyText('SUPABASE_SERVICE_ROLE_KEY', 'srk')}
                   className="text-slate-400 hover:text-white text-[10px] cursor-pointer ml-1"
                 >
-                  {copiedCmd === 'fsa' ? '✓' : 'Copy'}
+                  {copiedCmd === 'srk' ? '✓' : 'Copy'}
                 </button>
               </div>
               <div className="bg-[#0B1019] border border-slate-800 rounded-lg px-2.5 py-2 flex items-center justify-between">
@@ -747,23 +737,17 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
                 </button>
               </div>
             </div>
-            <p className="mt-1.5 text-[10.5px] text-slate-400">
-              Note: The built-in Express server worker (<code className="text-cyan-300 font-mono">serverScannerWorker</code>) and Supabase Edge Function (<code className="text-cyan-300 font-mono">asraful_crypto_scanner</code>) write directly to Supabase Postgres using <code className="text-amber-300 font-mono">SUPABASE_URL</code> and <code className="text-amber-300 font-mono">SUPABASE_SERVICE_ROLE_KEY</code>, alongside <code className="text-amber-300 font-mono">TELEGRAM_BOT_TOKEN</code> and <code className="text-amber-300 font-mono">TELEGRAM_CHAT_ID</code>.
-            </p>
           </li>
 
           <li>
-            <strong className="text-white">Verify &amp; Trigger Workflow:</strong> Open the{' '}
-            <span className="text-cyan-300 font-semibold">Actions</span> tab in your GitHub repository, click{' '}
-            <span className="text-white font-semibold">24/7 Crypto Signal Cloud Scanner</span>, and click{' '}
-            <span className="text-emerald-400 font-semibold">Run workflow</span> to test immediately. Every triggered setup saves to Supabase, sends a Telegram HTML alert, and can dispatch optional mobile push notifications.
+            <strong className="text-white">Strict Risk &amp; Gate Enforcement:</strong> Futures-only crypto pairs (TradFi blocked), max <strong className="text-white">5x leverage</strong> (2x–3x ATR cap when 15m ATR &gt; 0.90%), <strong className="text-white">unlimited active trades</strong>, no break-even trailing, single <strong className="text-emerald-400">+10.0% Net ROI TP</strong> &amp; <strong className="text-rose-400">-5.0% Net ROI SL</strong>, plus Taker CVD, Real Spot-Perp Basis, Funding + OI Delta, ATR-to-SL, and BTC 15m/1H Macro Regime gates logged in <code className="text-cyan-300 font-mono">indicators_snapshot</code>.
           </li>
         </ol>
 
         <div className="pt-2 border-t border-slate-800/80 flex items-center gap-2 text-[10.5px] text-slate-400 font-sans">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>
-            Cloud alerts include Entry, Auto-Leverage (3x–20x from 1.4x ATR SL), TP1 (+10% ROI), Structural SL, and exact Bangladesh Time (BST / UTC+6).
+            Active signals sync to Supabase <code className="text-emerald-300 font-mono">public.acsb_signals</code> with Bangladesh Time (BST / UTC+6) and strict fee-adjusted +10% / -5% auto-close thresholds.
           </span>
         </div>
       </div>

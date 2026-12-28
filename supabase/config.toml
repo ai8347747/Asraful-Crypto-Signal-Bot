@@ -1,7 +1,17 @@
-# Supabase project configuration for plug-and-play Edge Function publishing.
-# Deploy command: supabase functions deploy signals-scanner --no-verify-jwt
+# Supabase Edge Functions Configuration
+# Legacy CLOUD_SCANNER Edge Function is permanently disabled (CLASSIC_SCANNER only).
 
 [functions.signals-scanner]
-enabled = true
-verify_jwt = false
+enabled = false
+verify_jwt = true
 entrypoint = "./functions/signals-scanner/index.ts"
+
+[functions.classic-scanner]
+enabled = true
+verify_jwt = true
+entrypoint = "./functions/classic-scanner/index.ts"
+
+[functions.swift-function]
+enabled = true
+verify_jwt = true
+entrypoint = "./functions/swift-function/index.ts"

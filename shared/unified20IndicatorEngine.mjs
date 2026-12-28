@@ -400,7 +400,7 @@ export function evaluateUnified20Confluence(input) {
       continue;
     }
 
-    if (n < def.minBars && def.id !== 'check_spot_perp_basis' && def.id !== 'check_btc_guard') {
+    if (n < def.minBars && def.id !== 'real_spot_perp_basis' && def.id !== 'check_btc_guard' && def.id !== 'funding_oi_delta') {
       indicators.push(
         makeResult(def, 'NEUTRAL', 0, false, `Insufficient bars (${n}/${def.minBars})`, {
           effectiveWeight: effWeight,
@@ -410,13 +410,29 @@ export function evaluateUnified20Confluence(input) {
     }
 
     switch (def.id) {
-      case 'ai_gemini': {
-        const gv = ctx.geminiVote;
-        if (gv === 'LONG' || gv === 'SHORT') {
-          indicators.push(makeResult(def, gv, 0.8, true, `External AI verdict: ${gv}`, { effectiveWeight: effWeight }));
+      case 'cvd_taker_delta': {
+        const win = candles.slice(-5).filter(
+          (c) =>
+            Number.isFinite(c.volume) &&
+            c.volume > 0 &&
+            typeof c.takerBuyBaseAssetVolume === 'number' &&
+            Number.isFinite(c.takerBuyBaseAssetVolume)
+        );
+        if (win.length >= 3) {
+          const deltas = win.map((c) => 2 * c.takerBuyBaseAssetVolume - c.volume);
+          const cvdSum = deltas.reduce((s, d) => s + d, 0);
+          const totalVol = win.reduce((s, c) => s + c.volume, 0);
+          const totalBuy = win.reduce((s, c) => s + c.takerBuyBaseAssetVolume, 0);
+          const buyRatio = totalVol > 0 ? totalBuy / totalVol : 0.5;
+          const vote = buyRatio >= 0.51 && cvdSum > 0 ? 'LONG' : buyRatio <= 0.49 && cvdSum < 0 ? 'SHORT' : 'NEUTRAL';
+          indicators.push(
+            makeResult(def, vote, clamp(Math.abs(buyRatio - 0.5) * 4, 0, 1), true, `Taker buy ${(buyRatio * 100).toFixed(1)}% / CVD ${cvdSum >= 0 ? '+' : ''}${cvdSum.toFixed(1)}`, {
+              effectiveWeight: effWeight,
+            })
+          );
         } else {
           indicators.push(
-            makeResult(def, 'NEUTRAL', 0, false, 'Live Gemini cross-check absent (neutral advisory)', {
+            makeResult(def, 'NEUTRAL', 0, false, 'Taker buy volume absent (neutral)', {
               effectiveWeight: effWeight,
             })
           );
@@ -534,18 +550,38 @@ export function evaluateUnified20Confluence(input) {
         break;
       }
 
-      case 'ai_finbert_guard': {
+      case 'funding_oi_delta': {
         const fr = ctx.fundingRatePct;
-        if (typeof fr === 'number' && Number.isFinite(fr)) {
-          if (fr >= 0.06) {
-            indicators.push(makeResult(def, 'SHORT', 0.75, true, `Crowded long funding (+${fr.toFixed(3)}%)`, { effectiveWeight: effWeight }));
-          } else if (fr <= -0.06) {
-            indicators.push(makeResult(def, 'LONG', 0.75, true, `Crowded short funding (${fr.toFixed(3)}%)`, { effectiveWeight: effWeight }));
-          } else {
-            indicators.push(makeResult(def, 'NEUTRAL', 0, true, `Neutral funding (${fr.toFixed(3)}%)`, { effectiveWeight: effWeight }));
+        const oiDelta = ctx.oiDeltaPct;
+        const hasFr = typeof fr === 'number' && Number.isFinite(fr);
+        const hasOi = typeof oiDelta === 'number' && Number.isFinite(oiDelta);
+        if (hasFr || hasOi) {
+          let vote = 'NEUTRAL';
+          let hardGateBlocked = false;
+          let blockDirection = null;
+          if (hasFr && fr >= 0.05) {
+            vote = 'SHORT';
+            hardGateBlocked = true;
+            blockDirection = 'LONG';
+          } else if (hasFr && fr <= -0.05) {
+            vote = 'LONG';
+            hardGateBlocked = true;
+            blockDirection = 'SHORT';
+          } else if (hasOi && oiDelta > 0) {
+            vote = ema20[n - 1] >= ema50[n - 1] ? 'LONG' : 'SHORT';
           }
+          indicators.push(
+            makeResult(
+              def,
+              vote,
+              hardGateBlocked ? 0.8 : hasOi ? clamp(Math.abs(oiDelta) / 3, 0.25, 0.8) : 0,
+              true,
+              `FR ${hasFr ? `${fr.toFixed(3)}%` : 'N/A'} / OI ${hasOi ? `${oiDelta >= 0 ? '+' : ''}${oiDelta.toFixed(2)}%` : 'N/A'}`,
+              { effectiveWeight: effWeight, hardGateBlocked, blockDirection }
+            )
+          );
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, false, 'Funding/news feed unavailable (neutral)', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, false, 'Funding/OI feed unavailable (neutral)', { effectiveWeight: effWeight }));
         }
         break;
       }
@@ -563,26 +599,27 @@ export function evaluateUnified20Confluence(input) {
         break;
       }
 
-      case 'check_spot_perp_basis': {
+      case 'real_spot_perp_basis': {
         const bp = ctx.basisPct;
         if (typeof bp === 'number' && Number.isFinite(bp)) {
-          const blockDir = bp > gatesCfg.basisDivergenceMaxPct ? 'LONG' : bp < -gatesCfg.basisDivergenceMaxPct ? 'SHORT' : null;
+          const exactBlockDir = bp > 0.25 || bp < -0.05 ? 'LONG' : bp < -0.25 ? 'SHORT' : null;
+          const vote = bp > 0.25 || bp < -0.05 ? 'SHORT' : bp < -0.25 ? 'LONG' : 'NEUTRAL';
           indicators.push(
             makeResult(
               def,
-              blockDir === 'LONG' ? 'SHORT' : blockDir === 'SHORT' ? 'LONG' : 'NEUTRAL',
-              blockDir ? 0.7 : 0,
+              vote,
+              exactBlockDir ? 0.75 : 0,
               true,
-              blockDir ? `Extreme basis divergence (${bp.toFixed(3)}%)` : `Basis normal (${bp.toFixed(3)}%)`,
+              exactBlockDir ? `Spot-perp basis divergence (${bp.toFixed(3)}%)` : `Spot-perp basis normal (${bp.toFixed(3)}%)`,
               {
                 effectiveWeight: effWeight,
-                hardGateBlocked: Boolean(blockDir),
-                blockDirection: blockDir,
+                hardGateBlocked: Boolean(exactBlockDir),
+                blockDirection: exactBlockDir,
               }
             )
           );
         } else {
-          indicators.push(makeResult(def, 'NEUTRAL', 0, false, 'Spot-perp basis feed absent (pass-through neutral)', { effectiveWeight: effWeight }));
+          indicators.push(makeResult(def, 'NEUTRAL', 0, false, 'Real spot-perp basis feed absent (pass-through neutral)', { effectiveWeight: effWeight }));
         }
         break;
       }

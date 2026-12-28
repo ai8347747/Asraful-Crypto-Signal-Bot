@@ -134,7 +134,7 @@ function makeBasePayload(id, overrides = {}) {
     slAlertSent: false,
     smcReason: 'Phase 10A test payload',
     formattedDhakaTime: '21 Dec 2026, 11:00 AM BST',
-    ownerId: 'cloud_scanner_bot',
+    ownerId: 'classic_scanner_bot',
     sharedFeed: true,
     slTrailedToBreakeven: false,
     createdAtMs: 1_800_000_000_000,
@@ -195,7 +195,7 @@ await test('Shadow mode performs zero Telegram sends, zero FCM pushes, and zero 
     signalId,
     symbol: 'ETHUSDT',
     direction: 'SHORT',
-    ownerSource: 'CLOUD_SCANNER',
+    ownerSource: 'CLASSIC_SCANNER',
     claimPayload: makeBasePayload(signalId, { symbol: 'ETHUSDT', direction: 'SHORT' }),
     nowMs,
     config: { ...loadPhase10AConfig({ PHASE10A_CLAIM_ENABLED: 'true', PHASE10A_SHADOW_MODE: 'true' }) },
@@ -212,8 +212,8 @@ await test('Shadow mode performs zero Telegram sends, zero FCM pushes, and zero 
   assert.equal(db.store.size, 0);
 });
 
-// 4. Concurrent dual-scanner execution
-await test('Concurrent CLOUD_SCANNER vs AUTO_SCANNER race produces exactly 1 winner, 1 Telegram, 1 FCM', async () => {
+// 4. Concurrent dual-worker execution
+await test('Concurrent CLASSIC_SCANNER vs AUTO_SCANNER race produces exactly 1 winner, 1 Telegram, 1 FCM', async () => {
   const db = createMockFirestore();
   const nowMs = 1_800_000_000_000;
   const signalId = buildCanonicalSignalId('SOLUSDT', 'LONG', nowMs);
@@ -222,13 +222,13 @@ await test('Concurrent CLOUD_SCANNER vs AUTO_SCANNER race produces exactly 1 win
   let tgCount = 0;
   let pushCount = 0;
 
-  const [cloudRes, serverRes] = await Promise.all([
+  const [classicRes, serverRes] = await Promise.all([
     executeClaimFirstDispatch({
       db,
       signalId,
       symbol: 'SOLUSDT',
       direction: 'LONG',
-      ownerSource: 'CLOUD_SCANNER',
+      ownerSource: 'CLASSIC_SCANNER',
       claimPayload: makeBasePayload(signalId, { symbol: 'SOLUSDT' }),
       nowMs,
       config: cfg,
@@ -249,8 +249,8 @@ await test('Concurrent CLOUD_SCANNER vs AUTO_SCANNER race produces exactly 1 win
     }),
   ]);
 
-  const winners = [cloudRes, serverRes].filter((r) => r.claimResult?.acquired);
-  const losers = [cloudRes, serverRes].filter((r) => !r.claimResult?.acquired);
+  const winners = [classicRes, serverRes].filter((r) => r.claimResult?.acquired);
+  const losers = [classicRes, serverRes].filter((r) => !r.claimResult?.acquired);
   assert.equal(winners.length, 1);
   assert.equal(losers.length, 1);
   assert.equal(losers[0].claimResult.reason, 'ACTIVE_CLAIM');
@@ -279,7 +279,7 @@ await test('Duplicate attempts after SENT and legacy active cloud_*/srv_* docs a
     signalId,
     symbol: 'BNBUSDT',
     direction: 'LONG',
-    ownerSource: 'CLOUD_SCANNER',
+    ownerSource: 'CLASSIC_SCANNER',
     claimPayload: makeBasePayload(signalId, { symbol: 'BNBUSDT' }),
     nowMs,
     config: cfg,
@@ -335,10 +335,10 @@ await test('Expired SENDING claim recovers after TTL and fences out the crashed 
     PHASE10A_CLAIM_TTL_MS: '60000',
   });
 
-  // Simulate crashed CLOUD_SCANNER holding SENDING claim at t0
+  // Simulate crashed CLASSIC_SCANNER holding SENDING claim at t0
   db.store.set(`signals/${signalId}`, {
     ...makeBasePayload(signalId, { symbol: 'AVAXUSDT' }),
-    source: 'CLOUD_SCANNER',
+    source: 'CLASSIC_SCANNER',
     telegramStatus: 'SENDING',
     newAlertSent: false,
     updatedAt: t0,
@@ -377,10 +377,10 @@ await test('Expired SENDING claim recovers after TTL and fences out the crashed 
   assert.equal(recovered.outcomeStatus, 'SENT');
   assert.equal(recoveredTg, 1);
 
-  // Stalled original CLOUD_SCANNER wakes up and attempts to overwrite with FAILED -> fenced out!
+  // Stalled original CLASSIC_SCANNER wakes up and attempts to overwrite with FAILED -> fenced out!
   const staleFinalize = await finalizeSignalDispatchClaim({
     db,
-    claim: { signalId, ownerSource: 'CLOUD_SCANNER', fenceTokenMs: t0 },
+    claim: { signalId, ownerSource: 'CLASSIC_SCANNER', fenceTokenMs: t0 },
     outcomeStatus: 'FAILED',
     nowMs: t0 + 70_000,
   });
@@ -408,7 +408,7 @@ await test('Telegram dispatch failure cools down briefly then allows legitimate 
     signalId,
     symbol: 'LINKUSDT',
     direction: 'SHORT',
-    ownerSource: 'CLOUD_SCANNER',
+    ownerSource: 'CLASSIC_SCANNER',
     claimPayload: makeBasePayload(signalId, { symbol: 'LINKUSDT', direction: 'SHORT' }),
     nowMs: t0,
     config: cfg,
@@ -441,7 +441,7 @@ await test('Telegram dispatch failure cools down briefly then allows legitimate 
     signalId,
     symbol: 'LINKUSDT',
     direction: 'SHORT',
-    ownerSource: 'CLOUD_SCANNER',
+    ownerSource: 'CLASSIC_SCANNER',
     claimPayload: makeBasePayload(signalId, { symbol: 'LINKUSDT', direction: 'SHORT' }),
     nowMs: t0 + 65_000,
     config: cfg,
@@ -456,12 +456,12 @@ await test('Telegram dispatch failure cools down briefly then allows legitimate 
 });
 
 // 8. Termux & GitHub Actions isolation check
-await test('shared/signalClaimReconciler.mjs has zero external npm dependencies and scanner/package.json stays isolated', () => {
+await test('shared/signalClaimReconciler.mjs has zero external npm dependencies and legacy scanner/package.json is removed', () => {
   const src = fs.readFileSync(new URL('../../shared/signalClaimReconciler.mjs', import.meta.url), 'utf8');
   assert.equal(/(^|\n)\s*import\s+/.test(src), false, 'Expected zero ESM import statements for Termux/GitHub Actions isolation');
   assert.equal(/\brequire\s*\(/.test(src), false, 'Expected zero CommonJS require() calls');
-  const scannerPkg = JSON.parse(fs.readFileSync(new URL('../../scanner/package.json', import.meta.url), 'utf8'));
-  assert.deepEqual(Object.keys(scannerPkg.dependencies || {}), ['firebase-admin']);
+  assert.equal(fs.existsSync(new URL('../../scanner/package.json', import.meta.url)), false, 'Legacy scanner/package.json must be removed');
+  assert.equal(fs.existsSync(new URL('../../.github/workflows/scanner.yml', import.meta.url)), false, 'Legacy .github/workflows/scanner.yml must be removed');
 });
 
 console.log(`\nALL ${passed} PHASE 10A TESTS PASSED.`);

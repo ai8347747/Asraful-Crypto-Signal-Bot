@@ -27,6 +27,7 @@ import {
   isValidCryptoTicker,
   subscribeTradeSettingsChange,
 } from '../utils/tradeMetrics';
+import { deduplicateTradesBySignalId } from '../utils/tradesPortfolioSummary';
 import { ActiveTradeOrderflowAlert } from '../utils/activeTradeOrderflowGuard';
 
 export type PortfolioFilterMode =
@@ -334,7 +335,10 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
   }, []);
 
   const cryptoSignals = useMemo(
-    () => signals.filter((s) => isValidCryptoTicker(s.symbol)),
+    () =>
+      deduplicateTradesBySignalId(
+        signals.filter((s) => isValidCryptoTicker(s.symbol))
+      ),
     [signals]
   );
 
@@ -597,8 +601,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
       todaySignals: partition.todaySignals,
       todayGainers10: partition.gainers10,
       todayLoss: partition.lossCoins,
-      todayBe: partition.beCoins.length > 0 ? partition.beCoins : allBeSignals,
+      todayBe: partition.beCoins,
       todayPending: partition.pendingCoins,
+      allBeCount: allBeSignals.length,
       classifications: partition.classifications as Record<string, TodayPortfolioClassification>,
       entryHitSignals,
     };
@@ -613,6 +618,33 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
     if (currentFilter === 'entry_hit') return filterStats.entryHitSignals;
     return cryptoSignals;
   }, [currentFilter, cryptoSignals, filterStats]);
+
+  // Verification check: confirm Portfolio Loss count matches Home's public.trades_portfolio summary
+  useEffect(() => {
+    if (currentFilter !== 'today_loss') return;
+    let cancelled = false;
+    fetch('/api/trades-portfolio/today-summary', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (cancelled || !json || json.ok !== true) return;
+        const homeLoss = Number(json.lossCount) || 0;
+        const renderedLoss = filteredSignals.length;
+        if (homeLoss === renderedLoss) {
+          console.info(
+            `[Portfolio Verification] LOSS COINS matched (${json.dateKey}): Home=${homeLoss}, Portfolio rendered=${renderedLoss}`
+          );
+        } else {
+          console.warn(
+            `[Portfolio Verification] LOSS COINS mismatch (${json.dateKey}): Home=${homeLoss}, Portfolio rendered=${renderedLoss}`,
+            { renderedIds: filteredSignals.map((s) => s.id) }
+          );
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentFilter, filteredSignals]);
 
   // Fetch live klines when a user opens the inline EP/TP/SL chart for a specific signal
   const chartSignal = useMemo(
@@ -850,7 +882,18 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               : 'bg-[#0B111E] text-slate-400 hover:text-white border-slate-800'
           }`}
         >
-          All ({cryptoSignals.length})
+          All Time ({cryptoSignals.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilter('today_all')}
+          className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer border ${
+            currentFilter === 'today_all'
+              ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400/50'
+              : 'bg-[#0B111E] text-cyan-400/80 hover:text-cyan-300 border-slate-800'
+          }`}
+        >
+          Today BST ({filterStats.todaySignals.length})
         </button>
         <button
           type="button"
@@ -872,7 +915,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               : 'bg-[#0B111E] text-emerald-400/80 hover:text-emerald-300 border-slate-800'
           }`}
         >
-          10%+ Net Win ({filterStats.todayGainers10.length})
+          10%+ Win ({filterStats.todayGainers10.length})
         </button>
         <button
           type="button"
@@ -883,7 +926,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               : 'bg-[#0B111E] text-rose-400/80 hover:text-rose-300 border-slate-800'
           }`}
         >
-          -5% Net Loss ({filterStats.todayLoss.length})
+          Loss ({filterStats.todayLoss.length})
         </button>
         <button
           type="button"
@@ -894,18 +937,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               : 'bg-[#0B111E] text-sky-400/80 hover:text-sky-300 border-slate-800'
           }`}
         >
-          Break-Even (BE_SL_HIT) ({filterStats.todayBe.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setFilter('today_all')}
-          className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer border ${
-            currentFilter === 'today_all'
-              ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400/50'
-              : 'bg-[#0B111E] text-slate-400 hover:text-white border-slate-800'
-          }`}
-        >
-          Today BST ({filterStats.todaySignals.length})
+          Break-Even ({filterStats.todayBe.length})
         </button>
         <button
           type="button"
@@ -927,7 +959,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
           <Target className="w-8 h-8 text-emerald-400 mx-auto" />
           <h3 className="text-base font-extrabold text-white">No Live Trades Monitored Yet</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Generated signals from Analytics (≥66% High-Prob / ≥75% Sniper) or the 24/7 scanner automatically stream here with real-time Binance WS prices, exact ROI math, TP1–TP8, and Breakeven Stop Loss alerts.
+            Generated signals from Analytics (≥66% High-Prob / ≥75% Sniper) or the 24/7 scanner automatically stream here with real-time Binance WS prices, exact fee-adjusted ROI math, single TP (+10% Net), and capped SL (-5% Net) targets.
           </p>
           <div className="flex items-center justify-center gap-2 pt-2">
             <button
@@ -1067,19 +1099,33 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               lockedNetRoiPct: sig.finalRoiPct,
               closedAt: sig.closedAt,
             });
+            const tp1HitFlag =
+              Boolean(sig.tp1Hit) ||
+              Boolean(sig.roi10Hit) ||
+              Boolean(sig.tpTargets?.[0]?.hit) ||
+              normalizedStatus === 'TP HIT' ||
+              normalizedStatus === 'WIN 10' ||
+              isClosedBeTp1;
+            const effectiveSlPrice =
+              cardMetrics.slPrice > 0 ? cardMetrics.slPrice : stopLoss;
+            const effectiveTpPrice =
+              cardMetrics.tpPrice > 0 ? cardMetrics.tpPrice : Number(tpList[0]?.price || entry);
             const marginUsd =
               sig.sizing?.margin && Number(sig.sizing.margin) > 0 ? Number(sig.sizing.margin) : 50;
             const positionSizeUsd = marginUsd * leverage;
             const displayPriceForRoi =
-              isClosedSignal && typeof sig.closedPrice === 'number' && sig.closedPrice > 0
+              slHit && effectiveSlPrice > 0
+                ? effectiveSlPrice
+                : isClosedSignal && typeof sig.closedPrice === 'number' && sig.closedPrice > 0
                 ? sig.closedPrice
                 : slHit && typeof sig.slHitPrice === 'number' && sig.slHitPrice > 0
                 ? sig.slHitPrice
                 : livePrice;
-            const roiPct = cardMetrics.netRoiPct;
+            const roiPct =
+              slHit && cardMetrics.netRoiPct < -5.0 ? -5.0 : cardMetrics.netRoiPct;
             const pnlUsd = (marginUsd * roiPct) / 100;
             const slRoiPct = -5.0;
-            const highestTpHit = tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
+            const highestTpHit = tp1HitFlag ? 1 : tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
 
             const entryZoneStart = Math.min(entry, sig.entryStart ?? entry * 0.9985);
             const entryZoneEnd = Math.max(entry, sig.entryEnd ?? entry * 1.0015);
@@ -1118,7 +1164,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 ? 'EXPIRED'
                 : 'CLOSED'
               : highestTpHit > 0
-              ? `TP${highestTpHit} HIT`
+              ? 'TP HIT (+10%)'
               : entryHit
               ? 'ENTRY HIT'
               : 'WAITING ENTRY';
@@ -1459,50 +1505,28 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     </span>
                   </div>
 
-                  {/* Live Horizontal Price Progress Bar (SL → EP → TP1 → TP2) + MAE / MFE */}
+                  {/* Live Horizontal Price Progress Bar (SL -5% Net → EP → TP +10% Net) + MAE / MFE */}
                   {(() => {
                     const safeLev = Number.isFinite(leverage) && leverage > 0 ? leverage : 1;
                     const safeMargin = Number.isFinite(marginUsd) && marginUsd > 0 ? marginUsd : 50;
                     const validEntry = Number.isFinite(entry) && entry > 0 ? entry : livePrice || 1;
-                    const origSlCandidate = Number(sig.originalStopLoss);
-                    const hasValidOrigSl =
-                      Number.isFinite(origSlCandidate) &&
-                      origSlCandidate > 0 &&
-                      (isLong ? origSlCandidate < validEntry : origSlCandidate > validEntry);
-                    const hasValidCurrSl =
-                      Number.isFinite(stopLoss) &&
-                      stopLoss > 0 &&
-                      (isLong ? stopLoss < validEntry : stopLoss > validEntry);
-                    const slAxisPrice = hasValidOrigSl
-                      ? origSlCandidate
-                      : hasValidCurrSl
-                      ? stopLoss
+                    const hasValidEffectiveSl =
+                      Number.isFinite(effectiveSlPrice) &&
+                      effectiveSlPrice > 0 &&
+                      (isLong ? effectiveSlPrice < validEntry : effectiveSlPrice > validEntry);
+                    const slAxisPrice = hasValidEffectiveSl
+                      ? effectiveSlPrice
                       : isLong
-                      ? validEntry * (1 - 0.1 / safeLev)
-                      : validEntry * (1 + 0.1 / safeLev);
-                    const slDisplayPrice = hasValidOrigSl ? origSlCandidate : stopLoss;
+                      ? validEntry * (1 - 0.05 / safeLev)
+                      : validEntry * (1 + 0.05 / safeLev);
+                    const slDisplayPrice = hasValidEffectiveSl ? effectiveSlPrice : stopLoss;
 
-                    const tp1Candidate = Number(tpList[0]?.price);
                     const tp1Price =
-                      cardMetrics.tpPrice > 0
-                        ? cardMetrics.tpPrice
-                        : Number.isFinite(tp1Candidate) &&
-                          tp1Candidate > 0 &&
-                          (isLong ? tp1Candidate > validEntry : tp1Candidate < validEntry)
-                        ? tp1Candidate
+                      effectiveTpPrice > 0
+                        ? effectiveTpPrice
                         : isLong
                         ? validEntry * (1 + (10 + cardMetrics.feeOnMarginPct) / (safeLev * 100))
                         : Math.max(0.00001, validEntry * (1 - (10 + cardMetrics.feeOnMarginPct) / (safeLev * 100)));
-
-                    const tp2Candidate = Number(tpList[1]?.price);
-                    const tp2Price =
-                      Number.isFinite(tp2Candidate) &&
-                      tp2Candidate > 0 &&
-                      (isLong ? tp2Candidate > tp1Price : tp2Candidate < tp1Price)
-                        ? tp2Candidate
-                        : isLong
-                        ? validEntry * (1 + (20 + cardMetrics.feeOnMarginPct) / (safeLev * 100))
-                        : Math.max(0.00001, validEntry * (1 - (20 + cardMetrics.feeOnMarginPct) / (safeLev * 100)));
 
                     const markerPriceRaw = isClosedSignal ? displayPriceForRoi : livePrice;
                     const markerPrice =
@@ -1510,7 +1534,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                         ? markerPriceRaw
                         : validEntry;
 
-                    const totalSpan = isLong ? tp2Price - slAxisPrice : slAxisPrice - tp2Price;
+                    const totalSpan = isLong ? tp1Price - slAxisPrice : slAxisPrice - tp1Price;
                     const toPct = (price: number): number => {
                       if (!Number.isFinite(totalSpan) || totalSpan <= 0 || !Number.isFinite(price)) {
                         return 0;
@@ -1520,7 +1544,6 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     };
 
                     const epPct = totalSpan > 0 ? toPct(validEntry) : 33;
-                    const tp1Pct = totalSpan > 0 ? toPct(tp1Price) : 67;
                     const markerPct = totalSpan > 0 ? toPct(markerPrice) : epPct;
                     const inProfit = markerPct >= epPct;
                     const fillLeft = inProfit ? epPct : markerPct;
@@ -1575,10 +1598,10 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
 
                     return (
                       <div className="pt-2.5 border-t border-slate-800/70 space-y-1.5 font-mono tabular-nums">
-                        {/* Price Labels Above Bar (responsive 4-column strip prevents mobile overlap) */}
-                        <div className="grid grid-cols-4 gap-1 text-[9px] sm:text-[10px] leading-tight">
+                        {/* Price Labels Above Bar (3-column strip: SL -5% Net → EP → TP +10% Net) */}
+                        <div className="grid grid-cols-3 gap-1 text-[9px] sm:text-[10px] leading-tight">
                           <div className="text-left min-w-0">
-                            <span className="text-rose-400 font-bold block">SL</span>
+                            <span className="text-rose-400 font-bold block">SL (-5% Net)</span>
                             <span className="text-rose-300/95 truncate block whitespace-nowrap">
                               ${formatSignalPrice(slDisplayPrice)}
                             </span>
@@ -1589,24 +1612,18 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                               ${formatSignalPrice(validEntry)}
                             </span>
                           </div>
-                          <div className="text-center min-w-0">
-                            <span className="text-emerald-400 font-bold block">TP1</span>
+                          <div className="text-right min-w-0">
+                            <span className="text-emerald-400 font-bold block">TP (+10% Net)</span>
                             <span className="text-emerald-300/95 truncate block whitespace-nowrap">
                               ${formatSignalPrice(tp1Price)}
                             </span>
                           </div>
-                          <div className="text-right min-w-0">
-                            <span className="text-emerald-300 font-bold block">TP2</span>
-                            <span className="text-emerald-200/95 truncate block whitespace-nowrap">
-                              ${formatSignalPrice(tp2Price)}
-                            </span>
-                          </div>
                         </div>
 
-                        {/* Horizontal Progress Track (SL → EP → TP1 → TP2) */}
+                        {/* Horizontal Progress Track (SL -5% Net → EP → TP +10% Net) */}
                         <div className="relative h-3 flex items-center">
                           <div className="w-full h-2 rounded-full bg-slate-900 border border-slate-800/90 relative overflow-hidden">
-                            {/* Active Fill from EP toward TP2 (profit) or SL (drawdown) */}
+                            {/* Active Fill from EP toward TP (profit) or SL (drawdown) */}
                             <div
                               className={`absolute top-0 bottom-0 transition-all duration-300 ${
                                 inProfit
@@ -1615,14 +1632,10 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                               }`}
                               style={{ left: `${fillLeft}%`, width: `${fillWidth}%` }}
                             />
-                            {/* Subtle structural tick markers */}
+                            {/* Entry marker tick */}
                             <div
                               className="absolute top-0 bottom-0 w-px bg-sky-300/80"
                               style={{ left: `${epPct}%` }}
-                            />
-                            <div
-                              className="absolute top-0 bottom-0 w-px bg-emerald-300/65"
-                              style={{ left: `${tp1Pct}%` }}
                             />
                           </div>
 
@@ -1663,12 +1676,12 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     </div>
                     <div>
                       <span className="text-emerald-300 block">TP (+10% Net)</span>
-                      <span className="text-emerald-400 font-bold">${formatSignalPrice(cardMetrics.tpPrice || tpList[0]?.price || entry)}</span>
+                      <span className="text-emerald-400 font-bold">${formatSignalPrice(effectiveTpPrice)}</span>
                     </div>
                     <div>
                       <span className="text-rose-300 block">SL (-5% Net)</span>
                       <span className={sig.slTrailedToBreakeven ? 'text-sky-300 font-bold' : 'text-rose-400 font-bold'}>
-                        ${formatSignalPrice(cardMetrics.slPrice || stopLoss)} ({slRoiPct.toFixed(1)}%)
+                        ${formatSignalPrice(effectiveSlPrice)} ({slRoiPct.toFixed(1)}%)
                       </span>
                     </div>
                     <div className="col-span-2 sm:col-span-2">
@@ -1686,33 +1699,28 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                   </div>
                 </div>
 
-                {/* 3x3 Take Profit (TP1-TP8) + Stop Loss Grid */}
-                <div className="rounded-2xl bg-[#070B14] border border-slate-800/80 p-3 grid grid-cols-3 gap-2 font-mono tabular-nums">
-                  {tpList.map((tp) => (
-                    <div
-                      key={`${sig.id}_tp_${tp.level}`}
-                      className={`rounded-xl border px-2 py-2 text-center space-y-0.5 transition-colors ${
-                        tp.hit
-                          ? 'bg-emerald-950/35 border-emerald-500/60'
-                          : 'bg-[#0D1322] border-slate-800/90'
-                      }`}
-                    >
-                      <div className="text-[10px] text-slate-400 font-semibold">
-                        {tp.level === 1 ? 'TP1 (10%)' : `TP${tp.level}`}
-                        {tp.hit ? ' ✓' : ''}
-                      </div>
-                      <div className="text-xs font-extrabold text-emerald-400 truncate">
-                        ${formatSignalPrice(tp.price)}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        +{tp.roiPct.toFixed(1)}%
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* 9th Tile: Stop Loss (with automatic Breakeven Trail badge after TP1) */}
+                {/* Single Fee-Adjusted Target Grid: TP (+10% Net) & SL (-5% Net) */}
+                <div className="rounded-2xl bg-[#070B14] border border-slate-800/80 p-3 grid grid-cols-2 gap-2.5 font-mono tabular-nums">
                   <div
-                    className={`rounded-xl border px-2 py-2 text-center space-y-0.5 ${
+                    className={`rounded-xl border px-3 py-2.5 text-center space-y-0.5 transition-colors ${
+                      tp1HitFlag
+                        ? 'bg-emerald-950/45 border-emerald-500/70'
+                        : 'bg-[#0D1322] border-emerald-500/35'
+                    }`}
+                  >
+                    <div className="text-[10px] text-emerald-300 font-semibold">
+                      TP (+10% Net){tp1HitFlag ? ' ✓' : ''}
+                    </div>
+                    <div className="text-sm font-extrabold text-emerald-400 truncate">
+                      ${formatSignalPrice(effectiveTpPrice)}
+                    </div>
+                    <div className="text-[10px] text-emerald-300/80">
+                      +10.0% Net ROI
+                    </div>
+                  </div>
+
+                  <div
+                    className={`rounded-xl border px-3 py-2.5 text-center space-y-0.5 ${
                       slHit
                         ? 'bg-rose-950/60 border-rose-500/80'
                         : sig.slTrailedToBreakeven
@@ -1727,21 +1735,21 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     >
                       {sig.slTrailedToBreakeven
                         ? 'SL (BE ✓)'
-                        : `Stop Loss${slHit ? ' ✕' : ''}`}
+                        : `SL (-5% Net)${slHit ? ' ✕' : ''}`}
                     </div>
                     <div
-                      className={`text-xs font-extrabold truncate ${
+                      className={`text-sm font-extrabold truncate ${
                         sig.slTrailedToBreakeven ? 'text-sky-300' : 'text-rose-400'
                       }`}
                     >
-                      ${formatSignalPrice(stopLoss)}
+                      ${formatSignalPrice(effectiveSlPrice)}
                     </div>
                     <div
                       className={`text-[10px] ${
-                        sig.slTrailedToBreakeven ? 'text-sky-300' : 'text-rose-400'
+                        sig.slTrailedToBreakeven ? 'text-sky-300' : 'text-rose-300/80'
                       }`}
                     >
-                      {sig.slTrailedToBreakeven ? '0.0% Risk' : `${slRoiPct.toFixed(1)}%`}
+                      {sig.slTrailedToBreakeven ? '0.0% Risk' : `${slRoiPct.toFixed(1)}% Net ROI`}
                     </div>
                   </div>
                 </div>
@@ -1769,9 +1777,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                           chartId={sig.id}
                           series={chartSeries}
                           entry={entry}
-                          stopLoss={stopLoss}
+                          stopLoss={effectiveSlPrice}
                           isBreakeven={Boolean(sig.slTrailedToBreakeven)}
-                          tpLevels={tpList}
+                          tpLevels={[{ level: 1, price: effectiveTpPrice }]}
                         />
                       )}
                     </div>

@@ -496,54 +496,7 @@ export const Top100MarketScannerPanel: React.FC<Top100MarketScannerPanelProps> =
 
       const dir = row.aggregate.direction;
       if (dir !== 'LONG' && dir !== 'SHORT') continue;
-
-      // Mark as auto-triggered in progress
-      autoTriggeredRef.current[key] = true;
-      reasonUpdates[key] = null;
-
-      // Execute auto generation immediately
-      (async () => {
-        setGeneratingSymbol(sym);
-        try {
-          const res = await onGenerateSignal({
-            symbol: sym,
-            timeframe,
-            direction: dir,
-            confidence: row.aggregate.confidence,
-            enabledCount: row.aggregate.enabledCount,
-            bullVotes: row.aggregate.bullVotes,
-            bearVotes: row.aggregate.bearVotes,
-            blockedVotes: row.aggregate.blockedVotes,
-            agentVerdict: agentV,
-            autoTriggered: true,
-            candles: row.bundle.candles,
-            technicalReport: row.bundle.report,
-            orderflowReport: row.bundle.orderflowReport,
-          });
-          if (res.generated) {
-            setDispatchedSymbols((prev) => ({ ...prev, [key]: true }));
-            setDispatchToast(`Auto-generated signal for ${sym.replace(/USDT$/, '/USDT')} (${timeframe} · ${row.aggregate.confidence}% · 6/6 Agents)`);
-          } else {
-            delete autoTriggeredRef.current[key];
-            const msg = res.message || '';
-            const reason = /Active|Exists/i.test(msg)
-              ? 'Skipped: Active Trade Exists'
-              : /Volume/i.test(msg)
-              ? 'Skipped: Low Volume'
-              : /Veto|Agent/i.test(msg)
-              ? 'Skipped: Agent Check'
-              : /Slippage|Retest|Candle/i.test(msg)
-              ? 'Skipped: Entry Guard'
-              : 'Skipped: Guard Filter';
-            setSkipReasons((prev) => (prev[key] === reason ? prev : { ...prev, [key]: reason }));
-          }
-        } catch {
-          delete autoTriggeredRef.current[key];
-          setSkipReasons((prev) => ({ ...prev, [key]: 'Skipped: Execution Error' }));
-        } finally {
-          setGeneratingSymbol((cur) => (cur === sym ? null : cur));
-        }
-      })();
+      reasonUpdates[key] = 'Managed by Backend swift-function';
     }
 
     const keysToApply = Object.keys(reasonUpdates);

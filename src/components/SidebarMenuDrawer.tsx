@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   ShieldAlert,
   Zap,
+  Flame,
   PieChart,
   Award,
   Compass,
@@ -97,6 +98,22 @@ export const SidebarMenuDrawer: React.FC<SidebarMenuDrawerProps> = ({
       {
         title: 'INSTITUTIONAL ANALYSIS & CHARTS',
         items: [
+          {
+            id: 'pro-suite',
+            label: 'Bookmap · CoinGlass · GOSHA Suite',
+            desc: 'Liquidity Heatmap, Liquidation 5x–100x, Funding Matrix, Hyperliquid, Deribit & 18-Param GOSHA Signals',
+            icon: Flame,
+            badge: 'PRO ALL',
+            badgeColor: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30',
+          },
+          {
+            id: 'deltariver',
+            label: 'DeltaRiver Order-Flow Suite',
+            desc: 'Footprint Clusters, Volume Profile, DOM Heatmap & Shadow Desk',
+            icon: Layers,
+            badge: 'NATIVE',
+            badgeColor: 'bg-sky-500/20 text-sky-300 border border-sky-500/30',
+          },
           {
             id: 'orderflow-matrix',
             label: 'Orderflow, Delta River & Footprint',

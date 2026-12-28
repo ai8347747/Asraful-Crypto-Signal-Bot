@@ -13,6 +13,7 @@ import {
   VolumeX,
   RefreshCw,
   Zap,
+  Flame,
   CheckCircle2,
   XCircle,
   Copy,
@@ -76,7 +77,15 @@ import { CalendarAnalyticsPanel } from './components/CalendarAnalyticsPanel';
 import { Top100MarketScannerPanel } from './components/Top100MarketScannerPanel';
 import { AutoTradingExchangePanel } from './components/AutoTradingExchangePanel';
 import { RoiRankingsPanel } from './components/RoiRankingsPanel';
-import { isIndicatorEnabled, loadEnabledIndicators, saveEnabledIndicators } from './utils/indicatorRegistry';
+import {
+  isIndicatorEnabled,
+  loadEnabledIndicators,
+  saveEnabledIndicators,
+  stopAllIndicatorsMap,
+  restoreAllIndicatorsMap,
+  areAllIndicatorsStopped,
+  ALL_INDICATORS_STOPPED_FLAG,
+} from './utils/indicatorRegistry';
 import {
   PersistedIndicatorAccuracyState,
   buildCompactEntrySnapshot,
@@ -111,8 +120,6 @@ import {
 } from 'recharts';
 import { analyzeSMC, SMCZone, SMCStructureLine } from './utils/smcEngine';
 import {
-  sendTelegramAlert,
-  sendStaleTradeTelegramAlert,
   formatTelegramMessage,
   formatPlainVipSignal,
   getTelegramConfigFromStorage,
@@ -246,6 +253,8 @@ import {
 } from './utils/signalCenterStore';
 import { dispatchTelegramQueueItem } from './utils/telegramAutoDispatcher';
 import { OrderflowMatrixPanel } from './components/OrderflowMatrixPanel';
+import { DeltaRiverWorkspace } from './components/deltariver/DeltaRiverWorkspace';
+import { ProOrderflowSuiteWorkspace } from './components/prosuite/ProOrderflowSuiteWorkspace';
 import { IndicatorsAnalysisPanel } from './components/IndicatorsAnalysisPanel';
 import { TelegramStatusPanel } from './components/TelegramStatusPanel';
 import { AiBotForensicCenter } from './components/AiBotForensicCenter';
@@ -515,7 +524,7 @@ export default function App() {
 
   const handleToggleIndicator = useCallback((id: string) => {
     setEnabledIndicatorsMap((prev) => {
-      const next = { ...prev, [id]: prev[id] === false ? true : false };
+      const next = { ...prev, [ALL_INDICATORS_STOPPED_FLAG]: false, [id]: prev[id] === false ? true : false };
       saveEnabledIndicators(next);
       return next;
     });
@@ -523,12 +532,31 @@ export default function App() {
 
   const handleSetAllIndicators = useCallback((ids: string[], enabled: boolean) => {
     setEnabledIndicatorsMap((prev) => {
-      const next = { ...prev };
+      const next: Record<string, boolean> = {
+        ...prev,
+        [ALL_INDICATORS_STOPPED_FLAG]: !enabled,
+      };
       for (const id of ids) next[id] = enabled;
       saveEnabledIndicators(next);
       return next;
     });
   }, []);
+
+  const handleStopAllIndicators = useCallback(() => {
+    setEnabledIndicatorsMap((prev) => {
+      const next = stopAllIndicatorsMap(prev);
+      saveEnabledIndicators(next);
+      return next;
+    });
+  }, []);
+
+  const handleRestoreAllIndicators = useCallback(() => {
+    const next = restoreAllIndicatorsMap();
+    setEnabledIndicatorsMap(next);
+    saveEnabledIndicators(next);
+  }, []);
+
+  const allIndicatorsStopped = areAllIndicatorsStopped(enabledIndicatorsMap);
   const [activeTab, setActiveTabState] = useState<
     | 'dashboard'
     | 'terminal'
@@ -576,6 +604,8 @@ export default function App() {
     | 'phase-13-3'
     | 'phase-14'
     | 'phase-13-6'
+    | 'deltariver'
+    | 'pro-suite'
   >('dashboard');
   const [tradingMode, setTradingMode] = useState<'PAPER' | 'TESTNET' | 'LIVE'>('PAPER');
   const [portfolioFilter, setPortfolioFilter] = useState<PortfolioFilterMode>('all');
@@ -714,7 +744,7 @@ export default function App() {
   const [phase14QA, setPhase14QA] = useState<Phase14QAResult[]>(() => runPhase14QAReport());
   const [fullMarketSummary, setFullMarketSummary] = useState<FullMarketScannerSummary>(() => runFullMarketScan());
   const [scannerActive, setScannerActive] = useState<boolean>(true);
-  const [telegramBroadcastActive, setTelegramBroadcastActive] = useState<boolean>(true);
+  const telegramBroadcastActive = false;
   const [minVolumeFilter, setMinVolumeFilter] = useState<number>(10000000);
   const [maxSpreadFilter, setMaxSpreadFilter] = useState<number>(0.05);
   const [scanIntervalSeconds, setScanIntervalSeconds] = useState<number>(60);
@@ -809,7 +839,7 @@ export default function App() {
       return MIN_PRO_SCORE_HIGH_PROB;
     }
   });
-  const [autoForward, setAutoForward] = useState<boolean>(() => getTelegramConfigFromStorage().autoBroadcastEnabled);
+  const [autoForward, setAutoForward] = useState<boolean>(false);
   const [tgTestStatus, setTgTestStatus] = useState<string | null>(null);
 
   // Keep refs & localStorage continuously synchronized so background 30s intervals never read stale state
@@ -1415,10 +1445,10 @@ export default function App() {
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (attempt > 0) {
-          await new Promise((resolve) => window.setTimeout(resolve, 650));
+          await new Promise((resolve) => window.setTimeout(resolve, 450));
         }
         const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 22_000);
+        const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
         try {
           const res = await fetch(endpoint, {
             method: 'GET',
@@ -1515,12 +1545,8 @@ export default function App() {
 
       supabaseProbeCompletedRef.current = true;
       const proxyDiag = diagnoseSupabaseFetchError(lastErr, endpoint);
-      console.error('[Supabase Sync Network Error]', {
-        endpoint,
-        online: typeof navigator !== 'undefined' ? navigator.onLine : undefined,
-        error: lastErr,
-        diagnostic: proxyDiag,
-      });
+      const errMessage =
+        lastErr instanceof Error ? `${lastErr.name}: ${lastErr.message}` : String(lastErr ?? 'Unknown error');
 
       if (isSupabaseBrowserConfigured()) {
         try {
@@ -1529,9 +1555,20 @@ export default function App() {
           firestoreSyncedOnceRef.current = true;
           setFirestoreSyncError(null);
           setFirestoreSyncStatus('synced');
+          console.warn('[Supabase Sync Fallback OK]', {
+            endpoint,
+            diagnostic: proxyDiag,
+            error: errMessage,
+          });
           return 'configured_ok';
         } catch (directErr) {
           const directDiag = directErr instanceof Error ? directErr.message : String(directErr);
+          console.error('[Supabase Sync Network Error]', {
+            endpoint,
+            online: typeof navigator !== 'undefined' ? navigator.onLine : undefined,
+            error: errMessage,
+            diagnostic: `${proxyDiag} Direct fallback: ${directDiag}`,
+          });
           setFirestoreSyncStatus('error');
           setFirestoreSyncError({
             code: 'supabase-network-error',
@@ -1541,6 +1578,26 @@ export default function App() {
           return 'configured_error';
         }
       }
+
+      const isTransientNetworkError =
+        (lastErr instanceof DOMException && lastErr.name === 'AbortError') ||
+        /failed to fetch|load failed|networkerror/i.test(errMessage);
+
+      if (signalCenterRecordsRef.current.length > 0 && isTransientNetworkError) {
+        console.warn('[Supabase Sync Transient Retry]', {
+          endpoint,
+          error: errMessage,
+          diagnostic: proxyDiag,
+        });
+        return 'configured_ok';
+      }
+
+      console.error('[Supabase Sync Network Error]', {
+        endpoint,
+        online: typeof navigator !== 'undefined' ? navigator.onLine : undefined,
+        error: errMessage,
+        diagnostic: proxyDiag,
+      });
 
       if (supabaseConfiguredRef.current) {
         setFirestoreSyncStatus('error');
@@ -2081,134 +2138,48 @@ export default function App() {
         return { sent: false, res: { success: false, error: macroErr, messageId: undefined as number | undefined } };
       }
 
-      // 1. Prepend newSignal to index [0] (LATEST #1) in localStorage (asraful_vip_signals_v1)
-      //    and Dashboard feed immediately with telegramStatus: 'SENDING' ("SENDING...")
-      const sendingSignal = upsertSignalInStorageSync({
+      // Frontend Telegram sending & telegram_status mutations are disabled:
+      // notifications and telegram_status updates are handled solely by backend Edge Function (swift-function).
+      if (!options.forceManual) {
+        return {
+          sent: false,
+          saved: false,
+          res: {
+            success: false,
+            error: 'Automatic frontend Telegram dispatch is disabled (handled solely by swift-function).',
+            messageId: undefined as number | undefined,
+          },
+        };
+      }
+
+      const savedLocal = upsertSignalInStorageSync({
         ...newSignal,
-        telegramStatus: 'SENDING',
         telegramError: undefined,
       });
-      upsertSignalCenterRecord(sendingSignal);
-      // Persist immediately to Firestore on generation (never wait for Telegram response)
-      pushSignalToCloud(sendingSignal);
-      // Register live signal with the 24/7 server scanner so TP/SL continues tracking even if browser closes
-      void fetch('/api/scanner/track-signal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: sendingSignal.id,
-          symbol: sendingSignal.symbol,
-          exchange: sendingSignal.exchange,
-          direction: sendingSignal.direction,
-          confidence: sendingSignal.confidence,
-          entryPrice: sendingSignal.entryPrice,
-          recommendedLeverage: sendingSignal.recommendedLeverage,
-          marginMode: sendingSignal.marginMode,
-          stopLoss: sendingSignal.stopLoss,
-          originalStopLoss: sendingSignal.originalStopLoss ?? sendingSignal.stopLoss,
-          slTrailedToBreakeven: Boolean(sendingSignal.slTrailedToBreakeven),
-          tp1: sendingSignal.tpTargets?.[0]?.price ?? sendingSignal.tp1,
-          tp2: sendingSignal.tpTargets?.[1]?.price ?? sendingSignal.tp2,
-          tp3: sendingSignal.tpTargets?.[2]?.price ?? sendingSignal.tp3,
-          riskRewardRatio: sendingSignal.riskRewardRatio,
-          signalTier: sendingSignal.signalTier,
-          signalStatus: sendingSignal.signalStatus,
-          source: sendingSignal.source,
-          timeframe: sendingSignal.timeframe,
-          smcReason: sendingSignal.smcReason,
-          formattedDhakaTime: sendingSignal.formattedDhakaTime,
-          createdAt: sendingSignal.createdAt,
-        }),
-      }).catch(() => {});
+      upsertSignalCenterRecord(savedLocal);
       setIndicatorAccuracyState(
-        recordSignalTriggeredForIndicators(sendingSignal, enabledIndicatorsMapRef.current)
+        recordSignalTriggeredForIndicators(savedLocal, enabledIndicatorsMapRef.current)
       );
       playChime();
 
-      // 2. Immediately on the very next line (without waiting for React re-renders),
-      //    read botToken & chatId directly from localStorage and fire sendTelegramAlert with zero extra gates.
-      const stored = getTelegramConfigFromStorage();
-      const dispatchRes = await sendTelegramAlert(sendingSignal, {
-        forceManual: options.forceManual,
-        alreadyLocked: options.alreadyLocked ?? true,
-        overrideBotToken: stored.telegramBotToken,
-        overrideChatId: stored.telegramChatId,
-      });
-
-      // 3. Update that exact signal card's badge in real time to TG Sent ✓ (Auto) / TG Sent ✓ (Instant) or TG Failed: <error>
-      if (dispatchRes.success) {
-        const tgModeLabel = sendingSignal.source === 'AUTO_SCANNER' ? 'TG Sent ✓ (Auto)' : 'TG Sent ✓ (Instant)';
-        const sentSignal = upsertSignalInStorageSync({
-          ...sendingSignal,
-          telegramStatus: 'SENT',
-          messageId: dispatchRes.messageId,
-          telegramMessageId: dispatchRes.messageId,
-          newAlertSent: true,
-          telegramError: undefined,
-        });
-        upsertSignalCenterRecord(sentSignal);
-        pushSignalToCloud(sentSignal);
-        setLiveScanLog((prev) => ({
-          ...prev,
-          broadcastTriggered: true,
-          lastError: undefined,
-          broadcastSummary: `⚡ ${tgModeLabel}: ${sentSignal.symbol} ${sentSignal.direction} (${sentSignal.confidence}%) • msg #${dispatchRes.messageId ?? 'OK'} (30m pair lock)`,
-        }));
-        if (options.forceManual) {
-          setSignalCenterAlert({
-            type: 'success',
-            message: `${tgModeLabel} — ${sentSignal.symbol} ${sentSignal.direction} (${sentSignal.confidence}%) • Message ID #${dispatchRes.messageId}`,
-          });
-        }
-        return { sent: true, saved: true, res: dispatchRes };
-      }
-
-      if (dispatchRes.skippedReason === 'AUTO_BROADCAST_DISABLED' || dispatchRes.skippedReason === 'MISSING_CREDENTIALS') {
-        const pendingSignal = upsertSignalInStorageSync({
-          ...sendingSignal,
-          telegramStatus: 'PENDING',
-          telegramError: dispatchRes.error,
-        });
-        upsertSignalCenterRecord(pendingSignal);
-        pushSignalToCloud(pendingSignal);
-        setLiveScanLog((prev) => ({
-          ...prev,
-          broadcastTriggered: false,
-          broadcastSummary:
-            dispatchRes.skippedReason === 'MISSING_CREDENTIALS'
-              ? `⚡ Saved ${pendingSignal.symbol} ${pendingSignal.direction} (Configure Bot Token & Chat ID in Telegram Settings)`
-              : `⚡ Saved ${pendingSignal.symbol} ${pendingSignal.direction} (Auto-Forward is OFF)`,
-        }));
-        if (options.forceManual) {
-          setSignalCenterAlert({
-            type: 'success',
-            message: `Signal saved to Signals & Portfolio (${pendingSignal.symbol} ${pendingSignal.direction}). Telegram forward skipped: ${dispatchRes.error}`,
-          });
-        }
-        return { sent: false, saved: true, res: dispatchRes };
-      }
-
-      const errMsg = dispatchRes.error || 'Telegram dispatch failed';
-      const failedSignal = upsertSignalInStorageSync({
-        ...sendingSignal,
-        telegramStatus: 'FAILED',
-        telegramError: errMsg,
-      });
-      upsertSignalCenterRecord(failedSignal);
-      pushSignalToCloud(failedSignal);
+      const backendOnlyMsg =
+        'Telegram notifications & telegram_status are handled solely by the backend Edge Function (swift-function).';
       setLiveScanLog((prev) => ({
         ...prev,
         broadcastTriggered: false,
-        lastError: errMsg,
-        broadcastSummary: `TG Failed (${failedSignal.symbol}): ${errMsg}`,
+        broadcastSummary: `⚡ Saved ${savedLocal.symbol} ${savedLocal.direction} locally (${backendOnlyMsg})`,
       }));
       setSignalCenterAlert({
-        type: 'error',
-        message: `TG Failed (${failedSignal.symbol}): ${errMsg}`,
+        type: 'info',
+        message: `Saved ${savedLocal.symbol} ${savedLocal.direction} locally. ${backendOnlyMsg}`,
       });
-      return { sent: false, saved: true, res: dispatchRes };
+      return {
+        sent: false,
+        saved: true,
+        res: { success: false, error: backendOnlyMsg, messageId: undefined as number | undefined },
+      };
     },
-    [pushSignalToCloud, upsertSignalCenterRecord]
+    [upsertSignalCenterRecord]
   );
 
   // Full 11-pair multi-coin auto-scanner routed through unified dispatchNewSignal
@@ -2522,8 +2493,8 @@ export default function App() {
             });
           }
         },
-        onQualifiedSignalTriggered: async (signal) => {
-          await dispatchNewSignal(signal, { alreadyLocked: true });
+        onQualifiedSignalTriggered: async () => {
+          // Disabled: only backend CLASSIC_SCANNER (serverScannerWorker.ts) generates and writes signals.
         },
       },
       speedMode,
@@ -2604,7 +2575,6 @@ export default function App() {
   // Always merges live 24/7 server-discovered signals AND catches up any TP/SL hits that occurred
   // while the app or browser was closed or offline using real exchange candle high/low history.
   const syncedServerSignalIdsRef = useRef<Set<string>>(new Set());
-  const registeredActiveServerIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     let active = true;
@@ -2661,7 +2631,7 @@ export default function App() {
               raw.telegramStatus === 'SENT' || raw.telegramStatus === 'FAILED'
                 ? raw.telegramStatus
                 : 'PENDING',
-            source: 'AUTO_SCANNER',
+            source: 'CLASSIC_SCANNER',
             timeframe: String(raw.timeframe || '15m'),
             smcReason: String(raw.smcReason || '24/7 Server Bot Multi-Pillar Signal'),
             formattedDhakaTime: String(raw.formattedDhakaTime || ''),
@@ -2862,52 +2832,9 @@ export default function App() {
       try {
         const currentSignals = signalCenterRecordsRef.current;
         const activeSignals = currentSignals
-          .filter((s) => s.signalStatus === 'ACTIVE' || s.signalStatus === 'TP HIT')
+          .filter((s) => s.signalStatus === 'ACTIVE' && !s.closedAt)
           .slice(0, 60);
         if (activeSignals.length === 0 || !active) return;
-
-        // Ensure every active signal is registered with the 24/7 server worker so monitoring persists after browser close
-        for (const sig of activeSignals) {
-          if (!registeredActiveServerIdsRef.current.has(sig.id)) {
-            registeredActiveServerIdsRef.current.add(sig.id);
-            void fetch('/api/scanner/track-signal', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                id: sig.id,
-                symbol: sig.symbol,
-                exchange: sig.exchange,
-                direction: sig.direction,
-                confidence: sig.confidence,
-                entryPrice: sig.entryPrice || sig.entry,
-                recommendedLeverage: sig.recommendedLeverage || 10,
-                marginMode: sig.marginMode || 'CROSS',
-                stopLoss: sig.stopLoss,
-                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
-                slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
-                tp1Hit: Boolean(sig.tp1Hit),
-                tp1HitAt: sig.tp1HitAt,
-                highSinceSignal: sig.highSinceSignal,
-                lowSinceSignal: sig.lowSinceSignal,
-                tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
-                tp2: sig.tpTargets?.[1]?.price ?? sig.tp2,
-                tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
-                riskRewardRatio: sig.riskRewardRatio,
-                signalTier: sig.signalTier,
-                signalStatus: sig.signalStatus,
-                source: sig.source,
-                timeframe: sig.timeframe,
-                smcReason: sig.smcReason,
-                formattedDhakaTime: sig.formattedDhakaTime,
-                createdAt: sig.createdAt,
-                maxFavorableExcursionPct: sig.maxFavorableExcursionPct,
-                timeStopTriggered: Boolean(sig.timeStopTriggered),
-                earlyExitReason: sig.earlyExitReason,
-                slBasisLabel: sig.slBasisLabel,
-              }),
-            }).catch(() => {});
-          }
-        }
 
         const res = await fetch('/api/scanner/reconcile-signals', {
           method: 'POST',
@@ -2924,7 +2851,7 @@ export default function App() {
               tp1: sig.tpTargets?.[0]?.price ?? sig.tp1,
               tp2: sig.tpTargets?.[1]?.price ?? sig.tp2,
               tp3: sig.tpTargets?.[2]?.price ?? sig.tp3,
-              recommendedLeverage: sig.recommendedLeverage || 10,
+              recommendedLeverage: sig.recommendedLeverage || 5,
               slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven),
               tp1Hit: Boolean(sig.tp1Hit),
               tp1HitAt: sig.tp1HitAt,
@@ -2952,12 +2879,16 @@ export default function App() {
           let anyChanged = false;
           const next = prev.map((sig) => {
             const evalRes = resultMap.get(sig.id);
-            if (!evalRes || (sig.signalStatus !== 'ACTIVE' && sig.signalStatus !== 'TP HIT')) return sig;
+            if (!evalRes || sig.signalStatus !== 'ACTIVE' || Boolean(sig.closedAt)) return sig;
 
             const entry = sig.entryPrice || sig.entry || 0;
             const hitLevels: number[] = Array.isArray(evalRes.tpLevelsHit) ? evalRes.tpLevelsHit : [];
 
-            if (evalRes.signalStatus === 'CLOSED_BE_TP1' || evalRes.signalStatus === 'TP1_SECURED') {
+            if (
+              evalRes.signalStatus === 'CLOSED_BE_TP1' ||
+              evalRes.signalStatus === 'TP1_SECURED' ||
+              evalRes.signalStatus === 'TP HIT'
+            ) {
               anyChanged = true;
               const tp1At = sig.tp1HitAt || evalRes.hitAt || now;
               const updatedTargets = (sig.tpTargets || []).map((tp) => {
@@ -2967,116 +2898,57 @@ export default function App() {
                 }
                 return tp;
               });
-              const lev = sig.recommendedLeverage || 10;
+              const lev = Math.min(5, Math.max(1, sig.recommendedLeverage || 5));
               const nextMfe = Math.max(
                 sig.maxFavorableExcursionPct ?? 0,
                 Number(evalRes.maxFavorableExcursionPct) || 0
               );
-              const tp1Price = updatedTargets[0]?.price ?? sig.tp1 ?? entry;
-              const tp1Roi = entry > 0 ? Math.max(10, (Math.abs(tp1Price - entry) / entry) * lev * 100) : 10;
-              const lockedFinal =
-                typeof evalRes.finalRoiPct === 'number' && Number.isFinite(evalRes.finalRoiPct)
-                  ? evalRes.finalRoiPct
-                  : Number(Math.max(10, tp1Roi).toFixed(1));
-              const updatedSig: CentralSignalRecord = {
-                ...sig,
-                signalStatus: 'CLOSED_BE_TP1',
-                tp1Hit: true,
-                tp1HitAt: tp1At,
-                tpTargets: updatedTargets,
-                slTrailedToBreakeven: true,
-                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
-                stopLoss: roundCalcPrice(evalRes.updatedStopLoss ?? sig.stopLoss ?? entry),
-                slBasisLabel: evalRes.slBasisLabel || 'Closed @ BE ✓ (TP1 Secured)',
-                closedAt: evalRes.closedAt || evalRes.hitAt || now,
-                closedPrice: evalRes.closedPrice || evalRes.hitPrice || sig.stopLoss || entry,
-                closeReason: evalRes.closeReason || 'BE_SL_HIT_AFTER_TP1',
-                finalRoiPct: lockedFinal,
-                roiPct: lockedFinal,
-                peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev, lockedFinal).toFixed(1)),
-                maxFavorableExcursionPct: nextMfe,
-                highSinceSignal: Math.max(sig.highSinceSignal ?? entry, Number(evalRes.highSinceSignal) || entry),
-                lowSinceSignal: Math.min(sig.lowSinceSignal ?? entry, Number(evalRes.lowSinceSignal) > 0 ? Number(evalRes.lowSinceSignal) : entry),
-              };
-              changedSignals.push(updatedSig);
-              return updatedSig;
-            }
-
-            if (evalRes.signalStatus === 'TP HIT') {
-              anyChanged = true;
-              const tp1At = sig.tp1HitAt || evalRes.hitAt || now;
-              const updatedTargets = (sig.tpTargets || []).map((tp) => {
-                if (tp.hit) return tp;
-                if (hitLevels.includes(tp.level) || tp.level === 1) {
-                  return { ...tp, hit: true, hitTimestamp: tp1At };
-                }
-                return tp;
+              const feeMetrics = calculateTradeMetrics({
+                entryPrice: entry,
+                currentPrice: evalRes.closedPrice || evalRes.hitPrice || evalRes.livePrice || sig.tp1 || entry,
+                direction: sig.direction,
+                leverage: lev,
+                feeRate: getRoundTripFeeRate(),
               });
-              const lev = sig.recommendedLeverage || 10;
-              const nextMfe = Math.max(
-                sig.maxFavorableExcursionPct ?? 0,
-                Number(evalRes.maxFavorableExcursionPct) || 0
+              const lockedFinal = Number(
+                Math.max(10.0, typeof evalRes.finalRoiPct === 'number' && Number.isFinite(evalRes.finalRoiPct) ? evalRes.finalRoiPct : feeMetrics.netRoiPct).toFixed(2)
               );
-              const liveRoi =
-                typeof evalRes.livePrice === 'number' && evalRes.livePrice > 0 && entry > 0
-                  ? ((sig.direction === 'LONG' ? evalRes.livePrice - entry : entry - evalRes.livePrice) / entry) *
-                    lev *
-                    100
-                  : 10;
-              const peakRoi = Math.max(sig.peakRoiPct ?? 0, nextMfe * lev, liveRoi, 10);
+              const lockedExitPrice = evalRes.closedPrice || evalRes.hitPrice || feeMetrics.tpPrice || sig.tp1 || entry;
+              const peakRoi = Math.max(sig.peakRoiPct ?? 0, nextMfe * lev, lockedFinal, 10);
               const updatedSig: CentralSignalRecord = {
                 ...sig,
                 signalStatus: 'TP HIT',
                 tp1Hit: true,
                 tp1HitAt: tp1At,
                 tpTargets: updatedTargets,
-                slTrailedToBreakeven: true,
+                slTrailedToBreakeven: false,
                 originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
-                stopLoss: roundCalcPrice(entry),
-                slBasisLabel: 'Breakeven ✓ (10% ROI TP1 Hit)',
-                slPercent: '0.00',
-                slPercentAbs: '0.00',
-                slRoiPercent: '0.0',
-                roiPct: Number(Math.max(liveRoi, 10).toFixed(1)),
+                slBasisLabel: 'Auto-Closed @ +10.0% Net ROI',
+                closedAt: sig.closedAt || evalRes.closedAt || evalRes.hitAt || now,
+                closedPrice: lockedExitPrice,
+                closeReason: 'NET_TP_10',
+                finalRoiPct: lockedFinal,
+                roiPct: lockedFinal,
                 peakRoiPct: Number(peakRoi.toFixed(1)),
                 maxFavorableExcursionPct: nextMfe,
                 highSinceSignal: Math.max(sig.highSinceSignal ?? entry, Number(evalRes.highSinceSignal) || entry),
                 lowSinceSignal: Math.min(sig.lowSinceSignal ?? entry, Number(evalRes.lowSinceSignal) > 0 ? Number(evalRes.lowSinceSignal) : entry),
               };
               changedSignals.push(updatedSig);
-              return updatedSig;
-            }
-
-            if (evalRes.signalStatus === 'COMPLETED') {
-              // Enabling or touching BE protection must keep the trade ACTIVE/PENDING until TP1 or real SL hits
-              anyChanged = true;
-              const lev = sig.recommendedLeverage || 10;
-              const nextMfe = Math.max(
-                sig.maxFavorableExcursionPct ?? 0,
-                Number(evalRes.maxFavorableExcursionPct) || 0
-              );
-              const updatedSig: CentralSignalRecord = {
-                ...sig,
-                signalStatus: 'ACTIVE',
-                slTrailedToBreakeven: true,
-                originalStopLoss: sig.originalStopLoss ?? sig.stopLoss,
-                stopLoss: roundCalcPrice(evalRes.updatedStopLoss ?? entry),
-                slBasisLabel: evalRes.slBasisLabel || 'Breakeven+Fees ✓',
-                slPercent: '0.00',
-                slPercentAbs: '0.00',
-                slRoiPercent: '0.0',
-                peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev).toFixed(1)),
-                maxFavorableExcursionPct: nextMfe,
-                timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
-                earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason,
-              };
-              changedSignals.push(updatedSig);
+              void postSignalAutoClose({
+                signalId: sig.id,
+                status: 'WIN_10',
+                closeReason: 'NET_TP_10',
+                netRoiPct: lockedFinal,
+                closedPrice: lockedExitPrice,
+                closedAtMs: updatedSig.closedAt || now,
+              });
               return updatedSig;
             }
 
             if (evalRes.signalStatus === 'SL HIT') {
               anyChanged = true;
-              const lev = sig.recommendedLeverage || 10;
+              const lev = Math.min(5, Math.max(1, sig.recommendedLeverage || 5));
               const slPx = evalRes.closedPrice || evalRes.hitPrice || evalRes.livePrice || sig.stopLoss;
               const nextMfe = Math.max(
                 sig.maxFavorableExcursionPct ?? 0,
@@ -3085,19 +2957,18 @@ export default function App() {
               const slRoi =
                 typeof evalRes.finalRoiPct === 'number' && Number.isFinite(evalRes.finalRoiPct)
                   ? evalRes.finalRoiPct
-                  : entry > 0
-                  ? ((sig.direction === 'LONG' ? slPx - entry : entry - slPx) / entry) * lev * 100
-                  : 0;
+                  : -5.0;
               const updatedSig: CentralSignalRecord = {
                 ...sig,
                 signalStatus: 'SL HIT',
+                slTrailedToBreakeven: false,
                 slHitAt: evalRes.hitAt || now,
                 slHitPrice: slPx,
                 closedAt: evalRes.closedAt || evalRes.hitAt || now,
                 closedPrice: slPx,
-                closeReason: evalRes.closeReason || (sig.slTrailedToBreakeven ? 'BE_SL_HIT' : 'SL_HIT'),
-                finalRoiPct: Number(slRoi.toFixed(1)),
-                roiPct: Number(slRoi.toFixed(1)),
+                closeReason: evalRes.closeReason || 'NET_SL_5',
+                finalRoiPct: Number(slRoi.toFixed(2)),
+                roiPct: Number(slRoi.toFixed(2)),
                 peakRoiPct: Number(Math.max(sig.peakRoiPct ?? 0, nextMfe * lev).toFixed(1)),
                 maxFavorableExcursionPct: nextMfe,
                 highSinceSignal: Math.max(sig.highSinceSignal ?? entry, Number(evalRes.highSinceSignal) || entry),
@@ -3107,45 +2978,29 @@ export default function App() {
               return updatedSig;
             }
 
-            // Active management updates (15M >=1.2% MFE BE+Fees trail or >24-bar Time-Stop)
-            const beTrailed = Boolean(evalRes.slTrailedToBreakeven && !sig.slTrailedToBreakeven);
+            // Active management updates (MFE / Time-Stop only; break-even SL trailing is permanently disabled)
             const timeStopped = Boolean(evalRes.timeStopTriggered && !sig.timeStopTriggered);
             const nextMfe = Math.max(
               sig.maxFavorableExcursionPct ?? 0,
               Number(evalRes.maxFavorableExcursionPct) || 0
             );
             const mfeImproved = nextMfe > (sig.maxFavorableExcursionPct ?? 0);
-            if (!beTrailed && !timeStopped && !mfeImproved) return sig;
+            if (!timeStopped && !mfeImproved) return sig;
 
             anyChanged = true;
-            const nextSl =
-              typeof evalRes.updatedStopLoss === 'number' && evalRes.updatedStopLoss > 0
-                ? roundCalcPrice(evalRes.updatedStopLoss)
-                : sig.stopLoss;
             const updatedSig: CentralSignalRecord = {
               ...sig,
-              slTrailedToBreakeven: Boolean(sig.slTrailedToBreakeven || evalRes.slTrailedToBreakeven),
-              originalStopLoss:
-                beTrailed || (timeStopped && nextSl !== sig.stopLoss)
-                  ? sig.originalStopLoss ?? sig.stopLoss
-                  : sig.originalStopLoss,
-              stopLoss: nextSl,
-              slBasisLabel: evalRes.slBasisLabel || sig.slBasisLabel,
-              slPercent: beTrailed ? '0.00' : sig.slPercent,
-              slPercentAbs: beTrailed ? '0.00' : sig.slPercentAbs,
-              slRoiPercent: beTrailed ? '0.0' : sig.slRoiPercent,
+              slTrailedToBreakeven: false,
               peakRoiPct: Number(
-                Math.max(sig.peakRoiPct ?? 0, nextMfe * (sig.recommendedLeverage || 10)).toFixed(1)
+                Math.max(sig.peakRoiPct ?? 0, nextMfe * Math.min(5, Math.max(1, sig.recommendedLeverage || 5))).toFixed(1)
               ),
               maxFavorableExcursionPct: nextMfe,
               timeStopTriggered: Boolean(sig.timeStopTriggered || evalRes.timeStopTriggered),
               timeStopAlertAt: timeStopped ? now : sig.timeStopAlertAt,
               earlyExitReason: evalRes.earlyExitReason || sig.earlyExitReason,
             };
-            if (beTrailed || timeStopped) {
-              changedSignals.push(updatedSig);
-            }
             if (timeStopped) {
+              changedSignals.push(updatedSig);
               newlyStaleSignals.push(updatedSig);
             }
             return updatedSig;
@@ -3174,7 +3029,6 @@ export default function App() {
             newlyStaleSignals.forEach((staleSig) => {
               if (staleSig.timeStopAlertAt && Date.now() - staleSig.timeStopAlertAt > 15_000) return;
               const reason = staleSig.earlyExitReason || 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
-              void sendStaleTradeTelegramAlert(staleSig, reason);
               setSignalCenterAlert({
                 type: 'info',
                 message: `⏳ ${staleSig.symbol} ${staleSig.direction}: ${reason}`,
@@ -3276,8 +3130,7 @@ export default function App() {
     setSignalCenterRecords((prev) => {
       let anyChanged = false;
       const next = prev.map((sig) => {
-        const isRecoverableBe = sig.signalStatus === 'COMPLETED' && Boolean(sig.slTrailedToBreakeven);
-        if (sig.signalStatus !== 'ACTIVE' && sig.signalStatus !== 'TP HIT' && !isRecoverableBe) {
+        if (sig.signalStatus !== 'ACTIVE' || Boolean(sig.closedAt)) {
           return sig;
         }
         const sym = sig.symbol.toUpperCase();
@@ -3294,10 +3147,12 @@ export default function App() {
         }
 
         const isLong = sig.direction === 'LONG';
-        const sigLev = sig.recommendedLeverage || 10;
-        const signedLiveRoi = ((isLong ? livePx - entry : entry - livePx) / entry) * sigLev * 100;
+        const sigLev = Math.max(1, Number(sig.recommendedLeverage) || 5);
+        const activeFeeRate = getRoundTripFeeRate();
+        const feeOnMarginPct = activeFeeRate * sigLev * 100;
+        const signedLiveRoi = ((isLong ? livePx - entry : entry - livePx) / entry) * sigLev * 100 - feeOnMarginPct;
         const spotFavPct = Math.max(0, ((isLong ? livePx - entry : entry - livePx) / entry) * 100);
-        const liveRoiPct = spotFavPct * sigLev;
+        const liveRoiPct = spotFavPct * sigLev - feeOnMarginPct;
 
         const prevHigh = sig.highSinceSignal && sig.highSinceSignal > 0 ? sig.highSinceSignal : entry;
         const prevLow = sig.lowSinceSignal && sig.lowSinceSignal > 0 ? sig.lowSinceSignal : entry;
@@ -3314,7 +3169,8 @@ export default function App() {
         let targetsChanged = false;
         const updatedTargets = (sig.tpTargets || []).map((tp) => {
           if (tp.hit) return tp;
-          const reached = (isLong ? livePx >= tp.price : livePx <= tp.price) || (tp.level === 1 && liveRoiPct >= 10);
+          // Single +10% fee-adjusted Net ROI target rule: never mark TP2/TP3+ targets hit after closing.
+          const reached = tp.level === 1 && liveRoiPct >= 10;
           if (reached) {
             targetsChanged = true;
             return { ...tp, hit: true, hitTimestamp: now };
@@ -3325,16 +3181,12 @@ export default function App() {
         const tp1AlreadyHit =
           Boolean(sig.tp1Hit) ||
           Boolean(sig.tp1HitAt) ||
-          sig.signalStatus === 'TP HIT' ||
           Boolean(sig.tpTargets?.[0]?.hit);
         const tp1JustHitNow = !tp1AlreadyHit && (Boolean(updatedTargets[0]?.hit) || liveRoiPct >= 10);
         const tp1Hit = tp1AlreadyHit || tp1JustHitNow;
         const anyTpHit = updatedTargets.some((t) => Boolean(t.hit)) || tp1Hit;
 
-        let nextStatus: CentralSignalRecord['signalStatus'] =
-          sig.signalStatus === 'COMPLETED' && Boolean(sig.slTrailedToBreakeven)
-            ? 'ACTIVE'
-            : sig.signalStatus;
+        let nextStatus: CentralSignalRecord['signalStatus'] = sig.signalStatus;
         let slTrailedToBreakeven = Boolean(sig.slTrailedToBreakeven);
         let nextStopLoss = sig.stopLoss;
         let nextOriginalSl = sig.originalStopLoss;
@@ -3353,71 +3205,8 @@ export default function App() {
         let nextTimeStopAlertAt = sig.timeStopAlertAt;
         let nextEarlyExitReason = sig.earlyExitReason;
 
-        if (tp1Hit) {
-          if (sig.signalStatus === 'ACTIVE' || isRecoverableBe) {
-            nextStatus = 'TP HIT';
-          }
-          // Automatically trail Stop-Loss to breakeven once TP1 (10% ROI) locks Win status
-          if (!slTrailedToBreakeven || (isLong ? nextStopLoss < entry : nextStopLoss > entry)) {
-            slTrailedToBreakeven = true;
-            nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
-            nextStopLoss = roundCalcPrice(entry);
-            nextSlBasisLabel = 'Breakeven ✓ (10% ROI TP1 Hit)';
-            nextSlPercent = '0.00';
-            nextSlPercentAbs = '0.00';
-            nextSlRoiPercent = '0.0';
-          }
-        } else {
-          // Rule 4A: For 15M signals, if spot MFE >= +1.2% OR >= 50% of TP1 distance, lock SL at Entry + fee buffer
-          const tp1Price = updatedTargets[0]?.price ?? sig.tp1 ?? 0;
-          const tp1DistPct = tp1Price > 0 && entry > 0 ? (Math.abs(tp1Price - entry) / entry) * 100 : 0;
-          if (
-            is15m &&
-            !anyTpHit &&
-            !slTrailedToBreakeven &&
-            nextStatus === 'ACTIVE' &&
-            (nextMfe >= 1.2 || (tp1DistPct > 0 && nextMfe >= 0.5 * tp1DistPct))
-          ) {
-            slTrailedToBreakeven = true;
-            nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
-            nextStopLoss = roundCalcPrice(entry * (isLong ? 1.001 : 0.999));
-            nextSlBasisLabel = 'Breakeven+Fees ✓ (1.2% MFE / 50% TP1)';
-            nextSlPercent = '0.00';
-            nextSlPercentAbs = '0.00';
-            nextSlRoiPercent = '0.0';
-          }
-
-          // Rule 4B: 15M Time-Stop (> 24 bars = 6 hours without hitting TP1)
-          const TIME_STOP_15M_MS = 24 * 15 * 60_000;
-          if (
-            is15m &&
-            !anyTpHit &&
-            nextStatus === 'ACTIVE' &&
-            now - sig.createdAt > TIME_STOP_15M_MS &&
-            !nextTimeStopTriggered
-          ) {
-            nextTimeStopTriggered = true;
-            nextTimeStopAlertAt = now;
-            nextEarlyExitReason = 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
-            if (!slTrailedToBreakeven) {
-              if (spotFavPct >= 0.25) {
-                slTrailedToBreakeven = true;
-                nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
-                nextStopLoss = roundCalcPrice(entry * (isLong ? 1.001 : 0.999));
-                nextSlBasisLabel = 'Time-Stop BE+Fees Tightened (>6h)';
-                nextSlPercent = '0.00';
-                nextSlPercentAbs = '0.00';
-                nextSlRoiPercent = '0.0';
-              } else if (Number.isFinite(nextStopLoss) && nextStopLoss > 0) {
-                nextOriginalSl = sig.originalStopLoss ?? sig.stopLoss;
-                nextStopLoss = roundCalcPrice((nextStopLoss + entry) / 2);
-                nextSlBasisLabel = 'Time-Stop SL Tightened (>6h)';
-              }
-            }
-          }
-        }
-
-        // Fee-adjusted immediate auto-close via shared calculateTradeMetrics() (+10% Net / -5% Net)
+        // Fee-adjusted immediate auto-close via shared calculateTradeMetrics() (+10% Net / -5% Net).
+        // Breakeven trailing & BE_SL_HIT_AFTER_TP1 logic removed permanently.
         const liveFeeMetrics = calculateTradeMetrics({
           entryPrice: entry,
           currentPrice: livePx,
@@ -3428,83 +3217,91 @@ export default function App() {
           lowSinceSignal: nextLowSinceSignal,
           status: nextStatus,
           closeReason: nextCloseReason,
-          slTrailedToBreakeven,
+          slTrailedToBreakeven: false,
           roi10Hit: tp1Hit,
           nowMs: now,
         });
 
-        if (liveFeeMetrics.autoCloseAction === 'WIN_10') {
+        if (tp1Hit || liveFeeMetrics.autoCloseAction === 'WIN_10' || liveFeeMetrics.status === 'WIN_10') {
           nextStatus = 'TP HIT';
-          nextClosedAt = now;
-          nextClosedPrice = liveFeeMetrics.closedPrice ?? livePx;
+          slTrailedToBreakeven = false;
+          nextSlBasisLabel = 'Auto-Closed @ +10.0% Net ROI';
+          nextClosedAt = sig.closedAt || sig.tp1HitAt || now;
+          nextClosedPrice = liveFeeMetrics.closedPrice ?? liveFeeMetrics.tpPrice ?? livePx;
           nextCloseReason = 'NET_TP_10';
-          nextFinalRoiPct = liveFeeMetrics.lockedNetRoiPct ?? 10.0;
+          nextFinalRoiPct = Number(Math.max(10.0, liveFeeMetrics.lockedNetRoiPct ?? liveFeeMetrics.netRoiPct ?? 10.0).toFixed(2));
           void postSignalAutoClose({
             signalId: sig.id,
             status: 'WIN_10',
             closeReason: 'NET_TP_10',
             netRoiPct: nextFinalRoiPct,
             closedPrice: nextClosedPrice,
-            closedAtMs: now,
+            closedAtMs: nextClosedAt,
           });
         } else if (liveFeeMetrics.autoCloseAction === 'LOSS_5') {
           nextStatus = 'SL HIT';
+          slTrailedToBreakeven = false;
+          nextSlBasisLabel = 'Auto-Closed @ -5.0% Net SL';
           nextSlHitAt = sig.slHitAt || now;
-          nextSlHitPrice = liveFeeMetrics.closedPrice ?? livePx;
+          nextSlHitPrice = liveFeeMetrics.slPrice > 0 ? liveFeeMetrics.slPrice : livePx;
+          nextStopLoss = nextSlHitPrice;
+          nextOriginalSl = nextSlHitPrice;
           nextClosedAt = now;
-          nextClosedPrice = liveFeeMetrics.closedPrice ?? livePx;
+          nextClosedPrice = nextSlHitPrice;
           nextCloseReason = 'NET_SL_5';
-          nextFinalRoiPct = liveFeeMetrics.lockedNetRoiPct ?? -5.0;
+          nextFinalRoiPct = -5.0;
           void postSignalAutoClose({
             signalId: sig.id,
             status: 'LOSS_5',
             closeReason: 'NET_SL_5',
-            netRoiPct: nextFinalRoiPct,
+            netRoiPct: -5.0,
             closedPrice: nextClosedPrice,
             closedAtMs: now,
           });
         } else {
-          // GLOBAL ACTIVE SL / BREAK-EVEN CLOSURE (NEVER skipped when tp1Hit === true or slTrailedToBreakeven === true!)
+          // ALWAYS cap SL at the fee-adjusted -5.0% Net SL price (even if legacy stop_loss sits wider!)
           const activeSlPrice =
-            Number.isFinite(nextStopLoss) && nextStopLoss > 0
+            Number.isFinite(liveFeeMetrics.slPrice) && liveFeeMetrics.slPrice > 0
+              ? liveFeeMetrics.slPrice
+              : Number.isFinite(nextStopLoss) && nextStopLoss > 0
               ? nextStopLoss
               : Number(nextOriginalSl ?? sig.originalStopLoss ?? 0);
-          const slOrBeBreached =
+          const isStoredSlWider =
+            Number.isFinite(activeSlPrice) &&
+            activeSlPrice > 0 &&
+            Number.isFinite(nextStopLoss) &&
+            nextStopLoss > 0 &&
+            (isLong ? nextStopLoss < activeSlPrice : nextStopLoss > activeSlPrice);
+          if (isStoredSlWider) {
+            nextStopLoss = activeSlPrice;
+            nextOriginalSl = activeSlPrice;
+          }
+          const slBreached =
             !tp1JustHitNow &&
             Number.isFinite(activeSlPrice) &&
             activeSlPrice > 0 &&
-            (isLong ? livePx <= activeSlPrice : livePx >= activeSlPrice);
+            (liveFeeMetrics.netRoiPct <= -5.0 || (isLong ? livePx <= activeSlPrice : livePx >= activeSlPrice));
 
-          if (slOrBeBreached) {
-            if (tp1Hit) {
-              const tp1TargetPx = updatedTargets[0]?.price ?? sig.tp1 ?? entry;
-              const tp1TargetRoi =
-                entry > 0 ? Math.max(10, (Math.abs(tp1TargetPx - entry) / entry) * sigLev * 100) : 10;
-              const realizedBeRoi =
-                entry > 0
-                  ? ((isLong ? activeSlPrice - entry : entry - activeSlPrice) / entry) * sigLev * 100
-                  : 0;
-              nextStatus = 'CLOSED_BE_TP1';
-              nextSlBasisLabel = 'Closed @ BE ✓ (TP1 Secured)';
-              nextClosedAt = now;
-              nextClosedPrice = activeSlPrice;
-              nextCloseReason = 'BE_SL_HIT_AFTER_TP1';
-              nextFinalRoiPct = Number(Math.max(10, tp1TargetRoi, realizedBeRoi).toFixed(2));
-            } else if (slTrailedToBreakeven) {
-              nextStatus = 'CLOSED_BE';
-              nextClosedAt = now;
-              nextClosedPrice = livePx;
-              nextCloseReason = 'BE_SL_HIT';
-              nextFinalRoiPct = Number(liveFeeMetrics.netRoiPct.toFixed(2));
-            } else {
-              nextStatus = 'SL HIT';
-              nextSlHitAt = sig.slHitAt || now;
-              nextSlHitPrice = livePx;
-              nextClosedAt = now;
-              nextClosedPrice = livePx;
-              nextCloseReason = 'NET_SL_5';
-              nextFinalRoiPct = Number(liveFeeMetrics.netRoiPct.toFixed(2));
-            }
+          if (slBreached) {
+            nextStatus = 'SL HIT';
+            slTrailedToBreakeven = false;
+            nextSlBasisLabel = 'Auto-Closed @ -5.0% Net SL';
+            nextSlHitAt = sig.slHitAt || now;
+            nextSlHitPrice = activeSlPrice;
+            nextStopLoss = activeSlPrice;
+            nextOriginalSl = activeSlPrice;
+            nextClosedAt = now;
+            nextClosedPrice = activeSlPrice;
+            nextCloseReason = 'NET_SL_5';
+            nextFinalRoiPct = -5.0;
+            void postSignalAutoClose({
+              signalId: sig.id,
+              status: 'LOSS_5',
+              closeReason: 'NET_SL_5',
+              netRoiPct: -5.0,
+              closedPrice: nextClosedPrice,
+              closedAtMs: now,
+            });
           }
         }
 
@@ -3596,7 +3393,6 @@ export default function App() {
             staleAlertQueue.forEach((staleSig) => {
               const reason =
                 staleSig.earlyExitReason || 'EARLY_EXIT / STALE_TRADE (>24 15M bars / 6h without TP1)';
-              void sendStaleTradeTelegramAlert(staleSig, reason);
               setSignalCenterAlert({
                 type: 'info',
                 message: `⏳ ${staleSig.symbol} ${staleSig.direction}: ${reason}`,
@@ -4717,27 +4513,9 @@ export default function App() {
   const latestSignalRecord: CentralSignalRecord | null = signalCenterRecords[0] || null;
 
   const handleTestTelegram = async () => {
-    if (!latestSignalRecord) {
-      setTgTestStatus('Error: No signal exists in Signal Center to send.');
-      return;
-    }
-
-    saveTelegramConfigToStorage({
-      botToken: telegramToken,
-      chatId: telegramChatId,
-      autoBroadcastEnabled: autoForward,
-      minConfidence,
-    });
-
-    setTgTestStatus(`Dispatching latest Signal Center card (${latestSignalRecord.symbol} ${latestSignalRecord.direction} • ${latestSignalRecord.confidence}%) to Telegram...`);
-
-    const outcome = await dispatchNewSignal(latestSignalRecord, { forceManual: true });
-
-    if (outcome.sent) {
-      setTgTestStatus(`TG Sent ✓ (Instant) — ${latestSignalRecord.symbol} ${latestSignalRecord.direction} delivered! Message ID: #${outcome.res.messageId}`);
-    } else {
-      setTgTestStatus(`Error: ${outcome.res.error || 'Telegram dispatch failed'}`);
-    }
+    setTgTestStatus(
+      'Signal Telegram alerts & telegram_status updates are handled solely by the backend Supabase Edge Function (swift-function). PENDING/old signals are never sent from the UI.'
+    );
   };
 
   const handleGenerateTestSignal = async () => {
@@ -5064,6 +4842,12 @@ export default function App() {
     async (
       params: GenerateAnalyticsSignalParams
     ): Promise<{ generated: boolean; message: string }> => {
+      if (params.autoTriggered) {
+        return {
+          generated: false,
+          message: 'Frontend auto-triggered signals & Telegram dispatch are disabled (handled solely by swift-function).',
+        };
+      }
       const symUpper = params.symbol.toUpperCase();
       const tfLower = (params.timeframe || '15m').toLowerCase();
 
@@ -5868,6 +5652,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('pro-suite')}
+              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                activeTab === 'pro-suite'
+                  ? 'text-emerald-300 font-semibold'
+                  : 'text-emerald-400/90 hover:text-emerald-200'
+              }`}
+            >
+              Pro Suite
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('indicators')}
               className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 activeTab === 'indicators' || activeTab === 'technical-matrix'
@@ -5875,7 +5670,7 @@ export default function App() {
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Indicators
+              {allIndicatorsStopped ? 'Indicators (OFF)' : 'Indicators'}
             </button>
             <button
               type="button"
@@ -5914,13 +5709,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                // Keep signal scanning active (autoScanEnabled stays true) even when alerts/sound are muted.
                 setAutoForward((prev) => {
                   const next = !prev;
                   setSoundEnabled(next);
-                  if (next && !autoScanEnabled) {
-                    setAutoScanEnabled(true);
-                  }
                   return next;
                 });
               }}
@@ -5931,12 +5722,12 @@ export default function App() {
               }`}
               title={
                 autoForward
-                  ? 'Alerts & Sound ON — signals are generated, logged, and alerted (click to mute alerts only)'
-                  : 'Alerts & Sound OFF — signals are STILL generated and logged in background'
+                  ? 'UI Sound ON — Telegram alerts & telegram_status are handled solely by backend swift-function'
+                  : 'UI Sound OFF — Telegram alerts & telegram_status are handled solely by backend swift-function'
               }
             >
               <BellRing className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">{autoForward ? 'Alerts ON' : 'Alerts OFF'}</span>
+              <span className="hidden sm:inline">{autoForward ? 'Sound ON' : 'Sound OFF'}</span>
               <span className="sm:hidden">{autoForward ? 'ON' : 'OFF'}</span>
             </button>
 
@@ -5965,6 +5756,8 @@ export default function App() {
           { id: 'signal-center', label: 'Signals', icon: Zap, badge: unreadSignalsCount > 0 ? String(unreadSignalsCount) : undefined, bottomNavDuplicate: true },
           { id: 'scanner', label: 'Scanner', icon: Search },
           { id: 'portfolio-overview', label: 'Portfolio', icon: PieChart, bottomNavDuplicate: true },
+          { id: 'pro-suite', label: 'Pro Suite', icon: Flame },
+          { id: 'deltariver', label: 'DeltaRiver', icon: Layers },
           { id: 'technical-analysis', label: 'Analytics', icon: BarChart2, bottomNavDuplicate: true },
           { id: 'auto-trading', label: 'Auto Trading', icon: Bot },
           { id: 'rankings', label: 'ROI', icon: Trophy },
@@ -7357,7 +7150,12 @@ export default function App() {
             onOpenTelegramSettings={() => setShowSettings(true)}
             onOpenCornixSettings={() => setShowCornixSettings(true)}
             onSendTestSignal={handleGenerateTestSignal}
-            onResendSignal={(sig) => dispatchNewSignal(sig, { forceManual: true })}
+            onResendSignal={(sig) => {
+              setSignalCenterAlert({
+                type: 'info',
+                message: `${sig.symbol}: telegram_status & Telegram notifications are handled solely by backend Edge Function (swift-function).`,
+              });
+            }}
             onSelectSignal={(sig) => setSelectedSignalDetail(sig)}
             cornixExchange={cornixExchange}
             cornixLeverage={cornixLeverage}
@@ -7425,6 +7223,32 @@ export default function App() {
             }}
           />
         </main>
+      ) : activeTab === 'pro-suite' ? (
+        <ProOrderflowSuiteWorkspace
+          discoveredPairs={discoveredPairs}
+          selectedSymbol={selectedSymbol}
+          onSelectSymbol={(sym) => {
+            setSelectedSymbol(sym);
+            setUseFallback(false);
+          }}
+          allIndicatorsStopped={allIndicatorsStopped}
+          onStopAllIndicators={handleStopAllIndicators}
+          onRestoreIndicators={handleRestoreAllIndicators}
+          onOpenDeltaRiverCluster={() => setActiveTab('deltariver')}
+          onBackToDashboard={() => setActiveTab('dashboard')}
+        />
+      ) : activeTab === 'deltariver' ? (
+        <DeltaRiverWorkspace
+          discoveredPairs={discoveredPairs}
+          selectedSymbol={selectedSymbol}
+          onSelectSymbol={(sym) => {
+            setSelectedSymbol(sym);
+            setUseFallback(false);
+          }}
+          livePrices={rtStats.livePrices}
+          newsSentinel={newsSentinel}
+          onBackToDashboard={() => setActiveTab('dashboard')}
+        />
       ) : activeTab === 'settings' ? (
         <main className="flex-1 p-3 sm:p-4 lg:p-8 max-w-[1400px] mx-auto w-full space-y-6">
           <div className="flex items-center justify-between pb-2 border-b border-slate-800">
@@ -8695,8 +8519,8 @@ export default function App() {
                   <div className="text-white font-bold mt-1">{p10Wins} TP / {p10Losses} SL</div>
                 </div>
                 <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                  <div className="text-slate-400 text-[10px]">CLOUD FEED MODE</div>
-                  <div className="text-emerald-400 font-bold mt-1">Read-Only (Server-First)</div>
+                  <div className="text-slate-400 text-[10px]">ACTIVE SCANNER ENGINE</div>
+                  <div className="text-emerald-400 font-bold mt-1">CLASSIC_SCANNER (5x · Unlimited)</div>
                 </div>
               </div>
             </div>
@@ -9299,15 +9123,14 @@ export default function App() {
 
               <div className="bg-[#12161F] p-4 rounded-xl border border-slate-800 flex items-center justify-between">
                 <div>
-                  <div className="text-slate-400 text-[10px]">TELEGRAM BROADCASTING</div>
-                  <div className="text-emerald-400 font-bold mt-0.5">{telegramBroadcastActive ? 'ENABLED' : 'DISABLED'}</div>
+                  <div className="text-slate-400 text-[10px]">FRONTEND TELEGRAM DISPATCH</div>
+                  <div className="text-cyan-400 font-bold mt-0.5">
+                    {telegramBroadcastActive ? 'DISABLED (UI)' : 'BACKEND ONLY (swift-function)'}
+                  </div>
                 </div>
-                <button
-                  onClick={() => setTelegramBroadcastActive(!telegramBroadcastActive)}
-                  className={`px-3 py-1.5 rounded-lg font-bold text-[11px] ${telegramBroadcastActive ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-slate-300'}`}
-                >
-                  {telegramBroadcastActive ? 'Disable' : 'Enable'}
-                </button>
+                <span className="px-2.5 py-1 rounded-lg font-bold text-[10px] bg-slate-800 text-cyan-300 border border-slate-700">
+                  Edge Function Managed
+                </span>
               </div>
 
               <div className="bg-[#12161F] p-4 rounded-xl border border-slate-800 space-y-1">
@@ -9432,8 +9255,8 @@ export default function App() {
                 </div>
               </div>
               <div className="bg-[#12161F] p-3 rounded-xl border border-slate-800">
-                <div className="text-slate-400 text-[10px]">CLOUD FEED MODE</div>
-                <div className="text-emerald-400 font-bold mt-1">Read-Only (Server-First)</div>
+                <div className="text-slate-400 text-[10px]">ACTIVE SCANNER ENGINE</div>
+                <div className="text-emerald-400 font-bold mt-1">CLASSIC_SCANNER (5x · Unlimited)</div>
               </div>
             </div>
 
@@ -9523,8 +9346,8 @@ export default function App() {
               </div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
-              <div className="text-slate-400 text-[10px]">CLOUD FEED MODE</div>
-              <div className="text-emerald-400 font-bold mt-1">READ-ONLY (SERVER-FIRST)</div>
+              <div className="text-slate-400 text-[10px]">ACTIVE SCANNER ENGINE</div>
+              <div className="text-emerald-400 font-bold mt-1">CLASSIC_SCANNER ONLY</div>
             </div>
             <div className="bg-[#151A23] border border-slate-800 p-4 rounded-xl">
               <div className="text-slate-400 text-[10px]">SUCCESSFUL BROADCASTS</div>
@@ -9929,9 +9752,6 @@ export default function App() {
                   isHighlighted={highlightedSignalId === sig.id}
                   orderflowAlert={activeOrderflowAlerts[sig.id]}
                   onSelect={(selected) => setSelectedSignalDetail(selected)}
-                  onResendTelegram={(target) => {
-                    dispatchNewSignal(target, { forceManual: true });
-                  }}
                   onOpenSlFailureAnalysis={handleOpenSlFailureAnalysis}
                   onOpenTpWinAnalysis={handleOpenTpWinAnalysis}
                 />
@@ -11224,16 +11044,14 @@ export default function App() {
 
               <div className="flex items-center justify-between pt-2 border-t border-slate-800">
                 <div>
-                  <div className="font-medium text-white">Auto-Forward Signals to Telegram</div>
-                  <div className="text-[11px] text-slate-400">Enables automatic background pushing with anti-spam cooldown</div>
+                  <div className="font-medium text-white">Frontend Auto-Broadcast &amp; PENDING Flush</div>
+                  <div className="text-[11px] text-slate-400">
+                    Permanently disabled in UI — Telegram alerts &amp; telegram_status are handled solely by backend swift-function
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setAutoForward(!autoForward)}
-                  className={`w-12 h-6 rounded-full transition-colors relative p-1 ${autoForward ? 'bg-emerald-500' : 'bg-slate-700'}`}
-                >
-                  <div className={`w-4 h-4 rounded-full bg-white transition-transform ${autoForward ? 'translate-x-6' : 'translate-x-0'}`} />
-                </button>
+                <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold text-cyan-300 shrink-0">
+                  Backend Only
+                </span>
               </div>
 
               {/* Asraful Crypto Signal Post Preview — Bound 1-to-1 to Signal Center signals[0] */}
@@ -11549,29 +11367,9 @@ export default function App() {
                   </a>
                 )}
               </div>
-                <button
-                onClick={async () => {
-                  const res = await sendTelegramAlert(selectedSignalDetail, { forceManual: true });
-                  if (res.success) {
-                    const updated = { ...selectedSignalDetail, telegramStatus: 'SENT' as const, messageId: res.messageId, telegramError: undefined };
-                    upsertSignalCenterRecord(updated);
-                    pushSignalToCloud(updated);
-                    setSelectedSignalDetail(updated);
-                    setSignalCenterAlert({ type: 'success', message: `Sent ${updated.symbol} ${updated.direction} to Telegram (msg #${res.messageId})` });
-                  } else if (res.skippedReason === 'WAIT_FOR_RETEST_HOLD') {
-                    setSignalCenterAlert({ type: 'info', message: res.error || 'Signal held while Setup Status is WAIT FOR RETEST / CLOSE.' });
-                  } else {
-                    const updated = { ...selectedSignalDetail, telegramStatus: 'FAILED' as const, telegramError: res.error };
-                    upsertSignalCenterRecord(updated);
-                    pushSignalToCloud(updated);
-                    setSelectedSignalDetail(updated);
-                    setSignalCenterAlert({ type: 'error', message: `Telegram Error: ${res.error}` });
-                  }
-                }}
-                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5"
-              >
-                <Send className="w-3.5 h-3.5" /> Broadcast Exact VIP Signal to Telegram
-              </button>
+                <span className="px-3.5 py-2 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-300 font-semibold text-xs flex items-center gap-1.5">
+                  <Send className="w-3.5 h-3.5 text-cyan-400" /> Telegram alerts managed solely by swift-function
+                </span>
               {(selectedSignalDetail.signalStatus === 'TP HIT' ||
                 selectedSignalDetail.signalStatus === 'CLOSED_BE_TP1' ||
                 selectedSignalDetail.signalStatus === 'TP1_SECURED' ||

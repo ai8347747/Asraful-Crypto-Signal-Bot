@@ -150,6 +150,7 @@ export class RealtimeTickEngine {
   private priceSource: ExchangePriceSource = 'AUTO';
   private coverageMode: ScanCoverageMode = 'TOP_100';
   private autoScanEnabled = true;
+  private readonly clientSignalEmissionDisabled = true;
   private readonly autoScanCycleIntervalMs = 10_000;
   private nextAutoBatchAt = Date.now() + 10_000;
   private nextPriceRefreshAt = Date.now() + 15_000;
@@ -1165,7 +1166,12 @@ export class RealtimeTickEngine {
 
       const alreadyEvaluatedThisClosedBar = this.lastEvaluatedBarTime.get(key) === closedBarTime;
 
-      if (evaluation.qualified && evaluation.signal && !alreadyEvaluatedThisClosedBar) {
+      if (
+        !this.clientSignalEmissionDisabled &&
+        evaluation.qualified &&
+        evaluation.signal &&
+        !alreadyEvaluatedThisClosedBar
+      ) {
         const candidate = evaluation.signal;
 
         // ATOMIC 30-MINUTE PAIR-WIDE ANTI-FLIP-FLOP LOCK (${symbol}_${timeframe})
@@ -1210,6 +1216,9 @@ export class RealtimeTickEngine {
     riskPercent: number
   ): Promise<void> {
     try {
+      if (this.clientSignalEmissionDisabled) {
+        return;
+      }
       if (isBlockedNonCryptoSymbol(baseSignal.symbol) || !isVerifiedCryptoPair(baseSignal.symbol)) {
         return;
       }
@@ -1506,7 +1515,7 @@ export class RealtimeTickEngine {
       }
       const rtScaledLev = Math.max(
         2,
-        Math.min(20, Math.round(vip.leverage * finalFunnel.selectedEval.leverageScaleFactor))
+        Math.min(5, Math.round(vip.leverage * finalFunnel.selectedEval.leverageScaleFactor))
       );
 
       const slMovePct =

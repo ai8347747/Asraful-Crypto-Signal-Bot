@@ -69,7 +69,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
       await onSendTestSignal();
       setActionNotice({
         type: 'info',
-        text: 'Live market scan triggered. Any confirmed breakout/retest setup will automatically dispatch to your Telegram channel.',
+        text: 'Local market scan completed. Telegram notifications and telegram_status updates are handled solely by backend Edge Function (swift-function).',
       });
       setTimeout(() => setActionNotice(null), 5000);
     } catch (err: any) {
@@ -115,7 +115,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5 font-sans">
-              Automated institutional signal transmission to Telegram VIP channel with Cornix Auto-Trading format
+              Signal telemetry &amp; Cornix Auto-Trading preview (Telegram delivery &amp; telegram_status handled solely by backend swift-function)
             </p>
           </div>
         </div>

@@ -19,6 +19,7 @@ import {
   subscribeTradeSettingsChange,
 } from '../utils/tradeMetrics';
 import { postSignalAutoClose } from '../services/supabaseSync';
+import { MultiExchangeAutoTradingManager } from './MultiExchangeAutoTradingManager';
 
 export interface AutoTradingExchangePanelProps {
   signals?: CentralSignalRecord[];
@@ -235,6 +236,8 @@ export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> =
 
   return (
     <div className="space-y-6">
+      <MultiExchangeAutoTradingManager />
+
       <div className="bg-[#151A23] border border-cyan-500/30 p-6 rounded-2xl shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
           <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center text-cyan-400">

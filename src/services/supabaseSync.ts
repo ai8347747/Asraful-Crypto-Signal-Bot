@@ -20,6 +20,11 @@ import {
   getSupabaseBrowserConfig,
   isSupabaseBrowserConfigured,
 } from './supabaseClient';
+import {
+  indexTradesPortfolioRowsBySignalId,
+  mapStandalonePortfolioTradeToSignal,
+  overlayTradesPortfolioRowOntoSignal,
+} from '../utils/tradesPortfolioSummary';
 
 export interface SupabaseSyncFailure {
   code: string;
@@ -184,12 +189,15 @@ export function mapSignalHistoryRowToRecord(
         ? String(row.formatted_bst_time ?? row.formattedDhakaTime)
         : undefined,
     telegramStatus:
-      (String(row.telegram_status ?? row.telegramStatus ?? 'SENT').toUpperCase() as CentralSignalRecord['telegramStatus']) ||
-      'SENT',
+      (String(
+        row.telegram_status ??
+          row.telegramStatus ??
+          (row.new_alert_sent || row.newAlertSent ? 'SENT' : 'PENDING')
+      ).toUpperCase() as CentralSignalRecord['telegramStatus']) || 'PENDING',
     signalStatus,
     smcReason: String(row.smc_reason ?? row.smcReason ?? 'Asraful Crypto Signal 24/7 Setup'),
     timeframe: String(row.timeframe || '15M'),
-    source: String(row.source || 'CLOUD_SCANNER') as CentralSignalRecord['source'],
+    source: String(row.source || 'CLASSIC_SCANNER') as CentralSignalRecord['source'],
     signalTier:
       String(row.signal_tier ?? row.signalTier ?? '').toUpperCase() === 'SNIPER'
         ? 'SNIPER'
@@ -280,7 +288,7 @@ export function mapPortfolioSummaryRow(row: Record<string, unknown>): SupabaseGl
   };
 }
 
-export const SUPABASE_FETCH_TIMEOUT_MS = 22_000;
+export const SUPABASE_FETCH_TIMEOUT_MS = 12_000;
 let loggedBrowserConfigIssue = false;
 
 export function diagnoseSupabaseFetchError(
@@ -440,15 +448,30 @@ export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSi
   const client = getSupabaseBrowserClient();
   let directErrorMessage = '';
   if (client && cfg.url) {
-    const restEndpoint = `${cfg.url}/rest/v1/signals_history`;
+    const restEndpoint = `${cfg.url}/rest/v1/acsb_signals`;
     try {
-      const { data, error, status, statusText } = await client
-        .from('signals_history')
-        .select('*')
-        .order('created_at_ms', { ascending: false })
-        .limit(safeLimit);
+      const [acsbRes, historyRes, portfolioRes] = await Promise.all([
+        client
+          .from('acsb_signals')
+          .select('*')
+          .order('created_at_ms', { ascending: false })
+          .limit(safeLimit),
+        client
+          .from('signals_history')
+          .select('*')
+          .order('created_at_ms', { ascending: false })
+          .limit(safeLimit),
+        client
+          .from('trades_portfolio')
+          .select('*')
+          .order('created_at_ms', { ascending: false })
+          .limit(Math.max(safeLimit, 5000)),
+      ]);
 
-      if (error) {
+      if (acsbRes.error && historyRes.error) {
+        const error = acsbRes.error || historyRes.error;
+        const status = acsbRes.status || historyRes.status;
+        const statusText = acsbRes.statusText || historyRes.statusText;
         const parts = [error.message];
         if (error.code) parts.push(`code=${error.code}`);
         if (error.hint) parts.push(`hint=${error.hint}`);
@@ -466,10 +489,49 @@ export async function fetchSignalsFromSupabase(limit = 1000): Promise<SupabaseSi
           error,
         });
       } else {
-        const mapped = (data || [])
-          .map((row) => mapSignalHistoryRowToRecord(row as Record<string, unknown>))
-          .filter((s): s is CentralSignalRecord => s !== null);
-        return { signals: mapped, fromCache: false };
+        const portfolioById =
+          !portfolioRes.error && Array.isArray(portfolioRes.data)
+            ? indexTradesPortfolioRowsBySignalId(portfolioRes.data as Record<string, unknown>[])
+            : new Map<string, Record<string, unknown>>();
+        const mergedRawById = new Map<string, Record<string, unknown>>();
+        for (const row of (!historyRes.error && Array.isArray(historyRes.data) ? historyRes.data : []) as Record<string, unknown>[]) {
+          const rid = String(row.id || row.signal_id || '').trim();
+          if (rid) mergedRawById.set(rid, row);
+        }
+        for (const row of (!acsbRes.error && Array.isArray(acsbRes.data) ? acsbRes.data : []) as Record<string, unknown>[]) {
+          const rid = String(row.id || row.signal_id || '').trim();
+          if (rid) {
+            const prev = mergedRawById.get(rid);
+            mergedRawById.set(rid, prev ? { ...prev, ...row } : row);
+          }
+        }
+
+        const seenIds = new Set<string>();
+        const merged: CentralSignalRecord[] = [];
+        for (const row of mergedRawById.values()) {
+          const base = mapSignalHistoryRowToRecord(row);
+          if (!base) continue;
+          seenIds.add(base.id);
+          const tradeRow = portfolioById.get(base.id);
+          if (tradeRow) {
+            const overlaid = overlayTradesPortfolioRowOntoSignal(
+              base as unknown as Record<string, unknown>,
+              tradeRow,
+              { apiFormat: false }
+            ) as unknown as CentralSignalRecord;
+            merged.push(normalizeSignalRecord(overlaid));
+          } else {
+            merged.push(base);
+          }
+        }
+        for (const [sid, tradeRow] of portfolioById.entries()) {
+          if (seenIds.has(sid)) continue;
+          const standalone = mapStandalonePortfolioTradeToSignal(tradeRow, { apiFormat: false });
+          if (!standalone) continue;
+          merged.push(normalizeSignalRecord(standalone as unknown as CentralSignalRecord));
+        }
+        merged.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+        return { signals: merged, fromCache: false };
       }
     } catch (err) {
       directErrorMessage = diagnoseSupabaseFetchError(err, restEndpoint);
@@ -524,7 +586,7 @@ export function subscribeSignalsRealtime(
         onError({
           code: 'supabase-read-error',
           message: err instanceof Error ? err.message : String(err),
-          path: 'public.signals_history',
+          path: 'public.acsb_signals',
         });
       }
     }
@@ -532,42 +594,60 @@ export function subscribeSignalsRealtime(
 
   void loadFullList();
 
+  const handleRowChange = (payload: {
+    eventType: string;
+    old?: Record<string, unknown>;
+    new?: Record<string, unknown>;
+  }) => {
+    if (disposed) return;
+    if (payload.eventType === 'DELETE') {
+      const deletedId = String(payload.old?.id || payload.old?.signal_id || '').trim();
+      if (deletedId && onDeleteId) {
+        onDeleteId(deletedId);
+        return;
+      }
+      void loadFullList();
+      return;
+    }
+    const nextRow = payload.new;
+    if (nextRow && typeof nextRow === 'object' && onSingleChange) {
+      const mapped = mapSignalHistoryRowToRecord(nextRow);
+      if (mapped) {
+        onSingleChange(mapped);
+        return;
+      }
+    }
+    void loadFullList();
+  };
+
   const channel = client
-    .channel('signals_history_realtime_feed')
+    .channel('acsb_signals_realtime_feed')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'acsb_signals' },
+      (payload) => handleRowChange(payload as { eventType: string; old?: Record<string, unknown>; new?: Record<string, unknown> })
+    )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'signals_history' },
-      (payload) => {
+      (payload) => handleRowChange(payload as { eventType: string; old?: Record<string, unknown>; new?: Record<string, unknown> })
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'trades_portfolio' },
+      () => {
         if (disposed) return;
-        if (payload.eventType === 'DELETE') {
-          const oldRow = payload.old as Record<string, unknown> | undefined;
-          const deletedId = String(oldRow?.id || oldRow?.signal_id || '').trim();
-          if (deletedId && onDeleteId) {
-            onDeleteId(deletedId);
-            return;
-          }
-          void loadFullList();
-          return;
-        }
-        const nextRow = payload.new as Record<string, unknown> | undefined;
-        if (nextRow && typeof nextRow === 'object' && onSingleChange) {
-          const mapped = mapSignalHistoryRowToRecord(nextRow);
-          if (mapped) {
-            onSingleChange(mapped);
-            return;
-          }
-        }
         void loadFullList();
       }
     )
     .subscribe((status, err) => {
       if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !disposed && onError) {
         const reason = err?.message ? ` (${err.message})` : '';
-        console.warn(`[Supabase Realtime] ${status} on public.signals_history${reason}`);
+        console.warn(`[Supabase Realtime] ${status} on public.acsb_signals${reason}`);
         onError({
           code: 'supabase-realtime-error',
-          message: `Supabase Realtime ${status} on public.signals_history${reason}.`,
-          path: 'public.signals_history',
+          message: `Supabase Realtime ${status} on public.acsb_signals${reason}.`,
+          path: 'public.acsb_signals',
         });
       }
     });

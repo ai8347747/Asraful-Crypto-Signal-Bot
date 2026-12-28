@@ -69,8 +69,9 @@ await test('Authoritative Top 20 indicator config has exact 20 unique entries ma
     Array.from({ length: 20 }, (_, i) => i + 1),
     'Top 20 ranks must be contiguous 1..20'
   );
-  assert.equal(TOP_20_INDICATOR_IDS[0], 'ai_gemini');
-  assert.equal(TOP_20_INDICATOR_IDS[8], 'check_spot_perp_basis');
+  assert.equal(TOP_20_INDICATOR_IDS[0], 'cvd_taker_delta');
+  assert.equal(TOP_20_INDICATOR_IDS[6], 'funding_oi_delta');
+  assert.equal(TOP_20_INDICATOR_IDS[8], 'real_spot_perp_basis');
   assert.equal(TOP_20_INDICATOR_IDS[13], 'zscore_20');
   assert.equal(TOP_20_INDICATOR_IDS[16], 'supertrend');
   assert.equal(TOP_20_INDICATOR_IDS[19], 'ai_gaf_matrix');
@@ -104,13 +105,13 @@ await test('Authoritative Top 20 indicator config has exact 20 unique entries ma
   }
 });
 
-await test('Both scanner.js and serverScannerWorker.ts wire the exact same unified engine & reconciler', () => {
+await test('Legacy CLOUD_SCANNER loop is disabled and serverScannerWorker.ts (CLASSIC_SCANNER) wires unified engine & reconciler', () => {
   const scannerSrc = fs.readFileSync(new URL('../../scanner.js', import.meta.url), 'utf8');
   const workerSrc = fs.readFileSync(new URL('../../serverScannerWorker.ts', import.meta.url), 'utf8');
-  for (const [label, src] of [['scanner.js', scannerSrc], ['serverScannerWorker.ts', workerSrc]]) {
-    assert.ok(src.includes('./shared/signalClaimReconciler.mjs'), `${label} missing reconciler import`);
-    assert.ok(src.includes('./shared/unified20IndicatorEngine.mjs'), `${label} missing unified engine import`);
-  }
+  assert.ok(scannerSrc.includes('LEGACY_CLOUD_SCANNER_DISABLED = true'), 'scanner.js must remain disabled');
+  assert.equal(scannerSrc.includes('startContinuousLoop'), false, 'scanner.js must not run a background loop');
+  assert.ok(workerSrc.includes('./shared/signalClaimReconciler.mjs'), 'serverScannerWorker.ts missing reconciler import');
+  assert.ok(workerSrc.includes('./shared/unified20IndicatorEngine.mjs'), 'serverScannerWorker.ts missing unified engine import');
   assert.equal(buildCanonicalSignalId('BTCUSDT', 'LONG', 1_800_000_000_000), buildCanonicalSignalId('btcusdt', 'long', 1_800_000_000_000));
 });
 
@@ -123,10 +124,13 @@ await test('All 20 indicators return valid LONG/SHORT/NEUTRAL contract with hone
     assert.ok(ind.strength >= 0 && ind.strength <= 1);
   }
   // Missing external feeds stay honestly NEUTRAL + dataQualityOk=false
-  const gemini = res.indicators.find((i) => i.id === 'ai_gemini');
-  const basis = res.indicators.find((i) => i.id === 'check_spot_perp_basis');
-  assert.equal(gemini.vote, 'NEUTRAL');
-  assert.equal(gemini.dataQualityOk, false);
+  const cvd = res.indicators.find((i) => i.id === 'cvd_taker_delta');
+  const fundingOi = res.indicators.find((i) => i.id === 'funding_oi_delta');
+  const basis = res.indicators.find((i) => i.id === 'real_spot_perp_basis');
+  assert.equal(cvd.vote, 'NEUTRAL');
+  assert.equal(cvd.dataQualityOk, false);
+  assert.equal(fundingOi.vote, 'NEUTRAL');
+  assert.equal(fundingOi.dataQualityOk, false);
   assert.equal(basis.vote, 'NEUTRAL');
   assert.equal(basis.dataQualityOk, false);
   assert.ok(res.dataQualityCount >= TOP_20_CONFIG.scoring.minDataQualityIndicators);

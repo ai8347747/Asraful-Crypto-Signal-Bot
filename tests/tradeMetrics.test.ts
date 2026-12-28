@@ -3,7 +3,11 @@ import test from 'node:test';
 import {
   ROUND_TRIP_FEE_RATE,
   calculateTradeMetrics,
+  clampLeverage,
+  classifyTradeOutcomeBucket,
+  computeBreakEvenPrice,
   computeStrictWinRatePct,
+  isBreakEvenNetRoi,
   isValidCryptoTicker,
 } from '../src/utils/tradeMetrics.ts';
 
@@ -42,17 +46,43 @@ test('calculateTradeMetrics computes exact LONG fee-adjusted TP, SL, ROI, and au
   assert.equal(open.autoCloseAction, null);
   assert.equal(open.status, 'PENDING');
 
-  // Verify leverage > 5x is capped at 5x to preserve ~0.90% SL breathing room
-  const capped = calculateTradeMetrics({
+  // New signals clamp leverage to 5x via clampLeverage(), while calculateTradeMetrics()
+  // preserves a trade's exact recorded leverage (e.g. 6x, 10x) for accurate fee-adjusted ROI & SL/TP.
+  assert.equal(clampLeverage(10), 5);
+  assert.equal(clampLeverage(6), 5);
+  const lev6 = calculateTradeMetrics({
     direction: 'LONG',
     entryPrice: entry,
-    currentPrice: 100.5,
+    currentPrice: 100,
+    leverage: 6,
+    feeRate: ROUND_TRIP_FEE_RATE,
+  });
+  assert.equal(lev6.leverage, 6);
+  approxEqual(lev6.feeOnMarginPct, 0.6);
+  approxEqual(lev6.slPrice, entry * (1 - (5 - 0.6) / 600), 1e-3);
+
+  const lev10 = calculateTradeMetrics({
+    direction: 'LONG',
+    entryPrice: entry,
+    currentPrice: 100,
     leverage: 10,
     feeRate: ROUND_TRIP_FEE_RATE,
   });
-  assert.equal(capped.leverage, 5);
-  approxEqual(capped.slPrice, expectedSl, 1e-4);
-  approxEqual(capped.tpPrice, expectedTp, 1e-4);
+  assert.equal(lev10.leverage, 10);
+  approxEqual(lev10.feeOnMarginPct, 1.0);
+  approxEqual(lev10.slPrice, 99.6, 1e-4);
+
+  // Historical closed LOSS_5 row uses exact entry_price, exit_price, leverage (6x), and fees
+  const taoHistorical = calculateTradeMetrics({
+    direction: 'LONG',
+    entryPrice: 100,
+    closedPrice: 98.34,
+    leverage: 6,
+    feeRate: ROUND_TRIP_FEE_RATE,
+    status: 'SL_HIT',
+  });
+  assert.equal(taoHistorical.status, 'LOSS_5');
+  approxEqual(taoHistorical.netRoiPct, -10.56, 1e-2);
 
   const hitTp = calculateTradeMetrics({
     direction: 'LONG',
@@ -131,3 +161,58 @@ test('isValidCryptoTicker blocks TradFi, commodity, stock, and pre-IPO tickers',
   assert.equal(isValidCryptoTicker('NVDAUSDT'), false);
   assert.equal(isValidCryptoTicker('SPYUSDT'), false);
 });
+
+test('legacy BE_SL_HIT_AFTER_TP1 and roi10Hit rows permanently lock WIN_10 / NET_TP_10 >= +10.0%', () => {
+  const rescued = calculateTradeMetrics({
+    direction: 'LONG',
+    entryPrice: 100,
+    currentPrice: 99.99,
+    closedPrice: 99.99,
+    leverage: 5,
+    feeRate: ROUND_TRIP_FEE_RATE,
+    status: 'CLOSED_BE_TP1',
+    closeReason: 'BE_SL_HIT_AFTER_TP1',
+    slTrailedToBreakeven: true,
+    roi10Hit: true,
+    lockedNetRoiPct: -0.01,
+  });
+  assert.equal(rescued.status, 'WIN_10');
+  assert.equal(rescued.closeReason, 'NET_TP_10');
+  assert.ok(rescued.netRoiPct >= 10.0);
+  assert.ok((rescued.lockedNetRoiPct ?? 0) >= 10.0);
+});
+
+test('SL_HIT polling overshoot past -5.0% Net closes cleanly at slPrice (-5.0% Net ROI)', () => {
+  const slGap = calculateTradeMetrics({
+    direction: 'LONG',
+    entryPrice: 100,
+    currentPrice: 98.374, // ~-8.63% raw+fee overshoot between polls at 5x
+    leverage: 5,
+    feeRate: ROUND_TRIP_FEE_RATE,
+    status: 'PENDING',
+  });
+  assert.equal(slGap.autoCloseAction, 'LOSS_5');
+  assert.equal(slGap.status, 'LOSS_5');
+  assert.equal(slGap.closeReason, 'NET_SL_5');
+  assert.equal(slGap.netRoiPct, -5.0);
+  approxEqual(slGap.closedPrice ?? 0, slGap.slPrice, 1e-4);
+});
+
+test('computeBreakEvenPrice, isBreakEvenNetRoi, and classifyTradeOutcomeBucket align Win / Loss / BE / Pending', () => {
+  approxEqual(computeBreakEvenPrice(100, 'LONG', 0.001), 100.1, 1e-4);
+  approxEqual(computeBreakEvenPrice(100, 'SHORT', 0.001), 99.9, 1e-4);
+  assert.equal(isBreakEvenNetRoi(0), true);
+  assert.equal(isBreakEvenNetRoi(-0.2), true);
+  assert.equal(isBreakEvenNetRoi(0.2), true);
+  assert.equal(isBreakEvenNetRoi(-0.21), false);
+  assert.equal(isBreakEvenNetRoi(0.21), false);
+
+  assert.equal(classifyTradeOutcomeBucket({ hit10PctRoi: true, finalRoiPct: -0.05 }), 'WIN_10');
+  assert.equal(classifyTradeOutcomeBucket({ isClosed: true, finalRoiPct: -0.05 }), 'BE_SL_HIT');
+  assert.equal(classifyTradeOutcomeBucket({ isClosed: true, finalRoiPct: 0.12 }), 'BE_SL_HIT');
+  assert.equal(classifyTradeOutcomeBucket({ isClosed: true, finalRoiPct: -0.5 }), 'LOSS');
+  assert.equal(classifyTradeOutcomeBucket({ slHitBefore10: true, finalRoiPct: -5 }), 'LOSS');
+  assert.equal(classifyTradeOutcomeBucket({ status: 'ACTIVE', finalRoiPct: null }), 'PENDING');
+  assert.equal(classifyTradeOutcomeBucket({ status: 'ACTIVE', finalRoiPct: -1.5 }), 'PENDING');
+});
+

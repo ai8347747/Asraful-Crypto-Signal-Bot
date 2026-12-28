@@ -298,8 +298,8 @@ test('groupSignalsByBstDate computes all 8 detailed BST daily metrics accurately
   assert.equal(day.pending, 2);
   assert.equal(day.resolvedCount, 2);
   assert.equal(day.winRatePct, 50); // 1 / (1 + 1) excluding pending
-  assert.equal(day.breakevenEarlyExitCount, 2); // 1 BE + 1 STALE_TRADE
-  assert.equal(day.beTrailedCount, 1);
+  assert.equal(day.breakevenEarlyExitCount, 1); // 1 STALE_TRADE (WIN_10 locks permanently at +10%, no BE trail)
+  assert.equal(day.beTrailedCount, 0);
   assert.equal(day.staleTradeCount, 1);
   assert.equal(day.netRoiPct, 5); // (14-1.0) + (-10-1.0) + (4-1.0) + (1-1.0) = 13.0 - 11.0 + 3.0 + 0.0
   assert.equal(day.avgRoiPct, 1.25); // 5 / 4 = 1.25

@@ -24,15 +24,13 @@ import { DiscoveredPair } from '../services/multiExchangeFeed';
 import { CentralSignalRecord } from '../utils/signalCenterStore';
 import {
   GlobalPortfolioSummaryDoc,
-  computeCanonicalPortfolioSummary,
-  filterTodayBstSignals,
   getCanonicalBstDayBounds,
 } from '../services/globalPortfolioSync';
+import { getSupabaseBrowserClient } from '../services/supabaseClient';
 import {
-  getRoundTripFeeRate,
-  isValidCryptoTicker,
-  subscribeTradeSettingsChange,
-} from '../utils/tradeMetrics';
+  computeTodayTradesPortfolioSummary,
+  type TradesPortfolioSummaryResult,
+} from '../utils/tradesPortfolioSummary';
 import { HomeTradingViewTerminal } from './HomeTradingViewTerminal';
 
 export interface WorkerHeartbeatSummary {
@@ -81,7 +79,7 @@ export interface InstitutionalHomeDashboardProps {
   firestoreSyncStatus?: 'connecting' | 'synced' | 'error';
   onRetryFirestoreSync?: () => void;
   onOpenPortfolioFilter?: (
-    filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
+    filter: 'all' | 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_be' | 'today_pending'
   ) => void;
   onInspectSymbol?: (symbol: string) => void;
 }
@@ -293,71 +291,105 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
     return map;
   }, [discoveredPairs]);
 
-  // Minute-precision clock tick so "Today" BST (UTC+6) boundary resets automatically at 00:00 BST
+  // Strict source of truth: real rows from public.trades_portfolio deduplicated by signal_id || id.
+  // Never re-evaluates or double-counts live WebSocket price ticks.
   const [bstMinuteNowMs, setBstMinuteNowMs] = useState<number>(() => Date.now());
-  const [tradeSettingsVersion, setTradeSettingsVersion] = useState<number>(0);
+  const [tradesPortfolioSummary, setTradesPortfolioSummary] = useState<TradesPortfolioSummaryResult | null>(null);
+
   useEffect(() => {
+    let active = true;
+    let refreshTimer: number | null = null;
+
+    const loadTradesPortfolioSummary = async () => {
+      const nowMs = Date.now();
+      const { dateKey, dayStartMs } = getCanonicalBstDayBounds(nowMs);
+
+      const client = getSupabaseBrowserClient();
+      if (client) {
+        try {
+          const { data, error } = await client
+            .from('trades_portfolio')
+            .select('id,signal_id,symbol,hit_10_pct_roi,sl_hit_before_10,final_roi_pct,closed_at_ms,created_at_ms,date_key,updated_at')
+            .or(`date_key.eq.${dateKey},created_at_ms.gte.${dayStartMs}`)
+            .order('created_at_ms', { ascending: false })
+            .limit(5000);
+          if (!error && Array.isArray(data) && active) {
+            setTradesPortfolioSummary(
+              computeTodayTradesPortfolioSummary(data as Record<string, unknown>[], nowMs)
+            );
+            return;
+          }
+        } catch {
+          // Fall through cleanly to server API proxy
+        }
+      }
+
+      try {
+        const res = await fetch('/api/trades-portfolio/today-summary', { cache: 'no-store' });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (active && json && json.ok === true && json.source === 'trades_portfolio') {
+          const gainers10Count = Math.max(0, Number(json.gainers10Count) || 0);
+          const lossCount = Math.max(0, Number(json.lossCount) || 0);
+          const beCount = Math.max(0, Number(json.beCount) || 0);
+          const pendingCount = Math.max(0, Number(json.pendingCount) || 0);
+          setTradesPortfolioSummary({
+            dateKey: typeof json.dateKey === 'string' && json.dateKey ? json.dateKey : dateKey,
+            totalCoinsToday: Math.max(0, Number(json.totalCoinsToday ?? json.totalCoins) || gainers10Count + lossCount + beCount + pendingCount),
+            gainers10Count,
+            lossCount,
+            pendingCount,
+            beCount,
+            source: 'trades_portfolio',
+            updatedAtMs: Number(json.updatedAtMs) || nowMs,
+          });
+        }
+      } catch {
+        // Keep last verified trades_portfolio snapshot (never substitute mock counts)
+      }
+    };
+
+    void loadTradesPortfolioSummary();
     const timer = window.setInterval(() => {
       setBstMinuteNowMs(Date.now());
-    }, 30000);
-    const unsubSettings = subscribeTradeSettingsChange(() => setTradeSettingsVersion((v) => v + 1));
+      void loadTradesPortfolioSummary();
+    }, 15_000);
+
+    const scheduleRealtimeRefresh = () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        void loadTradesPortfolioSummary();
+      }, 400);
+    };
+
+    const client = getSupabaseBrowserClient();
+    const channel = client
+      ? client
+          .channel('home_trades_portfolio_summary')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'trades_portfolio' },
+            scheduleRealtimeRefresh
+          )
+          .subscribe()
+      : null;
+
     return () => {
+      active = false;
       window.clearInterval(timer);
-      unsubSettings();
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      if (client && channel) {
+        void client.removeChannel(channel);
+      }
     };
   }, []);
 
-  // Compute Today's Portfolio Summary strictly from valid crypto signals created within Today's 24h BST (UTC+6) window.
   const todayPortfolioSummary = useMemo(() => {
-    void tradeSettingsVersion;
-    void getRoundTripFeeRate();
     const { dateKey: todayDateKey } = getCanonicalBstDayBounds(bstMinuteNowMs);
-    const validCryptoSignals = signals.filter((s) => isValidCryptoTicker(s.symbol));
-    const todayOnlySignals = filterTodayBstSignals(validCryptoSignals, bstMinuteNowMs);
-    const liveFromTodaySignals = computeCanonicalPortfolioSummary(
-      todayOnlySignals,
-      livePrices,
-      discoveredPriceMap,
-      bstMinuteNowMs
-    );
-
-    if (todayOnlySignals.length > 0) {
-      return {
-        dateKey: todayDateKey,
-        totalCoinsToday: liveFromTodaySignals.totalCoins,
-        gainers10Count: liveFromTodaySignals.gainers10Count,
-        lossCount: liveFromTodaySignals.lossCount,
-        beCount: liveFromTodaySignals.beCount,
-        pendingCount: liveFromTodaySignals.pendingCount,
-      };
+    if (tradesPortfolioSummary && tradesPortfolioSummary.dateKey === todayDateKey) {
+      return tradesPortfolioSummary;
     }
-
-    if (
-      validCryptoSignals.length === 0 &&
-      globalPortfolioSummary &&
-      globalPortfolioSummary.dateKey === todayDateKey
-    ) {
-      const totalCoinsToday = globalPortfolioSummary.totalCoins;
-      const gainers10Count = Math.min(totalCoinsToday, globalPortfolioSummary.gainers10Count);
-      const lossCount = Math.min(
-        Math.max(0, totalCoinsToday - gainers10Count),
-        globalPortfolioSummary.lossCount
-      );
-      const beCount = Math.min(
-        Math.max(0, totalCoinsToday - gainers10Count - lossCount),
-        globalPortfolioSummary.beCount || 0
-      );
-      const pendingCount = Math.max(0, totalCoinsToday - gainers10Count - lossCount - beCount);
-      return {
-        dateKey: todayDateKey,
-        totalCoinsToday,
-        gainers10Count,
-        lossCount,
-        beCount,
-        pendingCount,
-      };
-    }
-
     return {
       dateKey: todayDateKey,
       totalCoinsToday: 0,
@@ -365,11 +397,13 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
       lossCount: 0,
       beCount: 0,
       pendingCount: 0,
+      source: 'trades_portfolio' as const,
+      updatedAtMs: bstMinuteNowMs,
     };
-  }, [globalPortfolioSummary, signals, livePrices, discoveredPriceMap, bstMinuteNowMs, tradeSettingsVersion]);
+  }, [tradesPortfolioSummary, bstMinuteNowMs]);
 
   const handleSummaryCardClick = (
-    filter: 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_pending'
+    filter: 'today_all' | 'today_gainers_10' | 'today_loss' | 'today_be' | 'today_pending'
   ) => {
     if (onOpenPortfolioFilter) {
       onOpenPortfolioFilter(filter);
@@ -380,7 +414,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
 
   return (
     <main className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 pb-28 space-y-6">
-      {/* TODAY'S PORTFOLIO SUMMARY (Synced 100% Real-Time with Portfolio Tab) */}
+      {/* TODAY'S PORTFOLIO SUMMARY (Strictly synced to public.trades_portfolio) */}
       <section className="rounded-[22px] bg-gradient-to-br from-[#121B31] via-[#0B1324] to-[#070D1A] border border-cyan-500/30 p-3 sm:p-6 shadow-2xl space-y-4 font-mono">
         <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
           <div className="flex items-center gap-2.5">
@@ -392,7 +426,7 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
                 Today's Portfolio Summary & Live Coin Performance
               </h2>
               <p className="text-[11px] text-slate-400 font-sans">
-                Today only ({todayPortfolioSummary.dateKey} · BST UTC+6 24h) · Tap any card to view in Portfolio
+                Today only ({todayPortfolioSummary.dateKey} · BST UTC+6 · trades_portfolio) · Tap any card to view in Portfolio
               </p>
             </div>
           </div>
@@ -437,8 +471,8 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
           </div>
         </div>
 
-        {/* 1. Summary Cards (Top Row - 4 Interactive Columns Opening Filtered Portfolio Tab) */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
+        {/* 1. Summary Cards (Top Row - 5 Interactive Columns Opening Filtered Portfolio Tab) */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-3">
           <button
             type="button"
             onClick={() => handleSummaryCardClick('today_all')}
@@ -471,6 +505,18 @@ export const InstitutionalHomeDashboard: React.FC<InstitutionalHomeDashboardProp
             <div className="text-[10px] text-rose-400 uppercase tracking-wider font-bold truncate">Loss Coins</div>
             <div className="text-lg sm:text-2xl font-black text-rose-400 tabular-nums">{todayPortfolioSummary.lossCount}</div>
             <div className="text-[9px] text-rose-300/80 group-hover:text-rose-300 font-sans truncate transition-colors">
+              View Details →
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleSummaryCardClick('today_be')}
+            className="text-left bg-[#151D30] hover:bg-[#162536] border border-sky-500/30 hover:border-sky-400/70 rounded-xl p-3 space-y-1 shadow-lg transition-all active:scale-[0.97] cursor-pointer group"
+          >
+            <div className="text-[10px] text-sky-400 uppercase tracking-wider font-bold truncate">Break-Even</div>
+            <div className="text-lg sm:text-2xl font-black text-sky-400 tabular-nums">{todayPortfolioSummary.beCount}</div>
+            <div className="text-[9px] text-sky-300/80 group-hover:text-sky-300 font-sans truncate transition-colors">
               View Details →
             </div>
           </button>

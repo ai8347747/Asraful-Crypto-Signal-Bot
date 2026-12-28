@@ -273,16 +273,13 @@ export function formatServerBotTelegramMessage(input: TelegramTemplateInput): {
     case 'NEW_SIGNAL': {
       const tierLabel = input.signalTier === 'SNIPER' ? '⚡ SNIPER' : '🎯 HIGH-PROB';
       const tp1Val = input.tp1 ?? input.targetPrice ?? input.entryPrice;
-      const tp2Val = input.tp2 ?? tp1Val;
-      const tp1Roi = Number.isFinite(input.tp1RoiPct) ? Number(input.tp1RoiPct) : 10;
       const conf = Math.round(Number(input.confidence) || 0);
       body =
         `🚀 <b>NEW SIGNAL — ${pairLabel}</b> (${tf} • ${dir} ${lev}x)\n` +
         `${dirBadge} | ${tierLabel} | Confidence: <b>${conf}%</b>\n` +
-        `📍 Original Entry: <code>$${entryStr}</code>\n` +
-        `🎯 TP1 (+${tp1Roi.toFixed(1)}% ROI): <code>$${formatTelegramPrice(tp1Val)}</code>\n` +
-        `💰 TP2: <code>$${formatTelegramPrice(tp2Val)}</code>\n` +
-        `🛡 Stop Loss: <code>$${slStr}</code>` +
+        `📍 Entry: <code>$${entryStr}</code>\n` +
+        `🎯 TP (+10.0% Net ROI — Auto-Close): <code>$${formatTelegramPrice(tp1Val)}</code>\n` +
+        `🛡 Stop Loss (-5.0% Net ROI): <code>$${slStr}</code>` +
         (input.formattedDhakaTime
           ? `\n🕒 Time: ${escapeTelegramHtml(input.formattedDhakaTime)} (BST)`
           : '');
@@ -291,30 +288,26 @@ export function formatServerBotTelegramMessage(input: TelegramTemplateInput): {
     case 'TP1_HIT':
     case 'TP2_HIT':
     case 'TP3_HIT': {
-      const tpNum = input.event === 'TP1_HIT' ? 1 : input.event === 'TP2_HIT' ? 2 : 3;
-      const px =
-        input.targetPrice ??
-        (tpNum === 1 ? input.tp1 : tpNum === 2 ? input.tp2 : input.tp3) ??
-        input.entryPrice;
+      // Strictly single +10.0% fee-adjusted Net ROI target — no TP2/TP3 or breakeven trailing alerts.
+      const px = input.targetPrice ?? input.tp1 ?? input.entryPrice;
       const computedRoi =
         Number.isFinite(input.roiPct)
-          ? Number(input.roiPct)
-          : Math.abs(((px - input.entryPrice) / Math.max(1e-9, input.entryPrice)) * 100 * lev);
+          ? Math.max(10.0, Number(input.roiPct))
+          : 10.0;
       body =
-        `🎯 <b>TP${tpNum} HIT! — ${pairLabel}</b> (${tf} • ${dir} ${lev}x)\n` +
-        `📍 Original Entry: <code>$${entryStr}</code>\n` +
-        `💰 Target Price: <code>$${formatTelegramPrice(px)}</code> (<b>+${Math.abs(computedRoi).toFixed(1)}% ROI</b>)\n` +
-        `🛡 Stop Loss: <code>$${slStr}</code>${beSuffix || ' (Moved to BE ✓)'}`;
+        `🎯 <b>TP HIT (+10% Net ROI — Trade Closed) — ${pairLabel}</b> (${tf} • ${dir} ${lev}x)\n` +
+        `📍 Entry: <code>$${entryStr}</code>\n` +
+        `💰 Exit Price: <code>$${formatTelegramPrice(px)}</code> (<b>+${computedRoi.toFixed(2)}% Net ROI</b>)\n` +
+        `✅ Status: <b>WIN_10 (Locked &amp; Closed Permanently)</b>`;
       break;
     }
     case 'BE_ACTIVATED': {
-      const mfe = Number(input.maxFavorableExcursionPct ?? 0);
+      const roiNet = Number.isFinite(input.roiPct) ? Number(input.roiPct) : 0;
       body =
-        `🛡 <b>BREAKEVEN SL ACTIVATED — ${pairLabel}</b> (${tf} • ${dir} ${lev}x)\n` +
-        `📍 Original Entry: <code>$${entryStr}</code>\n` +
-        `✅ Status: <b>0.0% Risk Locked (Moved to BE ✓)</b>\n` +
-        `🛡 Active Stop Loss: <code>$${slStr}</code>\n` +
-        `📈 Peak MFE: <b>+${mfe.toFixed(2)}%</b>`;
+        `⚖️ <b>BREAK-EVEN CLOSE — ${pairLabel}</b> (${tf} • ${dir} ${lev}x)\n` +
+        `📍 Entry: <code>$${entryStr}</code>\n` +
+        `✅ Status: <b>Break-Even (Net ROI ≈ ${roiNet >= 0 ? '+' : ''}${roiNet.toFixed(2)}% after fees)</b>\n` +
+        `🛡 Exit Price: <code>$${slStr}</code>`;
       break;
     }
     case 'SL_HIT': {

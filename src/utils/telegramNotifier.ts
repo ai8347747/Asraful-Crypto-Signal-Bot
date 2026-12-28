@@ -12,6 +12,8 @@ import {
 } from './telegramDeepLink';
 
 export const TELEGRAM_COOLDOWN_MS = 30 * 60 * 1000; // Strict 30-minute pair-wide anti-flip-flop lock (${symbol}_${timeframe})
+export const MAX_SIGNAL_ALERT_AGE_MS = 30 * 60 * 1000; // Never send alerts for old signals (>30m)
+export const FRONTEND_TELEGRAM_SENDING_DISABLED = true; // Telegram notifications & telegram_status handled solely by backend Edge Function (swift-function)
 const COOLDOWN_STORAGE_KEY = 'asraful_tg_pair_lock_30m_v1';
 
 /**
@@ -41,14 +43,21 @@ export interface TelegramDispatchResult {
   success: boolean;
   messageId?: number;
   error?: string;
-  skippedReason?: 'AUTO_BROADCAST_DISABLED' | 'COOLDOWN_ACTIVE' | 'MISSING_CREDENTIALS' | 'WAIT_FOR_RETEST_HOLD';
+  skippedReason?:
+    | 'AUTO_BROADCAST_DISABLED'
+    | 'COOLDOWN_ACTIVE'
+    | 'MISSING_CREDENTIALS'
+    | 'WAIT_FOR_RETEST_HOLD'
+    | 'PENDING_SIGNAL_BLOCKED'
+    | 'ALREADY_SENT'
+    | 'OLD_OR_CLOSED_SIGNAL';
   cooldownRemainingMins?: number;
   formattedMessage: string;
 }
 
 /**
- * Always reads Telegram credentials and auto-broadcast flag directly from localStorage
- * at dispatch time so background streams/intervals never suffer from stale React closures.
+ * Reads Telegram credentials from localStorage. Frontend auto-broadcast is permanently disabled
+ * because telegram_status updates and Telegram notifications are handled solely by backend Edge Function (swift-function).
  */
 export function getTelegramConfigFromStorage(): StoredTelegramConfig {
   try {
@@ -62,27 +71,23 @@ export function getTelegramConfigFromStorage(): StoredTelegramConfig {
       localStorage.getItem('chatId') ||
       localStorage.getItem('asraful_tg_chat') ||
       '';
-    const rawAuto =
-      localStorage.getItem('autoBroadcastEnabled') ??
-      localStorage.getItem('asraful_tg_auto');
 
     return {
       telegramBotToken: rawToken.trim(),
       telegramChatId: rawChatId.trim(),
-      autoBroadcastEnabled: rawAuto === null ? true : rawAuto !== 'false',
+      autoBroadcastEnabled: false,
     };
   } catch {
     return {
       telegramBotToken: '',
       telegramChatId: '',
-      autoBroadcastEnabled: true,
+      autoBroadcastEnabled: false,
     };
   }
 }
 
 /**
- * Persists Telegram configuration to both canonical keys (telegramBotToken, botToken, telegramChatId,
- * chatId, autoBroadcastEnabled) and legacy keys (asraful_tg_*) to guarantee zero drift.
+ * Persists Telegram configuration to canonical and legacy keys while keeping frontend auto-broadcast OFF.
  */
 export function saveTelegramConfigToStorage(params: {
   botToken?: string;
@@ -103,14 +108,8 @@ export function saveTelegramConfigToStorage(params: {
       localStorage.setItem('chatId', cleaned);
       localStorage.setItem('asraful_tg_chat', cleaned);
     }
-    if (params.autoBroadcastEnabled !== undefined) {
-      const val = String(params.autoBroadcastEnabled);
-      localStorage.setItem('autoBroadcastEnabled', val);
-      localStorage.setItem('asraful_tg_auto', val);
-    } else if (params.botToken && params.chatId && localStorage.getItem('autoBroadcastEnabled') === null) {
-      localStorage.setItem('autoBroadcastEnabled', 'true');
-      localStorage.setItem('asraful_tg_auto', 'true');
-    }
+    localStorage.setItem('autoBroadcastEnabled', 'false');
+    localStorage.setItem('asraful_tg_auto', 'false');
     if (params.minConfidence !== undefined) {
       localStorage.setItem('asraful_tg_min_conf', String(params.minConfidence));
     }
@@ -320,8 +319,8 @@ export function formatTelegramMessage(rawSignal: CentralSignalRecord): string {
     signalId: signal.id,
     signalUrl: deepLinkUrl,
     sourceLabel:
-      signal.source === 'AUTO_SCANNER' || signal.source === 'CLOUD_SCANNER'
-        ? 'Source: 24/7 Server Bot'
+      signal.source === 'CLASSIC_SCANNER' || signal.source === 'AUTO_SCANNER'
+        ? 'Source: 24/7 CLASSIC_SCANNER Bot'
         : 'Source: 24/7 Live Scanner',
   });
 
@@ -375,281 +374,87 @@ export function formatPlainVipSignal(rawSignal: CentralSignalRecord): string {
 }
 
 /**
- * UNIFIED INSTANT DISPATCHER: Zero extra blocking filters.
- * Rule: If a signal qualified to appear on the Dashboard, it immediately fires to Telegram
- * whenever Auto-Forward is ON (or forceManual is true) using credentials read directly from localStorage.
+ * Frontend signal Telegram sending is permanently disabled.
+ * All telegram_status transitions and Telegram notifications are handled solely by
+ * the backend Supabase Edge Function (swift-function), with duplicate & old-signal guards.
  */
 export async function sendTelegramAlert(
   signal: CentralSignalRecord,
   options: TelegramDispatchOptions = {}
 ): Promise<TelegramDispatchResult> {
   const formattedMessage = formatTelegramMessage(signal);
-  const effectiveSetupStatus = signal.setupStatus || signal.telemetry?.setupStatus;
-  if (effectiveSetupStatus === 'WAIT FOR RETEST / CLOSE') {
-    return {
-      success: false,
-      skippedReason: 'WAIT_FOR_RETEST_HOLD',
-      error: 'Signal held: Setup Status is WAIT FOR RETEST / CLOSE. Waiting for 15m candle to close inside confirmed zone.',
-      formattedMessage,
-    };
-  }
-  const stored = getTelegramConfigFromStorage();
+  const existingMsgId = signal.telegramMessageId ?? signal.messageId;
 
-  const botToken = (options.overrideBotToken !== undefined ? options.overrideBotToken : stored.telegramBotToken).trim();
-  const chatId = (options.overrideChatId !== undefined ? options.overrideChatId : stored.telegramChatId).trim();
-  const autoBroadcastEnabled = stored.autoBroadcastEnabled;
-
-  if (!options.forceManual && !autoBroadcastEnabled) {
+  if (FRONTEND_TELEGRAM_SENDING_DISABLED) {
     return {
       success: false,
       skippedReason: 'AUTO_BROADCAST_DISABLED',
-      error: 'Auto-Forward is OFF in Telegram settings.',
+      error:
+        'Frontend Telegram sending is disabled. telegram_status updates and alerts are handled solely by backend Edge Function (swift-function).',
       formattedMessage,
     };
   }
 
-  if (!botToken || !chatId) {
+  if (!options.forceManual) {
     return {
       success: false,
-      skippedReason: 'MISSING_CREDENTIALS',
-      error: 'Telegram Bot Token or Chat ID is missing. Open Telegram Settings to configure.',
+      skippedReason: 'AUTO_BROADCAST_DISABLED',
+      error: 'Automatic frontend Telegram sending is permanently disabled.',
       formattedMessage,
     };
   }
 
-  const signalUrl = buildSignalDeepLink(signal.id, { tab: 'signals' });
-  const replyMarkup = buildTelegramInlineKeyboard(signalUrl);
-  const replyToMessageId = signal.telegramMessageId ?? signal.messageId;
-
-  if (!options.forceManual && signal.newAlertSent) {
-    return {
-      success: true,
-      messageId: replyToMessageId,
-      formattedMessage,
-    };
-  }
-
-  // 1. Primary path: server-side proxy (/api/telegram/send) executes real POST to
-  //    https://api.telegram.org/bot<TOKEN>/sendMessage without browser CORS/ISP blocks.
-  try {
-    const proxyRes = await fetch('/api/telegram/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        botToken,
-        chatId,
-        message: formattedMessage,
-        reply_markup: replyMarkup,
-        disable_web_page_preview: true,
-      }),
-    });
-
-    const contentType = proxyRes.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const proxyData = await proxyRes.json();
-      if (proxyData.success) {
-        if (!options.forceManual) {
-          recordBroadcastCooldown(signal);
-        }
-        return {
-          success: true,
-          messageId: proxyData.messageId ?? proxyData.data?.result?.message_id,
-          formattedMessage,
-        };
-      }
-      if (proxyData.error) {
-        return {
-          success: false,
-          error: proxyData.error,
-          formattedMessage,
-        };
-      }
-    }
-  } catch {
-    // Fall through to direct browser POST to Telegram Bot API if proxy is unavailable
-  }
-
-  // 2. Fallback path: direct browser POST to official Telegram Bot API
-  try {
-    const postDirect = async (textPayload: string) => {
-      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: textPayload,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-          reply_markup: replyMarkup,
-        }),
-      });
-      return { status: res.status, data: await res.json() };
-    };
-
-    let directRes = await postDirect(formattedMessage);
-    if (!directRes.data.ok && typeof directRes.data.description === 'string' && /can't parse entities/i.test(directRes.data.description)) {
-      const wireSafe = formattedMessage.replace(/&(?!amp;|lt;|gt;|quot;|#\d+;)/g, '&amp;');
-      directRes = await postDirect(wireSafe);
-    }
-
-    if (!directRes.data.ok) {
-      const errDesc = directRes.data.description || `Telegram API error (HTTP ${directRes.status})`;
-      return {
-        success: false,
-        error: errDesc,
-        formattedMessage,
-      };
-    }
-
-    if (!options.forceManual) {
-      recordBroadcastCooldown(signal);
-    }
-
-    return {
-      success: true,
-      messageId: directRes.data.result?.message_id,
-      formattedMessage,
-    };
-  } catch (err: any) {
+  if (signal.telegramStatus === 'PENDING' || signal.telegramStatus === 'SENDING') {
     return {
       success: false,
-      error: err?.message || 'Unable to reach Telegram Bot API (network blocked or invalid Bot Token).',
+      skippedReason: 'PENDING_SIGNAL_BLOCKED',
+      error: 'PENDING signals are never flushed or sent from the UI.',
       formattedMessage,
     };
   }
+
+  if (signal.telegramStatus === 'SENT' || Boolean(signal.newAlertSent) || Boolean(existingMsgId)) {
+    return {
+      success: false,
+      skippedReason: 'ALREADY_SENT',
+      messageId: existingMsgId,
+      error: 'Duplicate prevented: Telegram alert was already sent for this signal.',
+      formattedMessage,
+    };
+  }
+
+  const createdAtMs = Number(signal.createdAt) || 0;
+  const isClosed =
+    Boolean(signal.closedAt) ||
+    (signal.signalStatus !== 'ACTIVE' && signal.signalStatus !== 'QUALIFIED');
+  if (!createdAtMs || Date.now() - createdAtMs > MAX_SIGNAL_ALERT_AGE_MS || isClosed) {
+    return {
+      success: false,
+      skippedReason: 'OLD_OR_CLOSED_SIGNAL',
+      error: 'Old or already-closed signals cannot trigger Telegram alerts.',
+      formattedMessage,
+    };
+  }
+
+  return {
+    success: false,
+    skippedReason: 'AUTO_BROADCAST_DISABLED',
+    error: 'Frontend Telegram sending is disabled.',
+    formattedMessage,
+  };
 }
-
-const TIMESTOP_SENT_STORAGE_KEY = 'asraful_tg_timestop_sent_v1';
-const timeStopSentInMemory = new Set<string>();
 
 export async function sendStaleTradeTelegramAlert(
   signal: CentralSignalRecord,
-  reason: string,
-  options: { force?: boolean } = {}
+  _reason: string,
+  _options: { force?: boolean } = {}
 ): Promise<TelegramDispatchResult> {
-  const pairLabel = signal.symbol.endsWith('USDT')
-    ? signal.symbol.replace(/USDT$/, '/USDT')
-    : signal.symbol;
-  const stored = getTelegramConfigFromStorage();
-  const ageHrs = ((Date.now() - signal.createdAt) / 3600000).toFixed(1);
-  const signalUrl = buildSignalDeepLink(signal.id, { tab: 'portfolio' });
-  const replyToMessageId = signal.telegramMessageId ?? signal.messageId;
-  const telegramMsgUrl = buildTelegramMessageLink({
-    telegramMessageId: replyToMessageId,
-    chatId: stored.telegramChatId,
-  });
-  const replyMarkup = buildTelegramInlineKeyboard(
-    signalUrl,
-    '📊 Open Signal in App',
-    telegramMsgUrl
-  );
-  const formattedMessage =
-    `${buildSignalTelegramHeader({
-      signalId: signal.id,
-      signalUrl: telegramMsgUrl || signalUrl,
-      linkLabel: telegramMsgUrl ? `#${signal.id.replace(/^#/, '')}` : undefined,
-    })}\n` +
-    `⏳ <b>EARLY_EXIT / STALE_TRADE Alert</b>\n` +
-    `🪙 Pair : <code>${pairLabel}</code> (${signal.timeframe || '15m'} · ${signal.direction})\n` +
-    `⏱️ Age : <b>${ageHrs}h</b> (> 24 bars / 6h without TP1)\n` +
-    `🛡️ Action : <code>${reason}</code>\n` +
-    `📌 Entry : <code>${formatSignalPrice(signal.entryPrice)}</code> → Tightened SL : <code>${formatSignalPrice(signal.stopLoss)}</code>`;
-
-  if (timeStopSentInMemory.has(signal.id)) {
-    return { success: false, error: 'Time-Stop alert already sent for this signal.', formattedMessage };
-  }
-  try {
-    const raw = localStorage.getItem(TIMESTOP_SENT_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.includes(signal.id)) {
-        timeStopSentInMemory.add(signal.id);
-        return { success: false, error: 'Time-Stop alert already dispatched.', formattedMessage };
-      }
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-
-  if (!options.force && !stored.autoBroadcastEnabled) {
-    return {
-      success: false,
-      skippedReason: 'AUTO_BROADCAST_DISABLED',
-      error: 'Auto-Forward is OFF in Telegram settings.',
-      formattedMessage,
-    };
-  }
-  if (!stored.telegramBotToken || !stored.telegramChatId) {
-    return {
-      success: false,
-      skippedReason: 'MISSING_CREDENTIALS',
-      error: 'Telegram Bot Token or Chat ID is missing.',
-      formattedMessage,
-    };
-  }
-
-  const markSent = () => {
-    timeStopSentInMemory.add(signal.id);
-    try {
-      const raw = localStorage.getItem(TIMESTOP_SENT_STORAGE_KEY);
-      const list = raw ? (JSON.parse(raw) as string[]) : [];
-      const next = Array.isArray(list) ? [...new Set([...list, signal.id])].slice(-250) : [signal.id];
-      localStorage.setItem(TIMESTOP_SENT_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore storage write error
-    }
+  return {
+    success: false,
+    skippedReason: 'AUTO_BROADCAST_DISABLED',
+    error: 'Frontend stale-trade Telegram alerts are permanently disabled; handled solely by backend Edge Function (swift-function).',
+    formattedMessage: formatTelegramMessage(signal),
   };
-
-  try {
-    const proxyRes = await fetch('/api/telegram/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        botToken: stored.telegramBotToken,
-        chatId: stored.telegramChatId,
-        message: formattedMessage,
-        reply_markup: replyMarkup,
-        disable_web_page_preview: true,
-        ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
-      }),
-    });
-    const contentType = proxyRes.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const proxyData = await proxyRes.json();
-      if (proxyData.success) {
-        markSent();
-        return {
-          success: true,
-          messageId: proxyData.messageId ?? proxyData.data?.result?.message_id,
-          formattedMessage,
-        };
-      }
-    }
-  } catch {
-    // Fall through to direct Telegram Bot API
-  }
-
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(stored.telegramBotToken)}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: stored.telegramChatId,
-        text: formattedMessage,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-        reply_markup: replyMarkup,
-        ...(replyToMessageId ? { reply_to_message_id: replyToMessageId, allow_sending_without_reply: true } : {}),
-      }),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      markSent();
-      return { success: true, messageId: data.result?.message_id, formattedMessage };
-    }
-    return { success: false, error: data.description || 'Telegram API error', formattedMessage };
-  } catch (err: any) {
-    return { success: false, error: err?.message || 'Telegram dispatch failed', formattedMessage };
-  }
 }
+
 

@@ -87,28 +87,56 @@ export const CORE_INDICATOR_DEFINITIONS: IndicatorDefinition[] = [
   { id: 'rs_vs_btc', name: 'Relative Strength vs BTC (20-Bar Alpha)', category: 'Confluence Checks' },
 ];
 
+export const ALL_INDICATORS_STOPPED_FLAG = '__ALL_INDICATORS_STOPPED__';
+export const PURE_ORDERFLOW_OVERRIDE_KEY = 'asraful_pure_orderflow_override_v1';
+
+export function stopAllIndicatorsMap(existing: Record<string, boolean> = {}): Record<string, boolean> {
+  const next: Record<string, boolean> = { ...existing };
+  for (const def of TOP_20_INDICATOR_DEFINITIONS) next[def.id] = false;
+  for (const def of CORE_INDICATOR_DEFINITIONS) next[def.id] = false;
+  next[ALL_INDICATORS_STOPPED_FLAG] = true;
+  return next;
+}
+
+export function restoreAllIndicatorsMap(): Record<string, boolean> {
+  return { [ALL_INDICATORS_STOPPED_FLAG]: false };
+}
+
+export function areAllIndicatorsStopped(map: Record<string, boolean>): boolean {
+  return map[ALL_INDICATORS_STOPPED_FLAG] === true;
+}
+
 export function loadEnabledIndicators(): Record<string, boolean> {
   try {
     const raw = localStorage.getItem(ENABLED_INDICATORS_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) {
+      // User directive: Stop all indicators by default — Pure Bookmap + CoinGlass + DeltaRiver Orderflow Mode
+      return stopAllIndicatorsMap();
+    }
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
+      const override = localStorage.getItem(PURE_ORDERFLOW_OVERRIDE_KEY);
+      if (override !== 'explicit_user_choice') {
+        return stopAllIndicatorsMap(parsed as Record<string, boolean>);
+      }
       return parsed as Record<string, boolean>;
     }
   } catch {
     // ignore storage errors
   }
-  return {};
+  return stopAllIndicatorsMap();
 }
 
 export function saveEnabledIndicators(map: Record<string, boolean>): void {
   try {
     localStorage.setItem(ENABLED_INDICATORS_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(PURE_ORDERFLOW_OVERRIDE_KEY, 'explicit_user_choice');
   } catch {
     // ignore storage errors
   }
 }
 
 export function isIndicatorEnabled(map: Record<string, boolean>, id: string): boolean {
+  if (map[ALL_INDICATORS_STOPPED_FLAG] === true) return false;
   return map[id] !== false;
 }
