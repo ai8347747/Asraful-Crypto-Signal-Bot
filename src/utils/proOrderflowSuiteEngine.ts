@@ -17,7 +17,7 @@ import {
   SL_NET_TARGET_PCT,
   calculateTradeMetrics,
   roundPricePrecision,
-} from './tradeMetrics';
+} from './tradeMetrics.ts';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Server Payload & Core Types
