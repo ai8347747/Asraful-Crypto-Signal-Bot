@@ -824,8 +824,57 @@ async function dispatchFreshPendingSignals(supabase: SupabaseClient) {
 }
 
 // ============================================================================
-// Active Signal Monitor (+10.0% Net ROI TP / -5.0% Net ROI SL Auto-Close)
+// Active Signal Monitor (+12.0% Net ROI TP / -6.0% Net ROI SL Auto-Close)
 // ============================================================================
+
+async function dispatchPendingLifecycleTelegramAlerts(supabase: SupabaseClient) {
+  const { data: rows } = await supabase
+    .from("acsb_signals")
+    .select("id, symbol, direction, recommended_leverage, entry_price, closed_price, created_at_ms, telegram_message_id, signal_status, tp1_alert_sent, sl_alert_sent")
+    .in("signal_status", ["TP HIT", "SL HIT"])
+    .limit(100);
+  if (!Array.isArray(rows) || rows.length === 0) return { checked: 0, sent: 0, failed: 0 };
+
+  let sent = 0;
+  let failed = 0;
+  const nowMs = Date.now();
+  for (const row of rows) {
+    const isTp = row.signal_status === "TP HIT";
+    const alertFlag = isTp ? "tp1_alert_sent" : "sl_alert_sent";
+    if (Boolean(row[alertFlag])) continue;
+    const createdAtMs = Number(row.created_at_ms) || 0;
+    if (!createdAtMs || nowMs - createdAtMs > MAX_CLOSE_ALERT_AGE_MS) continue;
+
+    // Claim exactly once; release the claim when Telegram delivery fails so the next scan can retry.
+    const { data: claim } = await supabase
+      .from("acsb_signals")
+      .update({ [alertFlag]: true, updated_at: new Date().toISOString() })
+      .eq("id", row.id)
+      .eq(alertFlag, false)
+      .eq("signal_status", row.signal_status)
+      .select("id")
+      .maybeSingle();
+    if (!claim?.id) continue;
+
+    const sym = String(row.symbol || "").toUpperCase();
+    const direction = row.direction === "SHORT" ? "SHORT" : "LONG";
+    const lev = Math.min(MAX_LEVERAGE, Math.max(MIN_LEVERAGE, Number(row.recommended_leverage) || MAX_LEVERAGE));
+    const entry = Number(row.entry_price) || 0;
+    const exit = Number(row.closed_price) || 0;
+    const replyToId = Number(row.telegram_message_id) > 0 ? Number(row.telegram_message_id) : undefined;
+    const message = isTp
+      ? `🎯 <b>+12.0% NET ROI TP HIT</b> | <b>${sym}</b> ${direction} (${lev}x)\\nSignal ID: <code>${row.id}</code>\\nEntry: <code>${entry}</code> → Exit: <code>${exit}</code>\\nNet ROI: <b>+12.00%</b>`
+      : `🛑 <b>-6.0% NET SL HIT</b> | <b>${sym}</b> ${direction} (${lev}x)\\nSignal ID: <code>${row.id}</code>\\nEntry: <code>${entry}</code> → Exit: <code>${exit}</code>\\nNet ROI: <b>-6.00%</b>`;
+    const messageId = await sendTelegramIfConfigured(message, replyToId);
+    if (messageId) {
+      sent += 1;
+    } else {
+      failed += 1;
+      await supabase.from("acsb_signals").update({ [alertFlag]: false, updated_at: new Date().toISOString() }).eq("id", row.id).eq(alertFlag, true);
+    }
+  }
+  return { checked: rows.length, sent, failed };
+}
 
 async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Map<string, number>) {
   const { data: openRows } = await supabase
@@ -861,7 +910,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
     // be_alert_sent is reused as the one-time EP notification latch because BE alerts are disabled.
     const epZonePct = 0.10;
     const epTouched = Math.abs((livePx - entry) / entry) * 100 <= epZonePct;
-    if (epTouched && !row.be_alert_sent) {
+    if (epTouched && !row.be_alert_sent && isRecentClose) {
       const { data: epClaim } = await supabase
         .from("acsb_signals")
         .update({ be_alert_sent: true, updated_at: nowIso })
@@ -870,11 +919,14 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         .in("signal_status", ["ACTIVE", "PENDING"])
         .select("id")
         .maybeSingle();
-      if (epClaim?.id && isRecentClose) {
-        await sendTelegramIfConfigured(
-          `🎯 <b>ENTRY / EP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nSignal ID: <code>${row.id}</code>\nEntry: <code>$${entry}</code>\nLive Price: <code>$${livePx}</code>\nEntry Zone: <code>±${epZonePct.toFixed(2)}%</code>`,
+      if (epClaim?.id) {
+        const epMessageId = await sendTelegramIfConfigured(
+          `🎯 <b>ENTRY / EP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\\nSignal ID: <code>${row.id}</code>\\nEntry: <code>$${entry}</code>\\nLive Price: <code>$${livePx}</code>\\nEntry Zone: <code>±${epZonePct.toFixed(2)}%</code>`,
           replyToId,
         );
+        if (!epMessageId) {
+          await supabase.from("acsb_signals").update({ be_alert_sent: false, updated_at: nowIso }).eq("id", row.id).eq("be_alert_sent", true);
+        }
       }
     }
 
@@ -890,7 +942,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
           roi_10_hit_at: nowMs,
           tp1_hit: true,
           tp1_hit_at: nowMs,
-          tp1_alert_sent: true,
+          tp1_alert_sent: false,
           close_reason: "NET_TP_10",
           closed_price: closedPrice,
           closed_at: nowMs,
@@ -910,12 +962,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         .maybeSingle();
       if (!error && claimedClose?.id) {
         closed += 1;
-        if (!row.tp1_alert_sent && isRecentClose) {
-          await sendTelegramIfConfigured(
-            `🎯 <b>+12.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nSignal ID: <code>${row.id}</code>\nEntry: <code>${entry}</code> → Exit: <code>${closedPrice}</code>\nNet ROI: <b>+12.00%</b>`,
-            replyToId,
-          );
-        }
+
       }
     } else if (netRoiPct <= SL_NET_TARGET_PCT) {
       const slMovePct = Math.max(0.1, (Math.abs(SL_NET_TARGET_PCT) - feeOnMarginPct) / lev);
@@ -927,7 +974,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
           signal_status: "SL HIT",
           sl_hit_at: nowMs,
           sl_hit_price: closedPrice,
-          sl_alert_sent: true,
+          sl_alert_sent: false,
           close_reason: "NET_SL_5",
           closed_price: closedPrice,
           closed_at: nowMs,
@@ -947,12 +994,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         .maybeSingle();
       if (!error && claimedClose?.id) {
         closed += 1;
-        if (!row.sl_alert_sent && isRecentClose) {
-          await sendTelegramIfConfigured(
-            `🛑 <b>-6.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nSignal ID: <code>${row.id}</code>\nEntry: <code>${entry}</code> → Exit: <code>${closedPrice}</code>\nNet ROI: <b>-6.00%</b>`,
-            replyToId,
-          );
-        }
+
       }
     } else {
       await supabase
@@ -962,7 +1004,8 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         .in("signal_status", ["ACTIVE", "PENDING"]);
     }
   }
-  return { checked: openRows.length, closed };
+  const lifecycleTelegram = await dispatchPendingLifecycleTelegramAlerts(supabase);
+  return { checked: openRows.length, closed, lifecycleTelegram };
 }
 
 // ============================================================================
