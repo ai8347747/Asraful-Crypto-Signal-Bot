@@ -7,7 +7,7 @@
  * - Deduplicate strictly by `signal_id || id`, and also prevent displaying duplicate
  *   entries for the same symbol opened within 4 hours of each other.
  * - Filter out non-crypto TradFi/commodity/pre-IPO tickers.
- * - `WIN_10` (`gainers10Count`): +10% fee-adjusted Net ROI target hit.
+ * - `WIN_10` (`gainers12Count`): +12% fee-adjusted Net ROI target hit.
  * - `BE_SL_HIT` (`beCount`): Fee-adjusted break-even close (Net ROI in [-0.2%, +0.2%]).
  * - `LOSS` (`lossCount`): SL hit or closed with negative Net ROI (< -0.2%).
  * - `PENDING` (`pendingCount`): Still open / unclosed.
@@ -21,6 +21,7 @@ import {
   isValidCryptoTicker,
   ROUND_TRIP_FEE_RATE,
   SL_NET_TARGET_PCT,
+  TP_NET_TARGET_PCT,
   type SharedTradeOutcomeBucket,
 } from './tradeMetrics.ts';
 
@@ -269,7 +270,7 @@ export function overlayTradesPortfolioRowOntoSignal(
     ? 'CLOSED_BE'
     : 'ACTIVE';
 
-  // Enforce fee-adjusted -5.0% Net SL price (never let legacy wider stop_loss override it)
+  // Enforce fee-adjusted -6.0% Net SL price (never let legacy wider stop_loss override it)
   const rawSlCandidate =
     tradeSl !== null && tradeSl > 0
       ? tradeSl
@@ -320,7 +321,7 @@ export function overlayTradesPortfolioRowOntoSignal(
       ? 'NET_TP_10'
       : bucket === 'LOSS'
       ? (!closeReasonRaw || closeReasonRaw.toUpperCase() === 'SL_HIT' || isLossExitWider || (finalRoiRaw !== null && finalRoiRaw < SL_NET_TARGET_PCT)
-          ? 'NET_SL_5'
+          ? 'NET_SL_6'
           : closeReasonRaw)
       : bucket === 'BE_SL_HIT'
       ? closeReasonRaw ?? 'BE_SL_HIT'
@@ -370,10 +371,10 @@ export function mapStandalonePortfolioTradeToSignal(
   const feeOnMarginPct = ROUND_TRIP_FEE_RATE * leverage * 100;
   const isLong = direction === 'LONG';
   const defaultSl = isLong
-    ? entryPrice * (1 - Math.max(0.05, 5 - feeOnMarginPct) / (leverage * 100))
+    ? entryPrice * (1 - Math.max(0.05, Math.abs(SL_NET_TARGET_PCT) - feeOnMarginPct) / (leverage * 100))
     : entryPrice * (1 + Math.max(0.05, 5 - feeOnMarginPct) / (leverage * 100));
   const defaultTp = isLong
-    ? entryPrice * (1 + (10 + feeOnMarginPct) / (leverage * 100))
+    ? entryPrice * (1 + (TP_NET_TARGET_PCT + feeOnMarginPct) / (leverage * 100))
     : entryPrice * (1 - (10 + feeOnMarginPct) / (leverage * 100));
   const stopLoss = Number(tradeRow.stop_loss) > 0 ? Number(tradeRow.stop_loss) : defaultSl;
 
