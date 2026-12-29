@@ -17,3 +17,9 @@ entrypoint = "./functions/classic-scanner/index.ts"
 enabled = false
 verify_jwt = true
 entrypoint = "./functions/swift-function/index.ts"
+
+# Dedicated Telegram relay. Disabled until secrets are configured and tested.
+[functions.telegram-relay]
+enabled = false
+verify_jwt = false
+entrypoint = "./functions/telegram-relay/index.ts"
