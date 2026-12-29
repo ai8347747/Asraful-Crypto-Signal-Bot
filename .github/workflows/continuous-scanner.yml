@@ -1,0 +1,81 @@
+name: Asraful Crypto — Continuous Scanner
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: asraful-crypto-continuous-scanner
+  cancel-in-progress: true
+
+jobs:
+  scanner:
+    name: Run live scanner for 5 hours
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Validate scanner credentials
+        env:
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_PROJECT_REF" || { echo "::error::Missing SUPABASE_PROJECT_REF secret"; exit 1; }
+          test -n "$SUPABASE_SERVICE_ROLE_KEY" || { echo "::error::Missing SUPABASE_SERVICE_ROLE_KEY secret"; exit 1; }
+
+      - name: Scan continuously, pause 15 seconds, then restart
+        env:
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -u
+          END_AT=$(( $(date +%s) + 5 * 60 * 60 ))
+          FUNCTION_URL="https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/swift-function"
+          CYCLE=0
+
+          while [ "$(date +%s)" -lt "$END_AT" ]; do
+            CYCLE=$((CYCLE + 1))
+            echo "Scanner cycle $CYCLE — $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+            HTTP_CODE=$(curl --silent --show-error --output /tmp/scanner-response.json \
+              --write-out "%{http_code}" --max-time 170 \
+              --request POST "$FUNCTION_URL" \
+              --header "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+              --header "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              --header "Content-Type: application/json" \
+              --data '{"maxPairs":215}' || true)
+
+            echo "Scanner HTTP status: ${HTTP_CODE:-request_failed}"
+            if [ -s /tmp/scanner-response.json ]; then
+              # Do not print credentials; function response contains operational diagnostics only.
+              cat /tmp/scanner-response.json
+              echo
+            fi
+
+            if [ "$(date +%s)" -lt "$END_AT" ]; then
+              sleep 15
+            fi
+          done
+
+          echo "Five-hour scanner window finished. Waiting 15 seconds before restart."
+          sleep 15
+
+      - name: Queue next five-hour run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPOSITORY/actions/workflows/continuous-scanner.yml/dispatches" \
+            --data '{"ref":"main"}'
+          echo "Next scanner run queued."
