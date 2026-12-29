@@ -76,10 +76,10 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
   const stopLoss = formatSignalPrice(metrics.slPrice > 0 ? metrics.slPrice : sig.stopLoss);
   const slPercent = sig.slPercent || '-0.50';
   const slPercentAbs = sig.slPercentAbs || '0.50';
-  const slRoiPercent = '-5.0';
+  const slRoiPercent = '-6.0';
   const tp1Price = formatSignalPrice(metrics.tpPrice > 0 ? metrics.tpPrice : sig.tp1 ?? sig.entryPrice);
-  const tp1RoiPct = '10.0';
-  const slBasisText = sig.slBasisLabel || sig.telemetry?.slBasisLabel || (isLong ? 'Fee-Adj -5% Net SL' : 'Fee-Adj -5% Net SL');
+  const tp1RoiPct = '12.0';
+  const slBasisText = sig.slBasisLabel || sig.telemetry?.slBasisLabel || (isLong ? 'Fee-Adj -6% Net SL' : 'Fee-Adj -6% Net SL');
 
   const scalpingTargets = sig.tpTargets.slice(0, 3);
   const dayTradingTargets = sig.tpTargets.slice(3, 6);
@@ -282,7 +282,7 @@ export const VipSignalCard: React.FC<VipSignalCardProps> = ({
           </span>
         </div>
 
-        {/* At-a-Glance Entry Zone, TP Price (+10% Net), SL Price (-5.0% Net), Est. Fee % */}
+        {/* At-a-Glance Entry Zone, TP Price (+12% Net), SL Price (-6.0% Net), Est. Fee % */}
         <div className="grid grid-cols-2 gap-1.5 pt-1 text-[10.5px]">
           <div className="col-span-2 rounded-lg bg-[#0B1019] border border-slate-800 px-2.5 py-1.5 flex items-center justify-between gap-2">
             <span className="text-[9px] text-slate-400 uppercase font-bold">Entry Zone</span>
