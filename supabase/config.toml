@@ -12,9 +12,9 @@ enabled = false
 verify_jwt = true
 entrypoint = "./functions/classic-scanner/index.ts"
 
-# Disabled duplicate of classic-scanner.
+# Primary CLASSIC_SCANNER worker: runs market scan, persists signals and sends Telegram alerts.
 [functions.swift-function]
-enabled = false
+enabled = true
 verify_jwt = true
 entrypoint = "./functions/swift-function/index.ts"
 
