@@ -8,7 +8,7 @@
 //   - Max 5x leverage cap (capped to 2x–3x when 15m ATR% > 0.90%, skipped > 1.80%)
 //   - Unlimited active trades across distinct coins (4h per-symbol duplicate guard)
 //   - No break-even trailing (sl_trailed_to_breakeven = false)
-//   - +10.0% fee-adjusted Net ROI TP & -5.0% fee-adjusted Net ROI SL (0.10% RT fee)
+//   - +12.0% fee-adjusted Net ROI TP & -6.0% fee-adjusted Net ROI SL (0.10% RT fee)
 //   - 5 Live Pre-Entry Gates saved in public.acsb_signals.indicators_snapshot:
 //       1. Taker Buy/Sell CVD (kline index 9)
 //       2. Real Spot-Perp Basis Spread
@@ -50,8 +50,8 @@ interface OpenInterestPoint {
 const ROUND_TRIP_FEE_PCT = 0.1; // 0.10% round-trip fee (0.05% entry + 0.05% exit)
 const MAX_LEVERAGE = 5;
 const MIN_LEVERAGE = 1;
-const TP_NET_TARGET_PCT = 10.0;
-const SL_NET_TARGET_PCT = -5.0;
+const TP_NET_TARGET_PCT = 12.0;
+const SL_NET_TARGET_PCT = -6.0;
 const MIN_PAIR_VOLUME_24H_USD = 1_000_000;
 const DUPLICATE_SYMBOL_WINDOW_MS = 4 * 60 * 60 * 1000;
 const MAX_NEW_SIGNAL_ALERT_AGE_MS = 15 * 60 * 1000; // Never send new-signal alerts older than 15 minutes
@@ -765,7 +765,7 @@ async function claimAndSendNewSignalTelegram(
   const formatted = row.formatted_bst_time || formatBstDateTime(createdAtMs).formatted;
 
   const msgId = await sendTelegramIfConfigured(
-    `⚡ <b>CLASSIC_SCANNER ${tier}</b>\n<b>${sym}</b> | <b>${dir}</b> (${tf}) · <b>${lev}x CROSS</b>\nEntry: <code>$${entry}</code>\nTP (+10% Net): <code>$${tp1}</code>\nSL (-5% Net): <code>$${stopLoss}</code>\n<i>${formatted}</i>`,
+    `⚡ <b>CLASSIC_SCANNER ${tier}</b>\n<b>${sym}</b> | <b>${dir}</b> (${tf}) · <b>${lev}x CROSS</b>\nEntry: <code>$${entry}</code>\nTP (+12% Net): <code>$${tp1}</code>\nSL (-6% Net): <code>$${stopLoss}</code>\n<i>${formatted}</i>`,
   );
 
   if (msgId) {
@@ -824,7 +824,7 @@ async function dispatchFreshPendingSignals(supabase: SupabaseClient) {
 }
 
 // ============================================================================
-// Active Signal Monitor (+10.0% Net ROI TP / -5.0% Net ROI SL Auto-Close)
+// Active Signal Monitor ( +12.0% Net ROI TP / -5.0% Net ROI SL Auto-Close)
 // ============================================================================
 
 async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Map<string, number>) {
@@ -880,7 +880,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
           high_since_signal: highSince,
           low_since_signal: lowSince,
           sl_trailed_to_breakeven: false,
-          sl_basis_label: "Auto-Closed @ +10.0% Net ROI",
+          sl_basis_label: "Auto-Closed @  +12.0% Net ROI",
           updated_at: nowIso,
         })
         .eq("id", row.id)
@@ -891,7 +891,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.tp1_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🎯 <b>+10.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+10.00%</b>`,
+            `🎯 <b>+10.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+12.00%</b>`,
             replyToId,
           );
         }
@@ -917,7 +917,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
           high_since_signal: highSince,
           low_since_signal: lowSince,
           sl_trailed_to_breakeven: false,
-          sl_basis_label: "Auto-Closed @ -5.0% Net SL",
+          sl_basis_label: "Auto-Closed @ -6.0% Net SL",
           updated_at: nowIso,
         })
         .eq("id", row.id)
@@ -928,7 +928,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.sl_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🛑 <b>-5.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-5.00%</b>`,
+            `🛑 <b>-5.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-6.00%</b>`,
             replyToId,
           );
         }
@@ -1131,8 +1131,8 @@ Deno.serve(async (req: Request) => {
             tp2: tp1,
             tp3: tp1,
             sl_distance_pct: Number(slMovePct.toFixed(2)),
-            sl_roi_pct: 5.0,
-            tp1_roi_pct: 10.0,
+            sl_roi_pct: 6.0,
+            tp1_roi_pct: 12.0,
             risk_reward_ratio: "1:2.00",
             signal_tier: tier,
             signal_status: "ACTIVE",
