@@ -5,10 +5,10 @@
 // Enforced CLASSIC_SCANNER Rules:
 //   - Source: CLASSIC_SCANNER (owner_id: classic_scanner_bot)
 //   - Futures-only crypto USDT perpetuals (Binance Futures + Bybit V5 fallback)
-//   - Max 5x leverage cap (capped to 2x–3x when 15m ATR% > 0.90%, skipped > 1.80%)
+//   - Max 5x leverage cap (capped to 2x–3x when 15m ATR%  > 1.08%, skipped > 2.16%)
 //   - Unlimited active trades across distinct coins (4h per-symbol duplicate guard)
 //   - No break-even trailing (sl_trailed_to_breakeven = false)
-//   - +10.0% fee-adjusted Net ROI TP & -5.0% fee-adjusted Net ROI SL (0.10% RT fee)
+//   - +12.0% fee-adjusted Net ROI TP & -6.0% fee-adjusted Net ROI SL (0.10% RT fee)
 //   - 5 Live Pre-Entry Gates saved in public.acsb_signals.indicators_snapshot:
 //       1. Taker Buy/Sell CVD (kline index 9)
 //       2. Real Spot-Perp Basis Spread
@@ -50,8 +50,8 @@ interface OpenInterestPoint {
 const ROUND_TRIP_FEE_PCT = 0.1; // 0.10% round-trip fee (0.05% entry + 0.05% exit)
 const MAX_LEVERAGE = 5;
 const MIN_LEVERAGE = 1;
-const TP_NET_TARGET_PCT = 10.0;
-const SL_NET_TARGET_PCT = -5.0;
+const TP_NET_TARGET_PCT = 12.0;
+const SL_NET_TARGET_PCT = -6.0;
 const MIN_PAIR_VOLUME_24H_USD = 1_000_000;
 const DUPLICATE_SYMBOL_WINDOW_MS = 4 * 60 * 60 * 1000;
 const MAX_NEW_SIGNAL_ALERT_AGE_MS = 15 * 60 * 1000; // Never send new-signal alerts older than 15 minutes
