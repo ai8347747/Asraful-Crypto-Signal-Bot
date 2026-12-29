@@ -7,7 +7,7 @@
  *
  * STRICT INDICATOR-FREE GUARANTEE:
  * Contains ZERO standalone technical indicators (no RSI, MACD, EMA, SMA, Bollinger, ATR, Stoch, CCI, ADX, Supertrend, Ichimoku).
- * Reuses exact fee-adjusted futures math from src/utils/tradeMetrics.ts (0.10% round-trip fee, 5x max leverage, +10% Net TP, -5% Net SL).
+ * Reuses exact fee-adjusted futures math from src/utils/tradeMetrics.ts (0.10% round-trip fee, 5x max leverage, +12% Net TP, -6% Net SL).
  */
 
 import {
@@ -642,7 +642,7 @@ export const PRO_SUITE_FEATURE_CATALOG: ProSuiteFeatureEntry[] = [
   { platform: 'DeltaRiver', tier: 'Paid / Pro', feature: 'VoLO Historical Limit Wall Tracker', status: 'LIVE', module: 'Bookmap Heatmap', note: 'Real-time L2 wall memory tracking ADDED, PULLED, SUSTAINED & ABSORBED walls.' },
   { platform: 'DeltaRiver', tier: 'Paid / Pro', feature: 'Bar Type Classifier', status: 'LIVE', module: 'DeltaRiver & GOSHA', note: 'Push, Pushing in Direction, Break, Stop, Absorption & Neutral bars.' },
   { platform: 'DeltaRiver', tier: 'Paid / Pro', feature: 'GOSHA Levels & Pullback Retests', status: 'LIVE', module: 'DeltaRiver & GOSHA', note: 'Tracks active impulse/absorption zones and real-time pullback retests.' },
-  { platform: 'DeltaRiver', tier: 'Paid / Pro', feature: 'GOSHA Signal History Backtester', status: 'LIVE', module: 'DeltaRiver & GOSHA', note: 'Fee-adjusted Win Rate, Profit Factor & Net ROI % (+10% TP / -5% SL @ 5x).' },
+  { platform: 'DeltaRiver', tier: 'Paid / Pro', feature: 'GOSHA Signal History Backtester', status: 'LIVE', module: 'DeltaRiver & GOSHA', note: 'Fee-adjusted Win Rate, Profit Factor & Net ROI % (+12% TP / -6% SL @ 5x).' },
   { platform: 'DeltaRiver', tier: 'Native', feature: 'Cluster Footprint, VPVR, DOM & Live Terminal', status: 'LIVE', module: 'Cluster Footprint', note: 'Existing native DeltaRiver v0.9.3.8 workspace unlocked & indicator-free.' },
 ];
 
@@ -1565,7 +1565,7 @@ export function analyzeDeltaRiverGosha(
     else if (priceDiff > 0 && cvdDiff < 0) cvdDivergence = 'BEARISH';
   }
 
-  // Fee-adjusted GOSHA Signal History Backtest (+10% Net TP / -5% Net SL @ 5x, 0.10% fee)
+  // Fee-adjusted GOSHA Signal History Backtest (+12% Net TP / -6% Net SL @ 5x, 0.10% fee)
   const backtest = backtestGoshaTriPlatformSignals(candles, classifiedBars, params);
 
   // DeltaRiver GOSHA Score
@@ -1872,9 +1872,9 @@ export function generateTriPlatformProfitSignal(
   const entryZoneLow = roundPricePrecision(entryPrice - zoneSpread);
   const entryZoneHigh = roundPricePrecision(entryPrice + zoneSpread);
 
-  // TP1 = +5.0% Net ROI, TP2 = +10.0% Net ROI (official target), TP3 = CoinGlass Max Pain / Bookmap Wall
+  // TP1 = +6.0% Net ROI, TP2 = +12.0% Net ROI (official target), TP3 = CoinGlass Max Pain / Bookmap Wall
   const feeOnMarginPct = ROUND_TRIP_FEE_RATE * MAX_TRADE_LEVERAGE * 100;
-  const tp1NetPct = 5.0;
+  const tp1NetPct = 6.0;
   const tp1Price = roundPricePrecision(
     calcDir === 'LONG'
       ? entryPrice * (1 + (tp1NetPct + feeOnMarginPct) / (MAX_TRADE_LEVERAGE * 100))
@@ -1883,10 +1883,10 @@ export function generateTriPlatformProfitSignal(
 
   let tp3Price = roundPricePrecision(
     calcDir === 'LONG'
-      ? entryPrice * (1 + (16 + feeOnMarginPct) / (MAX_TRADE_LEVERAGE * 100))
-      : Math.max(1e-9, entryPrice * (1 - (16 + feeOnMarginPct) / (MAX_TRADE_LEVERAGE * 100)))
+      ? entryPrice * (1 + (19 + feeOnMarginPct) / (MAX_TRADE_LEVERAGE * 100))
+      : Math.max(1e-9, entryPrice * (1 - (19 + feeOnMarginPct) / (MAX_TRADE_LEVERAGE * 100)))
   );
-  let tp3Label = 'Extended +16% Net';
+  let tp3Label = 'Extended +19% Net';
 
   if (calcDir === 'LONG') {
     if (coinglass.maxPainShortPrice && coinglass.maxPainShortPrice > metrics.tpPrice) {
