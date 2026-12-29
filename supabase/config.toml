@@ -11,7 +11,9 @@ enabled = true
 verify_jwt = true
 entrypoint = "./functions/classic-scanner/index.ts"
 
+# DISABLED: this directory is an exact duplicate of classic-scanner (only its header differs).
+# Do not deploy until a dedicated Telegram-only handler is implemented and reviewed.
 [functions.swift-function]
-enabled = true
+enabled = false
 verify_jwt = true
 entrypoint = "./functions/swift-function/index.ts"
