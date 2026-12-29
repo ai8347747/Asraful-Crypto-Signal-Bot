@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 
 # Install Python 3 runtime for the FastAPI / Pandas-TA Quant Microservice
 RUN apt-get update && apt-get install -y --no-install-recommends \
