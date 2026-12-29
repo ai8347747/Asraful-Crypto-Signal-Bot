@@ -690,7 +690,7 @@ export function computeSummaryFromSignalRows(
 
     if (metrics.status === 'WIN_10') {
       tpHitCount += 1;
-      cumulativeNetRoiPct += metrics.netRoiPct;
+      cumulativeNetRoiPct += Number.isFinite(finalRoiVal) ? finalRoiVal : metrics.netRoiPct;
     } else if (metrics.status === 'LOSS_5') {
       slHitCount += 1;
       cumulativeNetRoiPct += metrics.netRoiPct;
