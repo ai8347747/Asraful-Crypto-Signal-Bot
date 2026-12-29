@@ -27,8 +27,8 @@ test('calculateTradeMetrics computes exact LONG fee-adjusted TP, SL, ROI, and au
   const leverage = 5;
   const feeOnMarginPct = ROUND_TRIP_FEE_RATE * leverage * 100; // 0.5%
 
-  const expectedTp = entry * (1 + (10 + feeOnMarginPct) / (leverage * 100)); // 102.1 (+2.10%)
-  const expectedSl = entry * (1 - (5 - feeOnMarginPct) / (leverage * 100)); // 99.1 (-0.90% breathing room)
+  const expectedTp = entry * (1 + (12 + feeOnMarginPct) / (leverage * 100)); // +2.50%
+  const expectedSl = entry * (1 - (6 - feeOnMarginPct) / (leverage * 100)); // -1.10% breathing room
 
   const open = calculateTradeMetrics({
     direction: 'LONG',
@@ -178,11 +178,11 @@ test('legacy BE_SL_HIT_AFTER_TP1 and roi10Hit rows permanently lock WIN_10 / NET
   });
   assert.equal(rescued.status, 'WIN_10');
   assert.equal(rescued.closeReason, 'NET_TP_10');
-  assert.ok(rescued.netRoiPct >= 10.0);
-  assert.ok((rescued.lockedNetRoiPct ?? 0) >= 10.0);
+  assert.ok(rescued.netRoiPct >= 12.0);
+  assert.ok((rescued.lockedNetRoiPct ?? 0) >= 12.0);
 });
 
-test('SL_HIT polling overshoot past -5.0% Net closes cleanly at slPrice (-5.0% Net ROI)', () => {
+test('SL_HIT polling overshoot past -6.0% Net closes cleanly at slPrice (-6.0% Net ROI)', () => {
   const slGap = calculateTradeMetrics({
     direction: 'LONG',
     entryPrice: 100,
@@ -194,7 +194,7 @@ test('SL_HIT polling overshoot past -5.0% Net closes cleanly at slPrice (-5.0% N
   assert.equal(slGap.autoCloseAction, 'LOSS_5');
   assert.equal(slGap.status, 'LOSS_5');
   assert.equal(slGap.closeReason, 'NET_SL_5');
-  assert.equal(slGap.netRoiPct, -5.0);
+  assert.equal(slGap.netRoiPct, -6.0);
   approxEqual(slGap.closedPrice ?? 0, slGap.slPrice, 1e-4);
 });
 
