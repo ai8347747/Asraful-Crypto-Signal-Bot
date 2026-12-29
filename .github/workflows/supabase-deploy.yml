@@ -8,11 +8,6 @@ on:
         required: true
         type: boolean
         default: false
-      deploy_telegram_function:
-        description: Deploy the existing swift-function Edge Function
-        required: true
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -23,7 +18,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: inputs.deploy_classic_scanner == true || inputs.deploy_telegram_function == true
+    if: inputs.deploy_classic_scanner == true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout selected branch
@@ -50,9 +45,3 @@ jobs:
           SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
         run: supabase functions deploy classic-scanner --project-ref "$SUPABASE_PROJECT_REF"
 
-      - name: Deploy swift-function only when selected
-        if: inputs.deploy_telegram_function == true
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
-        run: supabase functions deploy swift-function --project-ref "$SUPABASE_PROJECT_REF"
