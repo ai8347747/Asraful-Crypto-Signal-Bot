@@ -59,7 +59,7 @@ test('calculateTradeMetrics computes exact LONG fee-adjusted TP, SL, ROI, and au
   });
   assert.equal(lev6.leverage, 6);
   approxEqual(lev6.feeOnMarginPct, 0.6);
-  approxEqual(lev6.slPrice, entry * (1 - (5 - 0.6) / 600), 1e-3);
+  approxEqual(lev6.slPrice, entry * (1 - (6 - 0.6) / 600), 1e-3);
 
   const lev10 = calculateTradeMetrics({
     direction: 'LONG',
@@ -70,7 +70,7 @@ test('calculateTradeMetrics computes exact LONG fee-adjusted TP, SL, ROI, and au
   });
   assert.equal(lev10.leverage, 10);
   approxEqual(lev10.feeOnMarginPct, 1.0);
-  approxEqual(lev10.slPrice, 99.6, 1e-4);
+  approxEqual(lev10.slPrice, 99.5, 1e-4);
 
   // Historical closed LOSS_5 row uses exact entry_price, exit_price, leverage (6x), and fees
   const taoHistorical = calculateTradeMetrics({
@@ -94,7 +94,7 @@ test('calculateTradeMetrics computes exact LONG fee-adjusted TP, SL, ROI, and au
   assert.equal(hitTp.autoCloseAction, 'WIN_10');
   assert.equal(hitTp.status, 'WIN_10');
   assert.equal(hitTp.closeReason, 'NET_TP_10');
-  assert.ok(hitTp.netRoiPct >= 9.99);
+  assert.ok(hitTp.netRoiPct >= 12.0);
 
   const hitSl = calculateTradeMetrics({
     direction: 'LONG',
@@ -106,7 +106,7 @@ test('calculateTradeMetrics computes exact LONG fee-adjusted TP, SL, ROI, and au
   assert.equal(hitSl.autoCloseAction, 'LOSS_5');
   assert.equal(hitSl.status, 'LOSS_5');
   assert.equal(hitSl.closeReason, 'NET_SL_5');
-  assert.ok(hitSl.netRoiPct <= -4.99);
+  assert.ok(hitSl.netRoiPct <= -6.0);
 });
 
 test('calculateTradeMetrics computes exact SHORT fee-adjusted TP, SL, ROI, and auto-close triggers (5x max leverage)', () => {
@@ -114,8 +114,8 @@ test('calculateTradeMetrics computes exact SHORT fee-adjusted TP, SL, ROI, and a
   const leverage = 5;
   const feeOnMarginPct = ROUND_TRIP_FEE_RATE * leverage * 100; // 0.5%
 
-  const expectedTp = entry * (1 - (10 + feeOnMarginPct) / (leverage * 100)); // 195.8
-  const expectedSl = entry * (1 + (5 - feeOnMarginPct) / (leverage * 100)); // 201.8
+  const expectedTp = entry * (1 - (12 + feeOnMarginPct) / (leverage * 100)); // +12% Net target
+  const expectedSl = entry * (1 + (6 - feeOnMarginPct) / (leverage * 100)); // -6% Net target
 
   const hitTp = calculateTradeMetrics({
     direction: 'SHORT',
