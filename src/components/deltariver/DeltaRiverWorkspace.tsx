@@ -1048,7 +1048,7 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
             </section>
           ) : (
             <DeltaRiverSideTools
-              activeSubTab={sideTab === 'DOM' || sideTab === 'SIGNALS' ? 'AUDIT' : sideTab}
+              activeSubTab={sideTab === 'DOM' ? 'AUDIT' : sideTab}
               symbol={activePane.symbol}
               language={language}
               clusterConfig={clusterConfig}
