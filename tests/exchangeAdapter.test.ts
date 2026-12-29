@@ -167,7 +167,7 @@ test('pre-order safety gate blocks execution when kill switch is off, exchange d
   assert.equal(r4.blockedReason, 'OPEN_POSITION_EXISTS_IN_PORTFOLIO');
   assert.equal(capturedOrders.length, 0);
 
-  // 5. All gates pass -> executes futures order with exact +10% Net TP & -5% Net SL (at 5x, 0.10% fee = 0.50% margin)
+  // 5. All gates pass -> executes futures order with exact +12% Net TP & -6% Net SL (at 5x, 0.10% fee = 0.50% margin)
   const r5 = await executeSafeFuturesSignalOrder(baseInput, {
     isMasterEnabled: async () => true,
     getExchangeRuntimeConfig: async () => ({
@@ -183,10 +183,10 @@ test('pre-order safety gate blocks execution when kill switch is off, exchange d
   });
   assert.equal(r5.executed, true);
   assert.equal(r5.marketType, 'FUTURES');
-  assert.equal(r5.tpNetPct, 10);
-  assert.equal(r5.slNetPct, -5);
+  assert.equal(r5.tpNetPct, 12);
+  assert.equal(r5.slNetPct, -6);
   assert.equal(capturedOrders.length, 1);
-  // 100,000 * (1 + (10 + 0.5)/500) = 102,100; SL = 100,000 * (1 - (5 - 0.5)/500) = 99,100
-  assert.equal(capturedOrders[0].tpPrice, 102100);
-  assert.equal(capturedOrders[0].slPrice, 99100);
+  // 100,000 * (1 + (12 + 0.5)/500) = 102,500; SL = 100,000 * (1 - (6 - 0.5)/500) = 98,900
+  assert.equal(capturedOrders[0].tpPrice, 102500);
+  assert.equal(capturedOrders[0].slPrice, 98900);
 });
