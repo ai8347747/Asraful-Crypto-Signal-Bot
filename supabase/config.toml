@@ -22,3 +22,9 @@ entrypoint = "./functions/swift-function/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/telegram-relay/index.ts"
+
+# New isolated engine is staged disabled until schema + strategy tests pass.
+[functions.asraful-signal-engine]
+enabled = false
+verify_jwt = true
+entrypoint = "./functions/asraful-signal-engine/index.ts"
