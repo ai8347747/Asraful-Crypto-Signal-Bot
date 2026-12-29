@@ -7138,7 +7138,7 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
               <span className={`w-2 h-2 rounded-full ${isTelegramConnected ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-              <span className="text-white font-bold">{isTelegramConnected ? 'Bot Connected' : 'Bot Offline'}</span>
+              <span className="text-white font-bold">{isTelegramConnected ? 'Credentials Set' : 'Credentials Missing'}</span>
             </div>
           </div>
 
