@@ -18,8 +18,8 @@ enabled = false
 verify_jwt = true
 entrypoint = "./functions/swift-function/index.ts"
 
-# Dedicated Telegram relay. Disabled until secrets are configured and tested.
+# Dedicated Telegram relay. Enabled after required project secrets were configured.
 [functions.telegram-relay]
-enabled = false
+enabled = true
 verify_jwt = false
 entrypoint = "./functions/telegram-relay/index.ts"
