@@ -42,5 +42,8 @@ jobs:
       - name: Run Phase 10A reconciler tests
         run: node --test tests/phase10a/*.test.mjs
 
+      - name: Run NextGen scanner core tests
+        run: node --test tests/nextgen/*.test.mjs
+
       - name: Build production bundle
         run: npm run build
