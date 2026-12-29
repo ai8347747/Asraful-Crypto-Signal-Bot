@@ -427,7 +427,7 @@ function evaluateAtrVolatilityGate(candles15m: Candle[], requestedLeverage: numb
   }
   const atrPct = roundTo((atr14 / lastClose) * 100, 3);
   if (atrPct > 1.8) {
-    return { id: "atr_sl_volatility_gate", name: "ATR-to-SL Volatility Gate", passed: false, dataAvailable: true, vote: "NEUTRAL" as GateVote, strength: roundTo(Math.min(1, atrPct / 2.7), 3), cappedLeverage: 2, value: `ATR ${atrPct.toFixed(2)}% -> SKIP`, reason: `Extreme 15m ATR (${atrPct.toFixed(2)}% > 1.80%) — skipped to protect -5% Net SL`, metrics: { atrPct, cappedLeverage: 2, action: "SKIP_EXTREME_VOL" } };
+    return { id: "atr_sl_volatility_gate", name: "ATR-to-SL Volatility Gate", passed: false, dataAvailable: true, vote: "NEUTRAL" as GateVote, strength: roundTo(Math.min(1, atrPct / 2.7), 3), cappedLeverage: 2, value: `ATR ${atrPct.toFixed(2)}% -> SKIP`, reason: `Extreme 15m ATR (${atrPct.toFixed(2)}% > 2.16%) — skipped to protect -6% Net SL`, metrics: { atrPct, cappedLeverage: 2, action: "SKIP_EXTREME_VOL" } };
   }
   const cappedLeverage = atrPct > 0.9 ? Math.min(reqLev, atrPct <= 1.35 ? 3 : 2) : reqLev;
   return {
@@ -765,7 +765,7 @@ async function claimAndSendNewSignalTelegram(
   const formatted = row.formatted_bst_time || formatBstDateTime(createdAtMs).formatted;
 
   const msgId = await sendTelegramIfConfigured(
-    `⚡ <b>CLASSIC_SCANNER ${tier}</b>\n<b>${sym}</b> | <b>${dir}</b> (${tf}) · <b>${lev}x CROSS</b>\nEntry: <code>$${entry}</code>\nTP (+10% Net): <code>$${tp1}</code>\nSL (-5% Net): <code>$${stopLoss}</code>\n<i>${formatted}</i>`,
+    `⚡ <b>CLASSIC_SCANNER ${tier}</b>\n<b>${sym}</b> | <b>${dir}</b> (${tf}) · <b>${lev}x CROSS</b>\nEntry: <code>$${entry}</code>\nTP (+12% Net): <code>$${tp1}</code>\nSL (-6% Net): <code>$${stopLoss}</code>\n<i>${formatted}</i>`,
   );
 
   if (msgId) {
@@ -880,7 +880,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
           high_since_signal: highSince,
           low_since_signal: lowSince,
           sl_trailed_to_breakeven: false,
-          sl_basis_label: "Auto-Closed @ +10.0% Net ROI",
+          sl_basis_label: "Auto-Closed @ +12.0% Net ROI",
           updated_at: nowIso,
         })
         .eq("id", row.id)
@@ -891,7 +891,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.tp1_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🎯 <b>+10.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+10.00%</b>`,
+            `🎯 <b>+12.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+10.00%</b>`,
             replyToId,
           );
         }
@@ -917,7 +917,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
           high_since_signal: highSince,
           low_since_signal: lowSince,
           sl_trailed_to_breakeven: false,
-          sl_basis_label: "Auto-Closed @ -5.0% Net SL",
+          sl_basis_label: "Auto-Closed @ -6.0% Net SL",
           updated_at: nowIso,
         })
         .eq("id", row.id)
@@ -928,7 +928,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.sl_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🛑 <b>-5.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-5.00%</b>`,
+            `🛑 <b>-6.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-5.00%</b>`,
             replyToId,
           );
         }
@@ -1126,13 +1126,13 @@ Deno.serve(async (req: Request) => {
             margin_mode: "CROSS",
             stop_loss: stopLoss,
             original_stop_loss: stopLoss,
-            sl_basis_label: `Net -5.0% SL (${slMovePct.toFixed(2)}% move @ ${lev}x)`,
+            sl_basis_label: `Net -6.0% SL (${slMovePct.toFixed(2)}% move @ ${lev}x)`,
             tp1,
             tp2: tp1,
             tp3: tp1,
             sl_distance_pct: Number(slMovePct.toFixed(2)),
-            sl_roi_pct: 5.0,
-            tp1_roi_pct: 10.0,
+            sl_roi_pct: 6.0,
+            tp1_roi_pct: 12.0,
             risk_reward_ratio: "1:2.00",
             signal_tier: tier,
             signal_status: "ACTIVE",
