@@ -1011,6 +1011,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
   return { checked: openRows.length, closed, lifecycleTelegram };
 }
 
+// Lifecycle retry + live scanner deployment verification.
 // ============================================================================
 // HTTP Entry Point (Deno.serve)
 // ============================================================================
