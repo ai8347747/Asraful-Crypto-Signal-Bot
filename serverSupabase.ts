@@ -697,7 +697,7 @@ export function computeSummaryFromSignalRows(
     } else if (metrics.status === 'BE_SL_HIT') {
       beHitCount += 1;
       // BE_SL_HIT excluded from Win Rate denominator, INCLUDED in cumulative Net ROI (after fees)
-      cumulativeNetRoiPct += metrics.netRoiPct;
+      cumulativeNetRoiPct += Number.isFinite(finalRoiVal) ? finalRoiVal : metrics.netRoiPct;
     } else {
       activeSignalsCount += 1;
     }
