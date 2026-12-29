@@ -2,7 +2,7 @@ name: CI — Lint, Test & Build
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, feat/cloudflare-worker-adapter-20261229]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
