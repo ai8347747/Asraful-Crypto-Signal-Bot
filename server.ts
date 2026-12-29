@@ -2914,7 +2914,15 @@ Rules:
     }
   });
 
-  app.post('/api/auto-trading/execute', async (req, res) => {
+  app.post('/api/auto-trading/execute', async (_req, res) => {
+    // Permanent server-side safety policy. UI/database settings cannot override this lock.
+    return res.status(403).json({
+      executed: false,
+      blocked: true,
+      reason: 'AUTO_EXECUTION_DISABLED_BY_SERVER_POLICY',
+    });
+
+    /* Previously implemented execution handler retained below for audit; unreachable by design.
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const exchangeParam = String(body.exchange || '').toLowerCase();
@@ -2961,6 +2969,7 @@ Rules:
         error: err instanceof Error ? err.message : 'Auto-trading execution failed.',
       });
     }
+    */
   });
 
   app.post('/api/signals/auto-close', async (req, res) => {
