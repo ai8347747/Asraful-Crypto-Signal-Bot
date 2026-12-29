@@ -3696,7 +3696,7 @@ export class Server247ScannerWorker {
                 slAlertSent: false,
                 source: 'CLASSIC_SCANNER',
                 timeframe: item.tf,
-                slBasisLabel: `Net -5.0% SL (${slMovePct.toFixed(2)}% move @ ${leverage}x)`,
+                slBasisLabel: `Net -6.0% SL (${slMovePct.toFixed(2)}% move @ ${leverage}x)`,
                 regime: tier === 'SNIPER' ? 'BREAKOUT' : p.adx14 >= 25 ? 'TRENDING' : 'RANGE_REVERSAL',
                 score: funnel.score,
                 rsi14: p.rsi14,
