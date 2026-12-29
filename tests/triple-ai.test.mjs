@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {evaluateTripleConsensus} from '../src/modules/triple-ai/consensus.mjs';
+import {getTripleAiStatus} from '../src/modules/triple-ai/service.mjs';
+const ok=(provider,direction='LONG',extra={})=>({provider,status:'success',data:{direction,confidence:82,trend:direction==='LONG'?'BULLISH':'BEARISH',entry_valid:true,risk_level:'MEDIUM',reasoning:'test',data_timestamp:'2026-12-29T06:00:00.000Z',...extra}});
+test('3/3 agreement and quant/risk gates confirm',()=>{const r=evaluateTripleConsensus([ok('claude'),ok('openai'),ok('gemini')],{quantConfluenceScore:85,riskGatePassed:true});assert.equal(r.status,'CONFIRMED');assert.equal(r.agreement,'3/3');});
+test('provider failure fails closed',()=>{const r=evaluateTripleConsensus([ok('claude'),{provider:'openai',status:'error'},ok('gemini')],{quantConfluenceScore:99,riskGatePassed:true});assert.equal(r.direction,'NO_TRADE');});
+test('disagreement fails closed',()=>{const r=evaluateTripleConsensus([ok('claude'),ok('openai'),ok('gemini','SHORT')],{quantConfluenceScore:99,riskGatePassed:true});assert.equal(r.reason,'AI_DISAGREEMENT');});
+test('high risk vetoes',()=>{const r=evaluateTripleConsensus([ok('claude'),ok('openai'),ok('gemini','LONG',{risk_level:'HIGH'})],{quantConfluenceScore:99,riskGatePassed:true});assert.equal(r.reason,'AI_VETO_OR_RISK');});
+test('minimum quant confluence is 80',()=>{const r=evaluateTripleConsensus([ok('claude'),ok('openai'),ok('gemini')],{quantConfluenceScore:79,riskGatePassed:true});assert.equal(r.reason,'QUANT_CONFLUENCE_BELOW_80');});
+test('status requires all three keys and access token',()=>{const e={TRIPLE_AI_ENABLED:'true',TRIPLE_AI_MODE:'production',TRIPLE_AI_ACCESS_TOKEN:'x',ANTHROPIC_API_KEY:'a',ANTHROPIC_MODEL:'m',OPENAI_API_KEY:'b',OPENAI_MODEL:'m',GEMINI_API_KEY:'c',GEMINI_MODEL:'m'};assert.equal(getTripleAiStatus(e).ready,true);delete e.GEMINI_API_KEY;assert.equal(getTripleAiStatus(e).ready,false);});
