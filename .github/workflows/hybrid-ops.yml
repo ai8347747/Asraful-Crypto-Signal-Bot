@@ -1,0 +1,62 @@
+name: Hybrid Operations — Supabase Deploy & Live Health
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_swift_function:
+        description: Deploy only the existing Telegram dispatcher Edge Function
+        required: true
+        type: boolean
+        default: true
+  schedule:
+    - cron: '*/5 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/functions/swift-function/**'
+      - 'supabase/config.toml'
+      - '.github/workflows/hybrid-ops.yml'
+permissions:
+  contents: read
+concurrency:
+  group: asraful-hybrid-ops
+  cancel-in-progress: false
+jobs:
+  deploy-swift-function:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_swift_function == true)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Supabase deployment secrets
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: |
+          test -n "$SUPABASE_ACCESS_TOKEN" || { echo 'Missing SUPABASE_ACCESS_TOKEN'; exit 1; }
+          test -n "$SUPABASE_PROJECT_REF" || { echo 'Missing SUPABASE_PROJECT_REF'; exit 1; }
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Deploy existing Telegram dispatcher only
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: supabase functions deploy swift-function --project-ref "$SUPABASE_PROJECT_REF"
+  live-health-check:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate persistent app URL
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: test -n "$APP_BASE_URL" || { echo 'Missing APP_BASE_URL'; exit 1; }
+      - name: Check app and scanner heartbeat
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+        run: |
+          set -euo pipefail
+          BASE="${APP_BASE_URL%/}"
+          HEALTH="$(curl --fail --silent --show-error --max-time 20 "$BASE/api/health")"
+          SCANNER="$(curl --fail --silent --show-error --max-time 20 "$BASE/api/scanner/status")"
+          echo "$HEALTH" | jq '{status, scannerActive, wsConnected, wsSymbolsTracked, lastWsTickAt, scansCompleted, uptime}'
+          echo "$SCANNER" | jq '{wsConnected, wsSymbolsTracked, lastWsTickAt, scansCompleted, telegramConfigured, storageMode}'
+          echo "$HEALTH" | jq -e '.status == "HEALTHY"' >/dev/null
