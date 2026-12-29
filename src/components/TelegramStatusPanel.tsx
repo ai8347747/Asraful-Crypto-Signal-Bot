@@ -111,7 +111,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
                     isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'
                   }`}
                 />
-                {isConnected ? 'LIVE BROADCAST ACTIVE' : 'TELEGRAM OFFLINE'}
+                {isConnected ? 'CREDENTIALS SET · DELIVERY UNVERIFIED' : 'TELEGRAM NOT CONFIGURED'}
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5 font-sans">
