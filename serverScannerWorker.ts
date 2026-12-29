@@ -1620,7 +1620,10 @@ interface ServerTelegramSendResult {
   messageId?: number;
 }
 
-const EXPRESS_TELEGRAM_NOTIFICATIONS_ENABLED = process.env.EXPRESS_TELEGRAM_NOTIFICATIONS_ENABLED === 'true';
+const EXPRESS_TELEGRAM_NOTIFICATIONS_ENABLED =
+  process.env.EXPRESS_TELEGRAM_NOTIFICATIONS_ENABLED !== 'false' &&
+  Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()) &&
+  Boolean((process.env.TELEGRAM_CHAT_ID || '').trim());
 
 async function sendServerTelegramHtml(
   html: string,
