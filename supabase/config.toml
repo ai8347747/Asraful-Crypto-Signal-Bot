@@ -1,5 +1,5 @@
 # Supabase Edge Functions Configuration
-# Telegram relay is the only enabled function in this deployment path.
+# Swift Function is the primary scanner, signal lifecycle monitor, and Telegram dispatcher; relay is a separate optional endpoint.
 
 [functions.signals-scanner]
 enabled = false
