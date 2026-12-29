@@ -54,7 +54,6 @@ import {
 } from '../../utils/deltaRiverFeatureFlags';
 import { ClusterCanvasChart } from './ClusterCanvasChart';
 import { DeltaRiverDomPanel } from './DeltaRiverDomPanel';
-import { DeltaRiverShadowTradingPanel } from './DeltaRiverShadowTradingPanel';
 import { DeltaRiverSideTools, type DeltaRiverSideToolTab } from './DeltaRiverSideTools';
 
 export interface DeltaRiverWorkspaceProps {
@@ -68,7 +67,7 @@ export interface DeltaRiverWorkspaceProps {
 }
 
 type MultiViewLayout = '1x1' | '1x2' | '2x1' | '2x2';
-type SideWorkbenchTab = 'DOM' | 'SHADOW_TRADE' | DeltaRiverSideToolTab;
+type SideWorkbenchTab = 'DOM' | 'SIGNALS' | DeltaRiverSideToolTab;
 
 interface ChartPaneConfig {
   id: string;
@@ -990,7 +989,7 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
             {(
               [
                 ['DOM', 'DOM'],
-                ['SHADOW_TRADE', 'Shadow Trade'],
+                ['SIGNALS', `Live Signals (${linkedSignalFeed.length})`],
                 ['JOURNAL', `Journal (${screenshots.length})`],
                 ['ALERTS', `Alerts${unreadAlertCount > 0 ? ` (${unreadAlertCount})` : ''}`],
                 ['CALENDAR', 'Calendar'],
@@ -1035,33 +1034,21 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
                   return { ...prev, [activeKey]: { ...cur, sessionDomSnapshots: [] } };
                 })
               }
-              onSelectPriceForShadowOrder={() => setSideTab('SHADOW_TRADE')}
+              onSelectPriceForShadowOrder={() => setSideTab('SIGNALS')}
             />
-          ) : sideTab === 'SHADOW_TRADE' && featureFlags.shadowTradingPanel ? (
-            <DeltaRiverShadowTradingPanel
-              symbol={activePane.symbol}
-              livePrice={activeLivePrice}
-              tickSize={latestBundleRef.current?.tickSize || Math.max(1e-6, activeLivePrice * 0.00045)}
-              nearbyLevels={nearbyLevels}
-              opposingObstacles={opposingObstacles}
-              account={shadowAccount}
-              language={language}
-              onUpdateAccount={setShadowAccount}
-              onCaptureTradeScreenshot={(trig) => {
-                const canvasEl = document.querySelector('canvas');
-                if (canvasEl) {
-                  try {
-                    const url = canvasEl.toDataURL('image/png');
-                    handleCaptureScreenshot(activePane.symbol, activePane.timeframe, activeLivePrice, url, trig);
-                  } catch {
-                    // ignore
-                  }
-                }
-              }}
-            />
+          ) : sideTab === 'SIGNALS' ? (
+            <section className="rounded-lg border border-slate-800 bg-[#111622] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold text-slate-100">Live Asraful Signal Center</h3><span className="text-[10px] text-emerald-400">REAL SIGNAL RECORDS</span></div>
+              {linkedSignalFeed.length === 0 ? <p className="text-[11px] text-slate-500 py-3">No published signal for {activePane.symbol}. Waiting for the Signal Center feed.</p> : linkedSignalFeed.map((signal) => (
+                <article key={signal.id} className="rounded border border-slate-800 bg-[#0b101b] p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]"><b className="text-slate-100">{signal.symbol} · {signal.timeframe || '15m'}</b><b className={signal.direction === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>{signal.direction}</b></div>
+                  <div className="grid grid-cols-2 gap-1 text-[10px] font-mono text-slate-400"><span>Confidence <b className="text-slate-200">{Number(signal.confidence).toFixed(1)}%</b></span><span>Status <b className="text-sky-300">{signal.signalStatus}</b></span><span>Entry <b className="text-slate-200">{signal.entryPrice}</b></span><span>Stop <b className="text-rose-300">{signal.stopLoss}</b></span><span>TP1 <b className="text-emerald-300">{signal.tp1 || signal.tpTargets?.[0]?.price || '—'}</b></span><span>Telegram <b className="text-slate-200">{signal.telegramStatus}</b></span></div>
+                </article>
+              ))}
+            </section>
           ) : (
             <DeltaRiverSideTools
-              activeSubTab={sideTab === 'DOM' || sideTab === 'SHADOW_TRADE' ? 'AUDIT' : sideTab}
+              activeSubTab={sideTab === 'DOM' || sideTab === 'SIGNALS' ? 'AUDIT' : sideTab}
               symbol={activePane.symbol}
               language={language}
               clusterConfig={clusterConfig}
