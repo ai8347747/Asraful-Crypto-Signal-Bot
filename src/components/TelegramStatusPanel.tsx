@@ -69,7 +69,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
       await onSendTestSignal();
       setActionNotice({
         type: 'info',
-        text: 'Local market scan completed. Telegram notifications and telegram_status updates are handled solely by backend Edge Function (swift-function).',
+        text: 'Local scan requested. Telegram delivery is confirmed only when the signal status shows SENT from the backend swift-function.',
       });
       setTimeout(() => setActionNotice(null), 5000);
     } catch (err: any) {
@@ -128,7 +128,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
             className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold flex items-center gap-2 shadow-lg shadow-cyan-600/20 transition-all cursor-pointer"
           >
             <Zap className={`w-4 h-4 ${isSending ? 'animate-bounce' : ''}`} />
-            <span>{isSending ? 'Scanning...' : '⚡ Scan & Broadcast Live Signal'}</span>
+            <span>{isSending ? 'Scanning...' : '⚡ Run Local Signal Scan'}</span>
           </button>
           <button
             type="button"
@@ -176,7 +176,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
                   : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
               }`}
             >
-              {isConnected ? 'CONNECTED' : 'DISCONNECTED'}
+              {isConnected ? 'CREDENTIALS SET' : 'NOT CONFIGURED'}
             </span>
           </div>
 
@@ -211,7 +211,7 @@ export const TelegramStatusPanel: React.FC<TelegramStatusPanelProps> = ({
               </h3>
             </div>
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
-              READY
+              PREVIEW ONLY
             </span>
           </div>
 
