@@ -3,7 +3,7 @@
 const corsHeaders = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "POST, OPTIONS",
-  "access-control-allow-headers": "authorization, content-type",
+  "access-control-allow-headers": "authorization, apikey, content-type, x-relay-secret",
 };
 
 function safeEqual(a: string, b: string): boolean {
@@ -26,8 +26,7 @@ Deno.serve(async (req: Request) => {
     return Response.json({ ok: false, error: "TELEGRAM_RELAY_NOT_CONFIGURED" }, { status: 503, headers: corsHeaders });
   }
 
-  const auth = req.headers.get("authorization") || "";
-  const supplied = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  const supplied = req.headers.get("x-relay-secret") || "";
   if (!supplied || !safeEqual(supplied, relaySecret)) {
     return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401, headers: corsHeaders });
   }
