@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { timingSafeEqual } from 'node:crypto';
+import { analyzeWithTripleAi, getTripleAiStatus } from './src/modules/triple-ai/service.mjs';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
