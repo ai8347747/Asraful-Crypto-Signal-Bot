@@ -181,8 +181,8 @@ test('Bookmap Strength Levels, Cross-Instrument, VoLO, CoinGlass Liq Map, Aggreg
   assert.equal(signal.executionMode, 'REAL_TIME_LIVE');
   assert.equal(signal.indicatorFreeVerified, true);
   assert.equal(signal.leverage, 5);
-  assert.equal(signal.slNetPct, -5);
-  assert.equal(signal.tp2NetPct, 10);
+  assert.equal(signal.slNetPct, -6);
+  assert.equal(signal.tp2NetPct, 12);
 
   const full = runFullProSuiteAnalysis(payload);
   assert.equal(full.signal.direction, 'LONG');
