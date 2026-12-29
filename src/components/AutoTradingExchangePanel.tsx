@@ -182,7 +182,7 @@ export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> =
       });
   }, [signals, livePrices, settingsVersion]);
 
-  // Enforce immediate auto-close when netRoiPct >= +10.0% (WIN_10 / NET_TP_10) or <= -5.0% (LOSS_5 / NET_SL_5)
+  // Enforce immediate auto-close when netRoiPct >=  +12.0% (WIN_10 / NET_TP_12) or <= -6.0% (LOSS_5 / NET_SL_6)
   useEffect(() => {
     const toClose = evaluatedPositions.filter(
       ({ sig, metrics }) =>
@@ -195,8 +195,8 @@ export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> =
     toClose.forEach(({ sig, livePx, metrics }) => {
       const action = metrics.autoCloseAction;
       if (!action) return;
-      const closeReason: 'NET_TP_10' | 'NET_SL_5' =
-        action === 'WIN_10' ? 'NET_TP_10' : 'NET_SL_5';
+      const closeReason: 'NET_TP_12' | 'NET_SL_6' =
+        action === 'WIN_10' ? 'NET_TP_12' : 'NET_SL_6';
       const closedAtMs = Date.now();
       setClosingIds((prev) => ({ ...prev, [sig.id]: true }));
       void postSignalAutoClose({
@@ -246,7 +246,7 @@ export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> =
           <div>
             <h2 className="text-xl font-extrabold text-white">Auto Trading &amp; Live Fee-Adjusted Monitor</h2>
             <p className="text-xs text-slate-400">
-              Immediate auto-close at +10.0% Net TP (<span className="text-emerald-400 font-mono">NET_TP_10</span>) and -5.0% Net SL (<span className="text-rose-400 font-mono">NET_SL_5</span>) after {activeFeePct.toFixed(2)}% round-trip fee &amp; slippage.
+              Immediate auto-close at  +12.0% Net TP (<span className="text-emerald-400 font-mono">NET_TP_12</span>) and -6.0% Net SL (<span className="text-rose-400 font-mono">NET_SL_6</span>) after {activeFeePct.toFixed(2)}% round-trip fee &amp; slippage.
             </p>
           </div>
         </div>
@@ -282,7 +282,7 @@ export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> =
             </p>
           </div>
           <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[11px] font-mono font-bold">
-            Fee {activeFeePct.toFixed(2)}% • TP +10% Net • SL -5% Net
+            Fee {activeFeePct.toFixed(2)}% • TP  +12% Net • SL -6% Net
           </span>
         </div>
 
@@ -308,8 +308,8 @@ export const AutoTradingExchangePanel: React.FC<AutoTradingExchangePanelProps> =
                   <th className="p-2.5">Entry</th>
                   <th className="p-2.5">Live / Exit</th>
                   <th className="p-2.5">Lev / Fee %</th>
-                  <th className="p-2.5">TP (+10% Net)</th>
-                  <th className="p-2.5">SL (-5% Net)</th>
+                  <th className="p-2.5">TP ( +12% Net)</th>
+                  <th className="p-2.5">SL (-6% Net)</th>
                   <th className="p-2.5">Net ROI %</th>
                   <th className="p-2.5">Status / Reason</th>
                 </tr>
