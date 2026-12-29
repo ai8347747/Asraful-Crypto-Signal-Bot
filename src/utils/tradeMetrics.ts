@@ -4,9 +4,9 @@
  *
  * Core Rules:
  * - Default round-trip fee rate: 0.001 (0.10% total: Entry + Exit)
- * - Max leverage cap: 5x (~0.90% price breathing room before -5.0% Net SL)
- * - Take Profit auto-close: Net ROI >= +10.0% -> WIN_10 / NET_TP_10
- * - Stop Loss auto-close:   Net ROI <= -5.0%  -> LOSS_5 / NET_SL_5
+ * - Max leverage cap: 5x (~1.10% price breathing room before -6.0% Net SL)
+ * - Take Profit auto-close: Net ROI >= +12.0% -> WIN_10 / NET_TP_10
+ * - Stop Loss auto-close:   Net ROI <= -6.0%  -> LOSS_5 / NET_SL_5
  * - Legacy BE_SL_HIT rows remain readable & excluded from Win Rate denominator.
  */
 
@@ -16,8 +16,8 @@ export const MAX_TRADE_LEVERAGE = 5;
 export const DEFAULT_LEVERAGE = 5;
 export const MIN_FEE_PCT = 0;
 export const MAX_FEE_PCT = 2.0;
-export const TP_NET_TARGET_PCT = 10.0;
-export const SL_NET_TARGET_PCT = -5.0;
+export const TP_NET_TARGET_PCT = 12.0;
+export const SL_NET_TARGET_PCT = -6.0;
 export const BREAK_EVEN_ROI_TOLERANCE_PCT = 0.2; // Net ROI in [-0.2%, +0.2%] qualifies as fee-adjusted Break-Even
 export const DUPLICATE_SYMBOL_WINDOW_MS = 4 * 60 * 60 * 1000; // 4-hour cooldown per symbol
 
@@ -182,7 +182,7 @@ export function normalizeCanonicalStatus(
     .replace(/[_-]+/g, ' ')
     .trim();
 
-  // Win statuses (strict +10% Net ROI)
+  // Win statuses (strict +12% Net ROI)
   if (
     statusNorm === 'WIN 10' ||
     statusNorm === 'ROI 10 PLUS' ||
@@ -206,7 +206,7 @@ export function normalizeCanonicalStatus(
     return 'BE_SL_HIT';
   }
 
-  // Loss statuses (strict -5% Net ROI)
+  // Loss statuses (strict -6% Net ROI)
   if (
     statusNorm === 'LOSS 5' ||
     statusNorm === 'SL 5 NET' ||
@@ -268,7 +268,7 @@ export interface TradeMetricsResult {
 }
 
 /**
- * Computes exact fee-adjusted futures ROI, auto-close targets (+10% Net / -5% Net),
+ * Computes exact fee-adjusted futures ROI, auto-close targets (+12% Net / -6% Net),
  * and immediate auto-close trigger transitions from a single shared rule set.
  */
 export function calculateTradeMetrics(input: CalculateTradeMetricsInput): TradeMetricsResult {
@@ -378,7 +378,7 @@ export function calculateTradeMetrics(input: CalculateTradeMetricsInput): TradeM
       closedAt = closedAtIn ?? (input.nowMs || Date.now());
     }
   } else if (status === 'WIN_10') {
-    // Once +10% Net ROI is reached, permanently lock WIN_10 / NET_TP_10 >= +10.0%
+    // Once +12% Net ROI is reached, permanently lock WIN_10 / NET_TP_10 >= +10.0%
     // (rescues legacy BE_SL_HIT_AFTER_TP1 rows that recorded ~-0.01% breakeven exits)
     closeReason = 'NET_TP_10';
     if (lockedNetRoiPct === null || lockedNetRoiPct < TP_NET_TARGET_PCT) {
@@ -514,7 +514,7 @@ export function classifyTradeOutcomeBucket(
     Boolean(input.isClosed) ||
     (typeof input.closedAtMs === 'number' && Number.isFinite(input.closedAtMs) && input.closedAtMs > 0);
 
-  // 1. WIN_10 (+10% Net ROI locked)
+  // 1. WIN_10 (+12% Net ROI locked)
   const isWin =
     input.hit10PctRoi === true ||
     input.roi10Hit === true ||
