@@ -321,7 +321,7 @@ export function diagnoseSupabaseFetchError(
 export async function postSignalAutoClose(params: {
   signalId: string;
   status: 'WIN_10' | 'LOSS_5';
-  closeReason: 'NET_TP_10' | 'NET_SL_5';
+  closeReason: 'NET_TP_10' | 'NET_SL_5' | 'NET_TP_12' | 'NET_SL_6';
   netRoiPct: number;
   closedPrice: number;
   closedAtMs?: number;
