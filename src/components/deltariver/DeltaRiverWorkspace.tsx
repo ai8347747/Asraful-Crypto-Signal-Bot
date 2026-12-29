@@ -207,7 +207,7 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
   ]);
   const [activePaneId, setActivePaneId] = useState<string>('pane_1');
   const [syncedCrosshairTime, setSyncedCrosshairTime] = useState<number | null>(null);
-  const [sideTab, setSideTab] = useState<SideWorkbenchTab>('DOM');
+  const [sideTab, setSideTab] = useState<SideWorkbenchTab>('SIGNALS');
 
   // Historical Date Range Selector
   const [histStartInput, setHistStartInput] = useState<string>('');
