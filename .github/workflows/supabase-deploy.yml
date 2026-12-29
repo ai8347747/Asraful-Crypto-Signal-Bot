@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: inputs.deploy_telegram_relay == true
+    if: github.event_name == 'push' || inputs.deploy_telegram_relay == true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout selected branch
