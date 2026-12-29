@@ -7246,6 +7246,7 @@ export default function App() {
             setUseFallback(false);
           }}
           livePrices={rtStats.livePrices}
+          signals={signalCenterRecords}
           newsSentinel={newsSentinel}
           onBackToDashboard={() => setActiveTab('dashboard')}
         />

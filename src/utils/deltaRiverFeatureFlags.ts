@@ -44,7 +44,7 @@ export const DEFAULT_DELTARIVER_FEATURE_FLAGS: DeltaRiverFeatureFlags = {
   liveDomAndHeatmap: true,
   multiViewSync: true,
   graphicalEditor: true,
-  shadowTradingPanel: true,
+  shadowTradingPanel: false,
   inAppOrderflowAlerts: true,
   screenshotJournal: true,
   workspaceTemplates: true,
@@ -79,7 +79,7 @@ export function loadDeltaRiverFeatureFlags(): DeltaRiverFeatureFlags {
       liveDomAndHeatmap: parsed.liveDomAndHeatmap ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.liveDomAndHeatmap,
       multiViewSync: parsed.multiViewSync ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.multiViewSync,
       graphicalEditor: parsed.graphicalEditor ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.graphicalEditor,
-      shadowTradingPanel: parsed.shadowTradingPanel ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.shadowTradingPanel,
+      shadowTradingPanel: false,
       inAppOrderflowAlerts: parsed.inAppOrderflowAlerts ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.inAppOrderflowAlerts,
       screenshotJournal: parsed.screenshotJournal ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.screenshotJournal,
       workspaceTemplates: parsed.workspaceTemplates ?? DEFAULT_DELTARIVER_FEATURE_FLAGS.workspaceTemplates,
@@ -99,5 +99,9 @@ export function saveDeltaRiverFeatureFlags(flags: DeltaRiverFeatureFlags): Delta
       // Ignore storage quota errors
     }
   }
-  return flags;
+  const liveFlags = { ...flags, shadowTradingPanel: false };
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try { window.localStorage.setItem(DELTARIVER_FEATURE_FLAGS_STORAGE_KEY, JSON.stringify(liveFlags)); } catch { /* ignore */ }
+  }
+  return liveFlags;
 }
