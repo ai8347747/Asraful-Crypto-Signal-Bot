@@ -311,8 +311,8 @@ const MIN_PAIR_VOLUME_24H_USD = 5_000_000;
 const MAX_SL_DISTANCE_PCT = 2.6;
 const MIN_LEVERAGE = 2;
 const MAX_LEVERAGE = 5;
-const TP_NET_TARGET_PCT = 10.0;
-const SL_NET_TARGET_PCT = -5.0;
+const TP_NET_TARGET_PCT = 12.0;
+const SL_NET_TARGET_PCT = -6.0;
 const MAX_PRICE_DRIFT_RATIO = 0.005;
 const MIN_TP1_RR_RATIO = 1.8;
 const PHASE10A_CONFIG = loadPhase10AConfig(process.env);
@@ -1402,7 +1402,7 @@ export async function evaluateSignalAgainstLiveMarket(
   const timeStopTriggered = false;
   const earlyExitReason: string | undefined = undefined;
 
-  // Core fee-adjusted targets: +10.0% Net TP and -5.0% Net SL (no BE trailing)
+  // Core fee-adjusted targets: +12.0% Net TP and -6.0% Net SL (no BE trailing)
   const feeOnMarginPct = ROUND_TRIP_FEE_PCT * leverage;
   const netTpPrice = roundPrice(
     isLong
@@ -1427,7 +1427,7 @@ export async function evaluateSignalAgainstLiveMarket(
   let prevRefClose = entry;
   let exitTriggered = false;
 
-  // Immediate lock: if a trade already reached +10% Net ROI (tp1Hit / roi10Hit / WIN_10),
+  // Immediate lock: if a trade already reached +12% Net ROI (tp1Hit / roi10Hit / WIN_10),
   // lock and close permanently at NET_TP_10 (>= +10.0%) instead of trailing SL to BE.
   if (tp1Hit) {
     tp1HitAt = tp1HitAt || now;
@@ -1437,7 +1437,7 @@ export async function evaluateSignalAgainstLiveMarket(
     closedAt = tp1HitAt;
     closedPrice = netTpPrice;
     closeReason = 'NET_TP_10';
-    slBasisLabel = 'Auto-Closed @ +10.0% Net ROI';
+    slBasisLabel = 'Auto-Closed @  +12.0% Net ROI';
     finalRoiPct = Number(Math.max(TP_NET_TARGET_PCT, computeNetRoi(netTpPrice)).toFixed(2));
     tpLevelsHit.add(1);
     exitTriggered = true;
@@ -1496,7 +1496,7 @@ export async function evaluateSignalAgainstLiveMarket(
         closedAt = barEventTs;
         closedPrice = effectiveTp1;
         closeReason = 'NET_TP_10';
-        slBasisLabel = 'Auto-Closed @ +10.0% Net ROI';
+        slBasisLabel = 'Auto-Closed @  +12.0% Net ROI';
         finalRoiPct = Number(Math.max(TP_NET_TARGET_PCT, computeNetRoi(effectiveTp1)).toFixed(2));
         tpLevelsHit.add(1);
         exitTriggered = true;
@@ -1508,7 +1508,7 @@ export async function evaluateSignalAgainstLiveMarket(
         closedAt = barEventTs;
         closedPrice = effectiveSl;
         closeReason = 'NET_SL_5';
-        slBasisLabel = 'Auto-Closed @ -5.0% Net SL';
+        slBasisLabel = 'Auto-Closed @ -6.0% Net SL';
         finalRoiPct = SL_NET_TARGET_PCT;
         exitTriggered = true;
         break;
@@ -1522,7 +1522,7 @@ export async function evaluateSignalAgainstLiveMarket(
       closedAt = barEventTs;
       closedPrice = effectiveTp1;
       closeReason = 'NET_TP_10';
-      slBasisLabel = 'Auto-Closed @ +10.0% Net ROI';
+      slBasisLabel = 'Auto-Closed @  +12.0% Net ROI';
       finalRoiPct = Number(Math.max(TP_NET_TARGET_PCT, computeNetRoi(effectiveTp1)).toFixed(2));
       tpLevelsHit.add(1);
       exitTriggered = true;
@@ -1534,14 +1534,14 @@ export async function evaluateSignalAgainstLiveMarket(
       closedAt = barEventTs;
       closedPrice = effectiveSl;
       closeReason = 'NET_SL_5';
-      slBasisLabel = 'Auto-Closed @ -5.0% Net SL';
+      slBasisLabel = 'Auto-Closed @ -6.0% Net SL';
       finalRoiPct = SL_NET_TARGET_PCT;
       exitTriggered = true;
       break;
     }
   }
 
-  // Final instant live ticker check: close IMMEDIATELY at >= +10.0% Net ROI or <= -5.0% Net ROI
+  // Final instant live ticker check: close IMMEDIATELY at >=  +12.0% Net ROI or <= -6.0% Net ROI
   if (!exitTriggered && livePrice && Number.isFinite(livePrice) && livePrice > 0) {
     if (livePrice > highSinceSignal) highSinceSignal = livePrice;
     if (livePrice < lowSinceSignal) lowSinceSignal = livePrice;
@@ -1563,7 +1563,7 @@ export async function evaluateSignalAgainstLiveMarket(
       closedAt = now;
       closedPrice = livePrice;
       closeReason = 'NET_TP_10';
-      slBasisLabel = 'Auto-Closed @ +10.0% Net ROI';
+      slBasisLabel = 'Auto-Closed @  +12.0% Net ROI';
       finalRoiPct = Number(Math.max(TP_NET_TARGET_PCT, liveNetRoi).toFixed(2));
       tpLevelsHit.add(1);
     } else if (
@@ -1576,7 +1576,7 @@ export async function evaluateSignalAgainstLiveMarket(
       closedAt = now;
       closedPrice = effectiveSl;
       closeReason = 'NET_SL_5';
-      slBasisLabel = 'Auto-Closed @ -5.0% Net SL';
+      slBasisLabel = 'Auto-Closed @ -6.0% Net SL';
       finalRoiPct = SL_NET_TARGET_PCT;
     }
   }
@@ -3021,7 +3021,7 @@ export class Server247ScannerWorker {
               sig.closeReason = 'NET_TP_10';
               sig.finalRoiPct = lockedFinalRoi;
               sig.tpLevelsHit = [1];
-              sig.slBasisLabel = 'Auto-Closed @ +10.0% Net ROI';
+              sig.slBasisLabel = 'Auto-Closed @  +12.0% Net ROI';
               sig.updatedAt = Date.now();
               updatedCount += 1;
               void this.persistSignalToSupabase(sig, true);
@@ -3067,7 +3067,7 @@ export class Server247ScannerWorker {
               sig.closedPrice = candidateExit;
               sig.closeReason = 'NET_SL_5';
               sig.finalRoiPct = SL_NET_TARGET_PCT;
-              sig.slBasisLabel = evalRes.slBasisLabel || 'Auto-Closed @ -5.0% Net SL';
+              sig.slBasisLabel = evalRes.slBasisLabel || 'Auto-Closed @ -6.0% Net SL';
               sig.updatedAt = Date.now();
               updatedCount += 1;
               void this.persistSignalToSupabase(sig, true);
@@ -3605,8 +3605,8 @@ export class Server247ScannerWorker {
                 }
               }
 
-              // Core Risk-Management: Max 5x Leverage (~0.90% price room before -5.0% Net SL after 0.10% fee)
-              // Gate 4: ATR-to-SL Volatility Gate dynamically caps leverage to 2x-3x when 15m ATR% > 0.90%, or skips if extreme (>1.80%)
+              // Core Risk-Management: Max 5x Leverage (~1.08% price room before -6.0% Net SL after 0.10% fee)
+              // Gate 4: ATR-to-SL Volatility Gate dynamically caps leverage to 2x-3x when 15m ATR% > 1.08%, or skips if extreme (>2.16%)
               const rawAutoLev = Math.round((5 / Math.max(0.5, slDistancePct)) * funnel.selectedEval.leverageScaleFactor);
               const baseLeverage = Math.min(MAX_LEVERAGE, Math.max(3, rawAutoLev));
               const atrGate = evaluateAtrVolatilityGate({
@@ -3639,7 +3639,7 @@ export class Server247ScannerWorker {
               const tp3 = tp1;
               const tp1RoiPct = TP_NET_TARGET_PCT;
               const slRoiPct = Math.abs(SL_NET_TARGET_PCT);
-              const numericRr = tp1RoiPct / slRoiPct; // Exact 2.00 net R:R (+10% Net / -5% Net)
+              const numericRr = tp1RoiPct / slRoiPct; // Exact 2.00 net R:R ( +12% Net / -6% Net)
 
               if (numericRr < MIN_TP1_RR_RATIO) continue;
 
