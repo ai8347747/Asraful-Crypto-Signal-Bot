@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { NewsSentinelSnapshot } from '../../services/freeNewsEngine';
 import type { DiscoveredPair, ExchangePriceSource } from '../../services/multiExchangeFeed';
+import type { CentralSignalRecord } from '../../utils/signalCenterStore';
 import { subscribeBinanceDepth20 } from '../../utils/advancedAiSuite';
 import {
   fetchOrderflowSnapshot,
@@ -61,6 +62,7 @@ export interface DeltaRiverWorkspaceProps {
   selectedSymbol: string;
   onSelectSymbol: (sym: string) => void;
   livePrices: Record<string, number>;
+  signals: CentralSignalRecord[];
   newsSentinel: NewsSentinelSnapshot | null;
   onBackToDashboard: () => void;
 }
@@ -133,6 +135,7 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
   selectedSymbol,
   onSelectSymbol,
   livePrices,
+  signals,
   newsSentinel,
   onBackToDashboard,
 }) => {
@@ -579,6 +582,16 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
     [notifications]
   );
 
+  // Read-only bridge to canonical Asraful Signal Center records.
+  // DeltaRiver never creates duplicate signals or dispatches Telegram messages.
+  const linkedSignalFeed = useMemo(
+    () => signals
+      .filter((signal) => signal.symbol === activePane.symbol && Number.isFinite(signal.createdAt))
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 6),
+    [signals, activePane.symbol]
+  );
+
   return (
     <main className="flex-1 p-3 sm:p-4 lg:p-5 max-w-[1720px] mx-auto w-full space-y-3 text-slate-200">
       {/* Top Terminal Bar: Back, Brand, Shadow Status, Language, MultiView & Quote Source */}
@@ -681,6 +694,36 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Canonical Asraful Signal Center bridge — read-only, no duplicate writes or auto-send */}
+      <section className="rounded-lg border border-slate-800 bg-[#111622] p-3 space-y-2" aria-label="Asraful Crypto linked signals">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-slate-100">ASRAFUL CRYPTO · {activePane.symbol} SIGNAL FEED</div>
+          <div className="text-[10px] text-emerald-400 font-mono">LIVE SIGNAL CENTER LINK · READ ONLY</div>
+        </div>
+        {linkedSignalFeed.length === 0 ? (
+          <div className="text-[11px] text-slate-500 py-2">No Signal Center records for {activePane.symbol}. New verified signals will appear here automatically.</div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+            {linkedSignalFeed.map((signal) => (
+              <article key={signal.id} className="rounded border border-slate-800 bg-[#0b101b] p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-slate-100">{signal.symbol} · {signal.timeframe || '15m'}</span>
+                  <span className={signal.direction === 'LONG' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>{signal.direction}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] font-mono text-slate-400">
+                  <span>Confidence: <b className="text-slate-200">{Number(signal.confidence).toFixed(1)}%</b></span>
+                  <span>Status: <b className="text-sky-300">{signal.signalStatus}</b></span>
+                  <span>Entry: <b className="text-slate-200">${formatClusterPrice(signal.entryPrice)}</b></span>
+                  <span>SL: <b className="text-rose-300">${formatClusterPrice(signal.stopLoss)}</b></span>
+                  <span>TP1: <b className="text-emerald-300">${formatClusterPrice(signal.tp1 || signal.tpTargets?.[0]?.price || 0)}</b></span>
+                  <span>Telegram: <b className="text-slate-200">{signal.telegramStatus}</b></span>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Open Ticker Tabs + Search & Manual Historical Range Loader */}
       <div className="rounded-lg border border-slate-800 bg-[#111622] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
