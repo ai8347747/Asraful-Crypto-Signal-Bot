@@ -915,7 +915,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
               : 'bg-[#0B111E] text-emerald-400/80 hover:text-emerald-300 border-slate-800'
           }`}
         >
-          10%+ Win ({filterStats.todayGainers10.length})
+          12%+ Win ({filterStats.todayGainers10.length})
         </button>
         <button
           type="button"
@@ -959,7 +959,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
           <Target className="w-8 h-8 text-emerald-400 mx-auto" />
           <h3 className="text-base font-extrabold text-white">No Live Trades Monitored Yet</h3>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Generated signals from Analytics (≥66% High-Prob / ≥75% Sniper) or the 24/7 scanner automatically stream here with real-time Binance WS prices, exact fee-adjusted ROI math, single TP (+10% Net), and capped SL (-5% Net) targets.
+            Generated signals from Analytics (≥66% High-Prob / ≥75% Sniper) or the 24/7 scanner automatically stream here with real-time Binance WS prices, exact fee-adjusted ROI math, single TP (+12% Net), and capped SL (-6% Net) targets.
           </p>
           <div className="flex items-center justify-center gap-2 pt-2">
             <button
@@ -1122,9 +1122,9 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 ? sig.slHitPrice
                 : livePrice;
             const roiPct =
-              slHit && cardMetrics.netRoiPct < -5.0 ? -5.0 : cardMetrics.netRoiPct;
+              slHit && cardMetrics.netRoiPct < -6.0 ? -6.0 : cardMetrics.netRoiPct;
             const pnlUsd = (marginUsd * roiPct) / 100;
-            const slRoiPct = -5.0;
+            const slRoiPct = -6.0;
             const highestTpHit = tp1HitFlag ? 1 : tpList.filter((t) => t.hit).reduce((max, t) => Math.max(max, t.level), 0);
 
             const entryZoneStart = Math.min(entry, sig.entryStart ?? entry * 0.9985);
@@ -1164,7 +1164,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                 ? 'EXPIRED'
                 : 'CLOSED'
               : highestTpHit > 0
-              ? 'TP HIT (+10%)'
+              ? 'TP HIT (+12%)'
               : entryHit
               ? 'ENTRY HIT'
               : 'WAITING ENTRY';
@@ -1312,7 +1312,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                         <Target className="w-3 h-3 shrink-0" />
                         <span className="truncate font-semibold">
                           {highestTpHit > 0
-                            ? '3. +10% Locked'
+                            ? '3. +12% Locked'
                             : slHit
                             ? '3. SL Hit'
                             : '3. Target TP1'}
@@ -1505,7 +1505,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     </span>
                   </div>
 
-                  {/* Live Horizontal Price Progress Bar (SL -5% Net → EP → TP +10% Net) + MAE / MFE */}
+                  {/* Live Horizontal Price Progress Bar (SL -6% Net → EP → TP +12% Net) + MAE / MFE */}
                   {(() => {
                     const safeLev = Number.isFinite(leverage) && leverage > 0 ? leverage : 1;
                     const safeMargin = Number.isFinite(marginUsd) && marginUsd > 0 ? marginUsd : 50;
@@ -1598,10 +1598,10 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
 
                     return (
                       <div className="pt-2.5 border-t border-slate-800/70 space-y-1.5 font-mono tabular-nums">
-                        {/* Price Labels Above Bar (3-column strip: SL -5% Net → EP → TP +10% Net) */}
+                        {/* Price Labels Above Bar (3-column strip: SL -6% Net → EP → TP +12% Net) */}
                         <div className="grid grid-cols-3 gap-1 text-[9px] sm:text-[10px] leading-tight">
                           <div className="text-left min-w-0">
-                            <span className="text-rose-400 font-bold block">SL (-5% Net)</span>
+                            <span className="text-rose-400 font-bold block">SL (-6% Net)</span>
                             <span className="text-rose-300/95 truncate block whitespace-nowrap">
                               ${formatSignalPrice(slDisplayPrice)}
                             </span>
@@ -1613,14 +1613,14 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                             </span>
                           </div>
                           <div className="text-right min-w-0">
-                            <span className="text-emerald-400 font-bold block">TP (+10% Net)</span>
+                            <span className="text-emerald-400 font-bold block">TP (+12% Net)</span>
                             <span className="text-emerald-300/95 truncate block whitespace-nowrap">
                               ${formatSignalPrice(tp1Price)}
                             </span>
                           </div>
                         </div>
 
-                        {/* Horizontal Progress Track (SL -5% Net → EP → TP +10% Net) */}
+                        {/* Horizontal Progress Track (SL -6% Net → EP → TP +12% Net) */}
                         <div className="relative h-3 flex items-center">
                           <div className="w-full h-2 rounded-full bg-slate-900 border border-slate-800/90 relative overflow-hidden">
                             {/* Active Fill from EP toward TP (profit) or SL (drawdown) */}
@@ -1675,11 +1675,11 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                       </span>
                     </div>
                     <div>
-                      <span className="text-emerald-300 block">TP (+10% Net)</span>
+                      <span className="text-emerald-300 block">TP (+12% Net)</span>
                       <span className="text-emerald-400 font-bold">${formatSignalPrice(effectiveTpPrice)}</span>
                     </div>
                     <div>
-                      <span className="text-rose-300 block">SL (-5% Net)</span>
+                      <span className="text-rose-300 block">SL (-6% Net)</span>
                       <span className={sig.slTrailedToBreakeven ? 'text-sky-300 font-bold' : 'text-rose-400 font-bold'}>
                         ${formatSignalPrice(effectiveSlPrice)} ({slRoiPct.toFixed(1)}%)
                       </span>
@@ -1699,7 +1699,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                   </div>
                 </div>
 
-                {/* Single Fee-Adjusted Target Grid: TP (+10% Net) & SL (-5% Net) */}
+                {/* Single Fee-Adjusted Target Grid: TP (+12% Net) & SL (-6% Net) */}
                 <div className="rounded-2xl bg-[#070B14] border border-slate-800/80 p-3 grid grid-cols-2 gap-2.5 font-mono tabular-nums">
                   <div
                     className={`rounded-xl border px-3 py-2.5 text-center space-y-0.5 transition-colors ${
@@ -1709,13 +1709,13 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     }`}
                   >
                     <div className="text-[10px] text-emerald-300 font-semibold">
-                      TP (+10% Net){tp1HitFlag ? ' ✓' : ''}
+                      TP (+12% Net){tp1HitFlag ? ' ✓' : ''}
                     </div>
                     <div className="text-sm font-extrabold text-emerald-400 truncate">
                       ${formatSignalPrice(effectiveTpPrice)}
                     </div>
                     <div className="text-[10px] text-emerald-300/80">
-                      +10.0% Net ROI
+                      +12.0% Net ROI
                     </div>
                   </div>
 
@@ -1735,7 +1735,7 @@ export const PortfolioSignalsChartPanel: React.FC<PortfolioSignalsChartPanelProp
                     >
                       {sig.slTrailedToBreakeven
                         ? 'SL (BE ✓)'
-                        : `SL (-5% Net)${slHit ? ' ✕' : ''}`}
+                        : `SL (-6% Net)${slHit ? ' ✕' : ''}`}
                     </div>
                     <div
                       className={`text-sm font-extrabold truncate ${
