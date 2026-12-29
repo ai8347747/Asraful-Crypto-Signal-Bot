@@ -32,7 +32,7 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Verify Node 22 production server module imports
+      - name: Verify Node 24 production server module imports
         run: |
           node --input-type=module -e "import('./serverProSuiteLive.ts'); import('./serverSupabase.ts'); import('./serverExchangeAdapter.ts'); import('./serverPythonBridge.ts'); import('./serverScannerWorker.ts');"
 
