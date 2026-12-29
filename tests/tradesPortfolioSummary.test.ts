@@ -104,7 +104,7 @@ test('computeTodayTradesPortfolioSummary deduplicates by signal_id/id and enforc
 
   const summary = computeTodayTradesPortfolioSummary(rows, nowMs);
   assert.equal(summary.dateKey, '2026-12-24');
-  assert.equal(summary.gainers12Count, 1);
+  assert.equal(summary.gainers10Count, 1);
   assert.equal(summary.lossCount, 2);
   assert.equal(summary.pendingCount, 2);
   assert.equal(summary.beCount, 0);
