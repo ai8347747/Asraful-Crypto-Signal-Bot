@@ -1,6 +1,13 @@
 name: Supabase Deploy — Asraful Crypto
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/config.toml'
+      - 'supabase/functions/swift-function/**'
+      - 'supabase/functions/telegram-relay/**'
+      - '.github/workflows/supabase-deploy.yml'
   workflow_dispatch:
     inputs:
       deploy_telegram_relay:
