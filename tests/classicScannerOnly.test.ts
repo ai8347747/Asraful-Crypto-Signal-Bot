@@ -116,8 +116,8 @@ test('CLASSIC_SCANNER writes directly to acsb_signals and enforces unlimited act
   assert.ok(workerSrc.includes('UNLIMITED_ACTIVE_TRADES = true'), 'CLASSIC_SCANNER must support unlimited active trades');
   assert.equal(workerSrc.includes('MAX_ACTIVE_TRADES = 50'), false, 'Legacy 50-trade active cap must be removed');
   assert.ok(workerSrc.includes('MAX_LEVERAGE = 5'), 'Max leverage must stay capped at 5x');
-  assert.ok(workerSrc.includes('TP_NET_TARGET_PCT = 10.0'), '+10.0% Net TP must remain enforced');
-  assert.ok(workerSrc.includes('SL_NET_TARGET_PCT = -5.0'), '-5.0% Net SL must remain enforced');
+  assert.ok(workerSrc.includes('TP_NET_TARGET_PCT = 12.0'), '+12.0% Net TP must remain enforced');
+  assert.ok(workerSrc.includes('SL_NET_TARGET_PCT = -6.0'), '-6.0% Net SL must remain enforced');
   assert.ok(workerSrc.includes("source: 'CLASSIC_SCANNER'"), 'New signals must emit CLASSIC_SCANNER');
   assert.ok(workerSrc.includes("ownerSource: 'CLASSIC_SCANNER'"), 'Claims must use CLASSIC_SCANNER');
   assert.ok(workerSrc.includes('SIGNAL_SYNC_TABLES'), 'Worker must sync directly to SIGNAL_SYNC_TABLES (acsb_signals)');
