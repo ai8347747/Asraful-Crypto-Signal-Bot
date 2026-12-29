@@ -830,7 +830,7 @@ async function dispatchFreshPendingSignals(supabase: SupabaseClient) {
 async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Map<string, number>) {
   const { data: openRows } = await supabase
     .from("acsb_signals")
-    .select("id, symbol, direction, entry_price, recommended_leverage, high_since_signal, low_since_signal, signal_status, created_at_ms, telegram_message_id, tp1_alert_sent, sl_alert_sent")
+    .select("id, symbol, direction, entry_price, recommended_leverage, high_since_signal, low_since_signal, signal_status, created_at_ms, telegram_message_id, tp1_alert_sent, sl_alert_sent, be_alert_sent")
     .in("signal_status", ["ACTIVE", "PENDING"])
     .limit(100);
 
@@ -857,7 +857,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
     const isRecentClose = createdAtMs > 0 && nowMs - createdAtMs <= MAX_CLOSE_ALERT_AGE_MS;
     const replyToId = Number(row.telegram_message_id) > 0 ? Number(row.telegram_message_id) : undefined;
 
-    if (netRoiPct >= TP_NET_TARGET_PCT) {
+    // Entry-zone confirmation: ±0.10% around the published EP, evaluated only from live exchange prices.\n    // be_alert_sent is reused as the one-time EP notification latch because BE alerts are disabled.\n    const epZonePct = 0.10;\n    const epTouched = Math.abs((livePx - entry) / entry) * 100 <= epZonePct;\n    if (epTouched && !row.be_alert_sent) {\n      const { data: epClaim } = await supabase\n        .from("acsb_signals")\n        .update({ be_alert_sent: true, updated_at: nowIso })\n        .eq("id", row.id)\n        .eq("be_alert_sent", false)\n        .in("signal_status", ["ACTIVE", "PENDING"])\n        .select("id")\n        .maybeSingle();\n      if (epClaim?.id && isRecentClose) {\n        await sendTelegramIfConfigured(\n          `🎯 <b>ENTRY / EP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\\nSignal ID: <code>${row.id}</code>\\nEntry: <code>${entry}</code>\\nLive Price: <code>${livePx}</code>\\nEntry Zone: <code>±${epZonePct.toFixed(2)}%</code>`,\n          replyToId,\n        );\n      }\n    }\n\n    if (netRoiPct >= TP_NET_TARGET_PCT) {
       const tpMovePct = (TP_NET_TARGET_PCT + feeOnMarginPct) / lev;
       const closedPrice = roundPrice(isLong ? entry * (1 + tpMovePct / 100) : Math.max(1e-8, entry * (1 - tpMovePct / 100)));
       const { data: claimedClose, error } = await supabase
