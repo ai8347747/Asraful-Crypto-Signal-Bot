@@ -726,7 +726,7 @@ async function claimAndSendNewSignalTelegram(
   const minCreatedAtMs = nowMs - MAX_NEW_SIGNAL_ALERT_AGE_MS;
   const createdAtMs = Number(row.created_at_ms || 0);
   if (!row.id) return { sent: false, messageId: null, reason: "MISSING_ID" };
-  if (row.telegram_status !== "PENDING" || Boolean(row.new_alert_sent) || Number(row.telegram_message_id) > 0) {
+  if (!["PENDING", "FAILED"].includes(String(row.telegram_status || "")) || Boolean(row.new_alert_sent) || Number(row.telegram_message_id) > 0) {
     return { sent: false, messageId: null, reason: "ALREADY_SENT_OR_CLAIMED" };
   }
   const statusUpper = String(row.signal_status || "ACTIVE").toUpperCase();
@@ -742,7 +742,7 @@ async function claimAndSendNewSignalTelegram(
     .from("acsb_signals")
     .update({ telegram_status: "SENDING", updated_at: new Date(nowMs).toISOString() })
     .eq("id", row.id)
-    .eq("telegram_status", "PENDING")
+    .in("telegram_status", ["PENDING", "FAILED"])
     .or("new_alert_sent.is.false,new_alert_sent.is.null")
     .is("telegram_message_id", null)
     .gte("created_at_ms", minCreatedAtMs)
@@ -803,7 +803,7 @@ async function dispatchFreshPendingSignals(supabase: SupabaseClient) {
   const { data: pendingRows } = await supabase
     .from("acsb_signals")
     .select("id, symbol, direction, timeframe, signal_tier, recommended_leverage, entry_price, tp1, stop_loss, formatted_bst_time, signal_status, telegram_status, telegram_message_id, new_alert_sent, created_at_ms")
-    .eq("telegram_status", "PENDING")
+    .in("telegram_status", ["PENDING", "FAILED"])
     .or("new_alert_sent.is.false,new_alert_sent.is.null")
     .is("telegram_message_id", null)
     .in("signal_status", ["ACTIVE", "PENDING"])
@@ -883,7 +883,10 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
     .in("signal_status", ["ACTIVE", "PENDING"])
     .limit(100);
 
-  if (!Array.isArray(openRows) || openRows.length === 0) return { checked: 0, closed: 0 };
+  if (!Array.isArray(openRows) || openRows.length === 0) {
+    const lifecycleTelegram = await dispatchPendingLifecycleTelegramAlerts(supabase);
+    return { checked: 0, closed: 0, lifecycleTelegram };
+  }
 
   let closed = 0;
   const nowMs = Date.now();
