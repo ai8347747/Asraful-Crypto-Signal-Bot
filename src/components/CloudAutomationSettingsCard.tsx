@@ -294,11 +294,11 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
             <span className="text-amber-300 font-bold">{previewMetrics.feeOnMarginPct.toFixed(2)}%</span>
           </div>
           <div>
-            <span className="text-slate-400 block">LONG TP (+10% Net)</span>
+            <span className="text-slate-400 block">LONG TP (+12% Net)</span>
             <span className="text-emerald-400 font-bold">+{((previewMetrics.tpPrice - 100) / 100 * 100).toFixed(2)}% spot</span>
           </div>
           <div>
-            <span className="text-slate-400 block">LONG SL (-5% Net)</span>
+            <span className="text-slate-400 block">LONG SL (-6% Net)</span>
             <span className="text-rose-400 font-bold">{((previewMetrics.slPrice - 100) / 100 * 100).toFixed(2)}% spot</span>
           </div>
         </div>
@@ -740,14 +740,14 @@ export const CloudAutomationSettingsCard: React.FC<CloudAutomationSettingsCardPr
           </li>
 
           <li>
-            <strong className="text-white">Strict Risk &amp; Gate Enforcement:</strong> Futures-only crypto pairs (TradFi blocked), max <strong className="text-white">5x leverage</strong> (2x–3x ATR cap when 15m ATR &gt; 0.90%), <strong className="text-white">unlimited active trades</strong>, no break-even trailing, single <strong className="text-emerald-400">+10.0% Net ROI TP</strong> &amp; <strong className="text-rose-400">-5.0% Net ROI SL</strong>, plus Taker CVD, Real Spot-Perp Basis, Funding + OI Delta, ATR-to-SL, and BTC 15m/1H Macro Regime gates logged in <code className="text-cyan-300 font-mono">indicators_snapshot</code>.
+            <strong className="text-white">Strict Risk &amp; Gate Enforcement:</strong> Futures-only crypto pairs (TradFi blocked), max <strong className="text-white">5x leverage</strong> (2x–3x ATR cap when 15m ATR &gt; 0.90%), <strong className="text-white">unlimited active trades</strong>, no break-even trailing, single <strong className="text-emerald-400"> +12.0% Net ROI TP</strong> &amp; <strong className="text-rose-400">-6.0% Net ROI SL</strong>, plus Taker CVD, Real Spot-Perp Basis, Funding + OI Delta, ATR-to-SL, and BTC 15m/1H Macro Regime gates logged in <code className="text-cyan-300 font-mono">indicators_snapshot</code>.
           </li>
         </ol>
 
         <div className="pt-2 border-t border-slate-800/80 flex items-center gap-2 text-[10.5px] text-slate-400 font-sans">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>
-            Active signals sync to Supabase <code className="text-emerald-300 font-mono">public.acsb_signals</code> with Bangladesh Time (BST / UTC+6) and strict fee-adjusted +10% / -5% auto-close thresholds.
+            Active signals sync to Supabase <code className="text-emerald-300 font-mono">public.acsb_signals</code> with Bangladesh Time (BST / UTC+6) and strict fee-adjusted +12% / -6% auto-close thresholds.
           </span>
         </div>
       </div>
