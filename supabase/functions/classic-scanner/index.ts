@@ -5,7 +5,7 @@
 // Enforced CLASSIC_SCANNER Rules:
 //   - Source: CLASSIC_SCANNER (owner_id: classic_scanner_bot)
 //   - Futures-only crypto USDT perpetuals (Binance Futures + Bybit V5 fallback)
-//   - Max 5x leverage cap (capped to 2x–3x when 15m ATR% > 0.90%, skipped > 1.80%)
+//   - Max 5x leverage cap (capped to 2x–3x when 15m ATR% > 1.08%, skipped > 2.16%)
 //   - Unlimited active trades across distinct coins (4h per-symbol duplicate guard)
 //   - No break-even trailing (sl_trailed_to_breakeven = false)
 //   - +12.0% fee-adjusted Net ROI TP & -6.0% fee-adjusted Net ROI SL (0.10% RT fee)
@@ -427,7 +427,7 @@ function evaluateAtrVolatilityGate(candles15m: Candle[], requestedLeverage: numb
   }
   const atrPct = roundTo((atr14 / lastClose) * 100, 3);
   if (atrPct > 1.8) {
-    return { id: "atr_sl_volatility_gate", name: "ATR-to-SL Volatility Gate", passed: false, dataAvailable: true, vote: "NEUTRAL" as GateVote, strength: roundTo(Math.min(1, atrPct / 2.7), 3), cappedLeverage: 2, value: `ATR ${atrPct.toFixed(2)}% -> SKIP`, reason: `Extreme 15m ATR (${atrPct.toFixed(2)}% > 1.80%) — skipped to protect -5% Net SL`, metrics: { atrPct, cappedLeverage: 2, action: "SKIP_EXTREME_VOL" } };
+    return { id: "atr_sl_volatility_gate", name: "ATR-to-SL Volatility Gate", passed: false, dataAvailable: true, vote: "NEUTRAL" as GateVote, strength: roundTo(Math.min(1, atrPct / 2.7), 3), cappedLeverage: 2, value: `ATR ${atrPct.toFixed(2)}% -> SKIP`, reason: `Extreme 15m ATR (${atrPct.toFixed(2)}% > 2.16%) — skipped to protect -6% Net SL`, metrics: { atrPct, cappedLeverage: 2, action: "SKIP_EXTREME_VOL" } };
   }
   const cappedLeverage = atrPct > 0.9 ? Math.min(reqLev, atrPct <= 1.35 ? 3 : 2) : reqLev;
   return {
@@ -891,7 +891,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.tp1_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🎯 <b>+10.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+12.00%</b>`,
+            `🎯 <b>+12.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+12.00%</b>`,
             replyToId,
           );
         }
@@ -928,7 +928,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.sl_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🛑 <b>-5.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-6.00%</b>`,
+            `🛑 <b>-6.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-6.00%</b>`,
             replyToId,
           );
         }
@@ -1126,7 +1126,7 @@ Deno.serve(async (req: Request) => {
             margin_mode: "CROSS",
             stop_loss: stopLoss,
             original_stop_loss: stopLoss,
-            sl_basis_label: `Net -5.0% SL (${slMovePct.toFixed(2)}% move @ ${lev}x)`,
+            sl_basis_label: `Net -6.0% SL (${slMovePct.toFixed(2)}% move @ ${lev}x)`,
             tp1,
             tp2: tp1,
             tp3: tp1,
