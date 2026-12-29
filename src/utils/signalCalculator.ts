@@ -774,10 +774,10 @@ export function validateAntiSlippageAndEntryRisk(params: {
 
 /**
  * Multi-Tier Target, Kelly Position Sizing & Quant Desk Calculator.
- * Purely Analysis-Driven Auto-Leverage & 10% ROI Engine:
+ * Purely Analysis-Driven Auto-Leverage & 12% ROI Engine:
  *   1. Structural Stop-Loss First (Recent Swing High/Low + 0.3x ATR buffer)
  *   2. Recommended_Leverage = clamp(2, 25, Math.round(6 / SL_Distance_%)) (~6% ROI risk)
- *   3. Exact TP1 Distance_% = 10 / Recommended_Leverage (+10% ROI Win Target)
+ *   3. Exact TP1 Distance_% = 12 / Recommended_Leverage (+12% ROI Win Target)
  */
 export function calculateVipSignalPackage(params: {
   symbol: string;
@@ -997,7 +997,7 @@ export function calculateVipSignalPackage(params: {
   const actualSlMovePct = Math.max(0.15, (Math.abs(entryPrice - stopLoss) / entryPrice) * 100);
 
   // High-Win-Rate Leverage Calibration:
-  // Targets ~11% margin risk at the protected structural SL so TP1 (+10% ROI) sits inside the first impulse leg
+  // Targets ~11% margin risk at the protected structural SL so TP1 (+12% ROI) sits inside the first impulse leg
   // (~0.85x–1.1x ATR) and immediately trails SL to Breakeven for risk-free TP2–TP8 runners.
   const computedAutoLeverage = Math.min(20, Math.max(4, Math.round(11 / actualSlMovePct)));
   const resolvedLeverage =
@@ -1068,9 +1068,9 @@ export function calculateVipSignalPackage(params: {
   }
 
   const snapWindow = effectiveAtr * 0.35;
-  // Exact NET +10% ROI Target (TP1) including 0.10% round-trip fee (0.05% entry + 0.05% exit)
+  // Exact NET +12% ROI Target (TP1) including 0.10% round-trip fee (0.05% entry + 0.05% exit)
   const roundTripFeePct = 0.10;
-  const tp1DistancePct = 10 / resolvedLeverage + roundTripFeePct;
+  const tp1DistancePct = 12 / resolvedLeverage + roundTripFeePct;
   const tp1Roi10Move = entryPrice * (tp1DistancePct / 100);
   const minStep = Math.max(effectiveAtr * 0.2, entryPrice * (0.04 / resolvedLeverage));
   const usedTags = new Set<string>();
@@ -1098,7 +1098,7 @@ export function calculateVipSignalPackage(params: {
       : null;
 
     let chosenRawTp = baseRawTp;
-    let confluenceTag: string | undefined = idx === 0 ? '+10% NET ROI' : undefined;
+    let confluenceTag: string | undefined = idx === 0 ? '+12% NET ROI' : undefined;
 
     if (idx > 0 && confluenceLevels.length > 0) {
       let bestDist = Infinity;
@@ -1145,7 +1145,7 @@ export function calculateVipSignalPackage(params: {
       const checkNetRoi =
         (((Math.abs(tpPrice - entryPrice) / entryPrice) * 100) - roundTripFeePct) * resolvedLeverage;
       if (checkNetRoi < 9.95) {
-        const nudgedDist = entryPrice * ((10.05 / resolvedLeverage + roundTripFeePct) / 100);
+        const nudgedDist = entryPrice * ((12.05 / resolvedLeverage + roundTripFeePct) / 100);
         chosenRawTp = isLong ? entryPrice + nudgedDist : Math.max(0.00001, entryPrice - nudgedDist);
         tpPrice = roundCalcPrice(chosenRawTp);
       }
