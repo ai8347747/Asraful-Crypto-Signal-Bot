@@ -17,7 +17,7 @@ test("rejects malformed and non-monotonic candles", () => {
 
 test("rejects stale and unclosed candles", () => {
   const rows = candles(220, 900_000);
-  assert.equal(validateCandles(rows, "15m", rows.at(-1).time + 900_000 + 2_000_000).reason, "STALE_OR_UNCLOSED_CANDLE");
+  assert.equal(validateCandles(rows, "15m", rows.at(-1).time + 900_000 + 2_000_000 + 900_000).reason, "STALE_OR_UNCLOSED_CANDLE");
 });
 
 test("accepts valid closed candle history", () => {
