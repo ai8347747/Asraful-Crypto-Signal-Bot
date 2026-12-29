@@ -966,7 +966,7 @@ export const DeltaRiverWorkspace: React.FC<DeltaRiverWorkspaceProps> = ({
                       onRequestHistoricalJump={(endMs) => {
                         void fetchPaneMarketData(pane.symbol, pane.timeframe, { endTime: endMs });
                       }}
-                      onQuickShadowOrder={() => setSideTab('SHADOW_TRADE')}
+                      onQuickShadowOrder={() => setSideTab('SIGNALS')}
                       onBundleReady={isPaneActive ? handleBundleReady : undefined}
                       compact={layout !== '1x1'}
                       quoteSourceLabel={data?.quoteSourceUsed || quoteSource}
