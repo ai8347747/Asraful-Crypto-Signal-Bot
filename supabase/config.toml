@@ -1,24 +1,23 @@
 # Supabase Edge Functions Configuration
-# Legacy CLOUD_SCANNER Edge Function is permanently disabled (CLASSIC_SCANNER only).
+# Telegram relay is the only enabled function in this deployment path.
 
 [functions.signals-scanner]
 enabled = false
 verify_jwt = true
 entrypoint = "./functions/signals-scanner/index.ts"
 
+# Disabled: CLASSIC_SCANNER is not part of the Telegram relay deployment.
 [functions.classic-scanner]
-enabled = true
+enabled = false
 verify_jwt = true
 entrypoint = "./functions/classic-scanner/index.ts"
 
-# DISABLED: this directory is an exact duplicate of classic-scanner (only its header differs).
-# Do not deploy until a dedicated Telegram-only handler is implemented and reviewed.
+# Disabled duplicate of classic-scanner.
 [functions.swift-function]
 enabled = false
 verify_jwt = true
 entrypoint = "./functions/swift-function/index.ts"
 
-# Dedicated Telegram relay. Enabled after required project secrets were configured.
 [functions.telegram-relay]
 enabled = true
 verify_jwt = false
