@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { timingSafeEqual } from 'node:crypto';
+import { analyzeWithTripleAi, getTripleAiStatus } from './src/modules/triple-ai/service.mjs';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -73,6 +75,31 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/triple-ai/status', (_req, res) => {
+    const status = getTripleAiStatus();
+    res.status(status.ready ? 200 : 503).json(status);
+  });
+
+  app.post('/api/triple-ai/analyze', async (req, res) => {
+    const expected = process.env.TRIPLE_AI_ACCESS_TOKEN || '';
+    const supplied = String(req.headers.authorization || '').replace(/^Bearer\\s+/i, '');
+    const a = Buffer.from(expected);
+    const b = Buffer.from(supplied);
+    const authorized = a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+    if (!authorized) return res.status(401).json({ error: 'UNAUTHORIZED' });
+    if (!getTripleAiStatus().ready) return res.status(503).json({ error: 'TRIPLE_AI_NOT_READY' });
+    try {
+      const result = await analyzeWithTripleAi(req.body || {});
+      return res.status(200).json(result);
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : 'TRIPLE_AI_ANALYSIS_FAILED');
+      const clientError = message.startsWith('INVALID_') || message === 'STALE_OR_FUTURE_MARKET_DATA';
+      return res.status(clientError ? 400 : 503).json({ error: message });
+    }
+  });
+
+
 
   // Ensure API responses are never buffered or double-compressed by reverse proxies
   app.use('/api', (_req, res, next) => {
@@ -2914,7 +2941,15 @@ Rules:
     }
   });
 
-  app.post('/api/auto-trading/execute', async (req, res) => {
+  app.post('/api/auto-trading/execute', async (_req, res) => {
+    // Permanent server-side safety policy. UI/database settings cannot override this lock.
+    return res.status(403).json({
+      executed: false,
+      blocked: true,
+      reason: 'AUTO_EXECUTION_DISABLED_BY_SERVER_POLICY',
+    });
+
+    /* Previously implemented execution handler retained below for audit; unreachable by design.
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
       const exchangeParam = String(body.exchange || '').toLowerCase();
@@ -2961,6 +2996,7 @@ Rules:
         error: err instanceof Error ? err.message : 'Auto-trading execution failed.',
       });
     }
+    */
   });
 
   app.post('/api/signals/auto-close', async (req, res) => {

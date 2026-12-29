@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callPythonAnalyze, callPythonPostMortem } from './serverPythonBridge.ts';
+import { analyzeWithTripleAi, getTripleAiStatus } from './src/modules/triple-ai/service.mjs';
 import {
   checkFunnelEarlyExitTrigger,
   evaluateThreeTierFunnel,
@@ -3825,6 +3826,44 @@ export class Server247ScannerWorker {
                 riskRewardRatio: '1:2.00',
               };
             }
+          }
+        }
+
+        // Optional Triple-AI production gate. Existing scanner, quant and risk checks remain authoritative.
+        // No shadow validation: when enabled, candidates must pass all three providers before dispatch.
+        if (process.env.TRIPLE_AI_GATE_SCANNER === 'true') {
+          const tripleStatus = getTripleAiStatus();
+          if (!tripleStatus.ready) {
+            console.warn(`[TripleAI] Blocking ${sig.symbol}: provider credentials/configuration or access token missing.`);
+            continue;
+          }
+          try {
+            const tripleResult = await analyzeWithTripleAi({
+              snapshot: {
+                symbol: sig.symbol,
+                timeframe: String(sig.timeframe || '15M'),
+                currentPrice: sig.entryPrice,
+                timestamp: new Date().toISOString(),
+                directionHint: sig.direction,
+                quantConfidence: sig.confidence,
+                quantConfluenceScore: sig.score,
+                indicators: sig.indicatorsSnapshot,
+                riskRewardRatio: sig.riskRewardRatio,
+                stopLoss: sig.stopLoss,
+                takeProfit: sig.tp1,
+                regime: sig.regime,
+              },
+              quantConfluenceScore: sig.score,
+              riskGatePassed: true,
+            });
+            if (tripleResult.consensus.status !== 'CONFIRMED' || tripleResult.consensus.direction !== sig.direction) {
+              console.log(`[TripleAI] Rejected ${sig.symbol} ${sig.timeframe}: ${tripleResult.consensus.reason || 'DIRECTION_MISMATCH'}`);
+              continue;
+            }
+            sig.smcReason = `${sig.smcReason || ''} · TripleAI 3/3 ${tripleResult.consensus.direction}`;
+          } catch (tripleError) {
+            console.warn(`[TripleAI] Fail-closed ${sig.symbol}: ${tripleError instanceof Error ? tripleError.message : String(tripleError)}`);
+            continue;
           }
         }
 
