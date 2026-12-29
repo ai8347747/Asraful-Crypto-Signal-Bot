@@ -1,0 +1,58 @@
+name: Supabase Deploy — Asraful Crypto
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_classic_scanner:
+        description: Deploy the existing CLASSIC_SCANNER Edge Function
+        required: true
+        type: boolean
+        default: false
+      deploy_telegram_function:
+        description: Deploy the existing swift-function Edge Function
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asraful-supabase-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: inputs.deploy_classic_scanner == true || inputs.deploy_telegram_function == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+
+      - name: Validate Supabase secrets
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_ACCESS_TOKEN" || { echo "::error::Missing SUPABASE_ACCESS_TOKEN"; exit 1; }
+          test -n "$SUPABASE_PROJECT_REF" || { echo "::error::Missing SUPABASE_PROJECT_REF"; exit 1; }
+
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Deploy CLASSIC_SCANNER only when selected
+        if: inputs.deploy_classic_scanner == true
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: supabase functions deploy classic-scanner --project-ref "$SUPABASE_PROJECT_REF"
+
+      - name: Deploy swift-function only when selected
+        if: inputs.deploy_telegram_function == true
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+        run: supabase functions deploy swift-function --project-ref "$SUPABASE_PROJECT_REF"
