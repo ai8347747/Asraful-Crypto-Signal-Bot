@@ -857,7 +857,28 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
     const isRecentClose = createdAtMs > 0 && nowMs - createdAtMs <= MAX_CLOSE_ALERT_AGE_MS;
     const replyToId = Number(row.telegram_message_id) > 0 ? Number(row.telegram_message_id) : undefined;
 
-    // Entry-zone confirmation: ±0.10% around the published EP, evaluated only from live exchange prices.\n    // be_alert_sent is reused as the one-time EP notification latch because BE alerts are disabled.\n    const epZonePct = 0.10;\n    const epTouched = Math.abs((livePx - entry) / entry) * 100 <= epZonePct;\n    if (epTouched && !row.be_alert_sent) {\n      const { data: epClaim } = await supabase\n        .from("acsb_signals")\n        .update({ be_alert_sent: true, updated_at: nowIso })\n        .eq("id", row.id)\n        .eq("be_alert_sent", false)\n        .in("signal_status", ["ACTIVE", "PENDING"])\n        .select("id")\n        .maybeSingle();\n      if (epClaim?.id && isRecentClose) {\n        await sendTelegramIfConfigured(\n          `🎯 <b>ENTRY / EP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\\nSignal ID: <code>${row.id}</code>\\nEntry: <code>${entry}</code>\\nLive Price: <code>${livePx}</code>\\nEntry Zone: <code>±${epZonePct.toFixed(2)}%</code>`,\n          replyToId,\n        );\n      }\n    }\n\n    if (netRoiPct >= TP_NET_TARGET_PCT) {
+    // Entry-zone confirmation: ±0.10% around the published EP, evaluated only from live exchange prices.
+    // be_alert_sent is reused as the one-time EP notification latch because BE alerts are disabled.
+    const epZonePct = 0.10;
+    const epTouched = Math.abs((livePx - entry) / entry) * 100 <= epZonePct;
+    if (epTouched && !row.be_alert_sent) {
+      const { data: epClaim } = await supabase
+        .from("acsb_signals")
+        .update({ be_alert_sent: true, updated_at: nowIso })
+        .eq("id", row.id)
+        .eq("be_alert_sent", false)
+        .in("signal_status", ["ACTIVE", "PENDING"])
+        .select("id")
+        .maybeSingle();
+      if (epClaim?.id && isRecentClose) {
+        await sendTelegramIfConfigured(
+          `🎯 <b>ENTRY / EP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nSignal ID: <code>${row.id}</code>\nEntry: <code>$${entry}</code>\nLive Price: <code>$${livePx}</code>\nEntry Zone: <code>±${epZonePct.toFixed(2)}%</code>`,
+          replyToId,
+        );
+      }
+    }
+
+    if (netRoiPct >= TP_NET_TARGET_PCT) {
       const tpMovePct = (TP_NET_TARGET_PCT + feeOnMarginPct) / lev;
       const closedPrice = roundPrice(isLong ? entry * (1 + tpMovePct / 100) : Math.max(1e-8, entry * (1 - tpMovePct / 100)));
       const { data: claimedClose, error } = await supabase
