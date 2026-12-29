@@ -104,7 +104,7 @@ test('computeTodayTradesPortfolioSummary deduplicates by signal_id/id and enforc
 
   const summary = computeTodayTradesPortfolioSummary(rows, nowMs);
   assert.equal(summary.dateKey, '2026-12-24');
-  assert.equal(summary.gainers10Count, 1);
+  assert.equal(summary.gainers12Count, 1);
   assert.equal(summary.lossCount, 2);
   assert.equal(summary.pendingCount, 2);
   assert.equal(summary.beCount, 0);
@@ -188,7 +188,7 @@ test('deduplicateTradesBySignalId keeps distinct signal_ids on the same symbol a
   assert.equal(kept499473?.portfolioBucket, 'LOSS');
 });
 
-test('overlayTradesPortfolioRowOntoSignal promotes PENDING signals_history row to authoritative trades_portfolio LOSS and caps legacy wide SL to -5% Net', () => {
+test('overlayTradesPortfolioRowOntoSignal promotes PENDING signals_history row to authoritative trades_portfolio LOSS and caps legacy wide SL to -6% Net', () => {
   const baseSignal = {
     id: 'sig_DOGEUSDT_LONG_499474',
     symbol: 'DOGEUSDT',
@@ -216,8 +216,8 @@ test('overlayTradesPortfolioRowOntoSignal promotes PENDING signals_history row t
     stop_loss: 0.0499,
   };
   // At 8x with 0.10% round-trip fee (0.80% on margin), -5.0% Net SL move = (5.0 - 0.8) / 8 = 0.525%
-  // 0.0505 * (1 - 0.00525) = 0.050234875 -> rounded to 0.05023
-  const expectedSlPrice = 0.05023;
+  // 0.0505 * (1 - 0.0065) = 0.05017175 -> rounded to 0.05017
+  const expectedSlPrice = 0.05017;
 
   const apiResult = overlayTradesPortfolioRowOntoSignal(baseSignal, tradeRow, { apiFormat: true });
   assert.equal(apiResult.portfolioBucket, 'LOSS');
@@ -225,8 +225,8 @@ test('overlayTradesPortfolioRowOntoSignal promotes PENDING signals_history row t
   assert.equal(apiResult.status, 'LOSS_5');
   assert.equal(apiResult.signalStatus, 'LOSS_5');
   assert.equal(apiResult.sl_hit_before_10, true);
-  assert.equal(apiResult.finalRoiPct, -5.0);
-  assert.equal(apiResult.closeReason, 'NET_SL_5');
+  assert.equal(apiResult.finalRoiPct, -6.0);
+  assert.equal(apiResult.closeReason, 'NET_SL_6');
   assert.equal(apiResult.stopLoss, expectedSlPrice);
   assert.equal(apiResult.closedPrice, expectedSlPrice);
   assert.equal(apiResult.dateKey, '2026-12-24');
@@ -235,8 +235,8 @@ test('overlayTradesPortfolioRowOntoSignal promotes PENDING signals_history row t
   assert.equal(browserResult.portfolioBucket, 'LOSS');
   assert.equal(browserResult.signalStatus, 'SL HIT');
   assert.equal(browserResult.status, 'LOSS_5');
-  assert.equal(browserResult.finalRoiPct, -5.0);
-  assert.equal(browserResult.closeReason, 'NET_SL_5');
+  assert.equal(browserResult.finalRoiPct, -6.0);
+  assert.equal(browserResult.closeReason, 'NET_SL_6');
   assert.equal(browserResult.stopLoss, expectedSlPrice);
   assert.equal(browserResult.closedPrice, expectedSlPrice);
 });
