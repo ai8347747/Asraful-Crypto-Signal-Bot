@@ -3,16 +3,11 @@ name: Supabase Deploy — Asraful Crypto
 on:
   workflow_dispatch:
     inputs:
-      deploy_classic_scanner:
-        description: Deploy the existing CLASSIC_SCANNER Edge Function
-        required: true
-        type: boolean
-        default: false
       deploy_telegram_relay:
-        description: Deploy the dedicated Telegram relay only
+        description: Deploy the dedicated Telegram relay
         required: true
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -23,7 +18,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: inputs.deploy_classic_scanner == true || inputs.deploy_telegram_relay == true
+    if: inputs.deploy_telegram_relay == true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout selected branch
@@ -43,15 +38,7 @@ jobs:
         with:
           version: v2.stable
 
-      - name: Deploy CLASSIC_SCANNER only when selected
-        if: inputs.deploy_classic_scanner == true
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
-        run: supabase functions deploy classic-scanner --project-ref "$SUPABASE_PROJECT_REF" --yes
-
-      - name: Deploy Telegram relay only when selected
-        if: inputs.deploy_telegram_relay == true
+      - name: Deploy Telegram relay
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
