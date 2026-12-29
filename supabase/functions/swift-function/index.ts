@@ -765,7 +765,7 @@ async function claimAndSendNewSignalTelegram(
   const formatted = row.formatted_bst_time || formatBstDateTime(createdAtMs).formatted;
 
   const msgId = await sendTelegramIfConfigured(
-    `⚡ <b>CLASSIC_SCANNER ${tier}</b>\n<b>${sym}</b> | <b>${dir}</b> (${tf}) · <b>${lev}x CROSS</b>\nEntry: <code>$${entry}</code>\nTP (+12% Net): <code>$${tp1}</code>\nSL (-6% Net): <code>$${stopLoss}</code>\n<i>${formatted}</i>`,
+    `⚡ <b>CLASSIC_SCANNER ${tier}</b>\n<b>${sym}</b> | <b>${dir}</b> (${tf}) · <b>${lev}x CROSS</b>\nSignal ID: <code>${row.id}</code>\nEntry: <code>$${entry}</code>\nTP (+12% Net): <code>$${tp1}</code>\nSL (-6% Net): <code>$${stopLoss}</code>\n<i>${formatted}</i>`,
   );
 
   if (msgId) {
@@ -891,7 +891,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.tp1_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🎯 <b>+12.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>+10.00%</b>`,
+            `🎯 <b>+12.0% NET ROI TP HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nSignal ID: <code>${row.id}</code>\nEntry: <code>${entry}</code> → Exit: <code>${closedPrice}</code>\nNet ROI: <b>+12.00%</b>`,
             replyToId,
           );
         }
@@ -928,7 +928,7 @@ async function monitorOpenAcsbSignals(supabase: SupabaseClient, livePriceMap: Ma
         closed += 1;
         if (!row.sl_alert_sent && isRecentClose) {
           await sendTelegramIfConfigured(
-            `🛑 <b>-6.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nEntry: <code>$${entry}</code> → Exit: <code>$${closedPrice}</code>\nNet ROI: <b>-5.00%</b>`,
+            `🛑 <b>-6.0% NET SL HIT</b> | <b>${sym}</b> ${row.direction} (${lev}x)\nSignal ID: <code>${row.id}</code>\nEntry: <code>${entry}</code> → Exit: <code>${closedPrice}</code>\nNet ROI: <b>-6.00%</b>`,
             replyToId,
           );
         }
