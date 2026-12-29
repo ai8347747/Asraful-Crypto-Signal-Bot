@@ -26,7 +26,10 @@ Deno.serve(async (req: Request) => {
     return Response.json({ ok: false, error: "TELEGRAM_RELAY_NOT_CONFIGURED" }, { status: 503, headers: corsHeaders });
   }
 
-  const supplied = req.headers.get("x-relay-secret") || "";
+  const relayHeader = req.headers.get("x-relay-secret") || "";
+  const authorization = req.headers.get("authorization") || "";
+  const bearerSecret = authorization.match(/^Bearer\\s+(.+)$/i)?.[1] || "";
+  const supplied = relayHeader || bearerSecret;
   if (!supplied || !safeEqual(supplied, relaySecret)) {
     return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401, headers: corsHeaders });
   }
