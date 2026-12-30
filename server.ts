@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { registerOpenSourceResearchRoutes } from './serverResearchRoutes.ts';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -73,6 +74,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
+  registerOpenSourceResearchRoutes(app);
 
   // Ensure API responses are never buffered or double-compressed by reverse proxies
   app.use('/api', (_req, res, next) => {
