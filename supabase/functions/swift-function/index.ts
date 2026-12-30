@@ -508,107 +508,86 @@ function evaluateBtcMacroRegimeGate(btc15m: Candle[], btc1h: Candle[], direction
 
 async function fetchTopFuturesPairs(maxPairs: number): Promise<{ pairs: PairTicker[]; allPrices: Map<string, number> }> {
   const allPrices = new Map<string, number>();
-  const [exInfo, tickers24h, premIndex] = await Promise.all([
-    fetchJsonTimeout<{ symbols?: Array<Record<string, unknown>> }>("https://fapi.binance.com/fapi/v1/exchangeInfo", 4500),
-    fetchJsonTimeout<Array<Record<string, unknown>>>("https://fapi.binance.com/fapi/v1/ticker/24hr", 4500),
-    fetchJsonTimeout<Array<Record<string, unknown>>>("https://fapi.binance.com/fapi/v1/premiumIndex", 4000),
+  const bySymbol = new Map<string, PairTicker>();
+
+  // Query all public exchange feeds concurrently. A healthy but small response
+  // from one venue must not hide usable markets from the other venues.
+  const [exInfo, binanceTickers, premIndex, bybit, okx] = await Promise.all([
+    fetchJsonTimeout<{ symbols?: Array<Record<string, unknown>> }>("https://fapi.binance.com/fapi/v1/exchangeInfo", 6500),
+    fetchJsonTimeout<Array<Record<string, unknown>>>("https://fapi.binance.com/fapi/v1/ticker/24hr", 6500),
+    fetchJsonTimeout<Array<Record<string, unknown>>>("https://fapi.binance.com/fapi/v1/premiumIndex", 5500),
+    fetchJsonTimeout<{ result?: { list?: Array<Record<string, unknown>> } }>("https://api.bybit.com/v5/market/tickers?category=linear", 6500),
+    fetchJsonTimeout<{ data?: Array<Record<string, unknown>> }>("https://www.okx.com/api/v5/market/tickers?instType=SWAP", 6500),
   ]);
 
-  if (Array.isArray(tickers24h) && tickers24h.length > 0) {
-    const allowed = new Set<string>();
-    if (Array.isArray(exInfo?.symbols)) {
-      for (const s of exInfo.symbols) {
-        if (s?.status === "TRADING" && s?.contractType === "PERPETUAL" && s?.quoteAsset === "USDT" && isValidCryptoUsdtSymbol(String(s.symbol))) {
-          allowed.add(String(s.symbol).toUpperCase());
-        }
-      }
+  const allowedBinance = new Set<string>();
+  for (const s of exInfo?.symbols || []) {
+    if (s?.status === "TRADING" && s?.contractType === "PERPETUAL" && s?.quoteAsset === "USDT" && isValidCryptoUsdtSymbol(String(s.symbol))) {
+      allowedBinance.add(String(s.symbol).toUpperCase());
     }
-    const fundingMap = new Map<string, number>();
-    if (Array.isArray(premIndex)) {
-      for (const p of premIndex) {
-        const fr = Number(p?.lastFundingRate);
-        if (p?.symbol && Number.isFinite(fr)) fundingMap.set(String(p.symbol).toUpperCase(), fr * 100);
-      }
-    }
-    for (const t of tickers24h) {
-      const sym = String(t?.symbol || "").toUpperCase();
-      const px = Number(t?.lastPrice);
-      if (isValidCryptoUsdtSymbol(sym) && Number.isFinite(px) && px > 0) allPrices.set(sym, px);
-    }
-    const pairs: PairTicker[] = tickers24h
-      .filter((t) => {
-        const sym = String(t?.symbol || "").toUpperCase();
-        if (!isValidCryptoUsdtSymbol(sym)) return false;
-        if (allowed.size > 0 && !allowed.has(sym)) return false;
-        return Number(t.quoteVolume) >= MIN_PAIR_VOLUME_24H_USD && Number(t.lastPrice) > 0;
-      })
-      .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
-      .slice(0, maxPairs)
-      .map((t) => {
-        const sym = String(t.symbol).toUpperCase();
-        return {
-          symbol: sym,
-          lastPrice: Number(t.lastPrice),
-          quoteVolume: Number(t.quoteVolume),
-          priceChangePct: Number(t.priceChangePercent) || 0,
-          fundingRatePct: fundingMap.get(sym) ?? null,
-          source: "Binance Futures",
-        };
+  }
+  const fundingMap = new Map<string, number>();
+  for (const p of premIndex || []) {
+    const fr = Number(p?.lastFundingRate);
+    if (p?.symbol && Number.isFinite(fr)) fundingMap.set(String(p.symbol).toUpperCase(), fr * 100);
+  }
+
+  // Keep the highest-liquidity venue's ticker for each symbol, with Binance
+  // preferred, then Bybit, then OKX. allPrices retains first-seen live prices.
+  for (const t of binanceTickers || []) {
+    const sym = String(t?.symbol || "").toUpperCase();
+    const px = Number(t?.lastPrice);
+    const quoteVolume = Number(t?.quoteVolume);
+    if (!isValidCryptoUsdtSymbol(sym) || (allowedBinance.size > 0 && !allowedBinance.has(sym)) || !Number.isFinite(px) || px <= 0) continue;
+    allPrices.set(sym, px);
+    if (Number.isFinite(quoteVolume) && quoteVolume >= MIN_PAIR_VOLUME_24H_USD) {
+      bySymbol.set(sym, {
+        symbol: sym, lastPrice: px, quoteVolume,
+        priceChangePct: Number(t?.priceChangePercent) || 0,
+        fundingRatePct: fundingMap.get(sym) ?? null,
+        source: "Binance Futures",
       });
-    if (pairs.length >= 10) return { pairs, allPrices };
-  }
-
-  // Fallback 2: Bybit V5 Linear USDT Perpetuals
-  const bybit = await fetchJsonTimeout<{ result?: { list?: Array<Record<string, unknown>> } }>("https://api.bybit.com/v5/market/tickers?category=linear", 5000);
-  const bybitList = bybit?.result?.list;
-  if (Array.isArray(bybitList) && bybitList.length > 0) {
-    for (const t of bybitList) {
-      const sym = String(t?.symbol || "").toUpperCase();
-      const px = Number(t?.lastPrice);
-      if (isValidCryptoUsdtSymbol(sym) && Number.isFinite(px) && px > 0 && !allPrices.has(sym)) allPrices.set(sym, px);
     }
-    const pairs: PairTicker[] = bybitList
-      .filter((t) => isValidCryptoUsdtSymbol(String(t?.symbol || "")) && Number(t.turnover24h) >= MIN_PAIR_VOLUME_24H_USD && Number(t.lastPrice) > 0)
-      .sort((a, b) => Number(b.turnover24h) - Number(a.turnover24h))
-      .slice(0, maxPairs)
-      .map((t) => {
-        const fr = Number(t.fundingRate);
-        return {
-          symbol: String(t.symbol).toUpperCase(),
-          lastPrice: Number(t.lastPrice),
-          quoteVolume: Number(t.turnover24h),
-          priceChangePct: (Number(t.price24hPcnt) || 0) * 100,
-          fundingRatePct: Number.isFinite(fr) ? fr * 100 : null,
-          source: "Bybit V5",
-        };
+  }
+
+  for (const t of bybit?.result?.list || []) {
+    const sym = String(t?.symbol || "").toUpperCase();
+    const px = Number(t?.lastPrice);
+    const quoteVolume = Number(t?.turnover24h);
+    if (!isValidCryptoUsdtSymbol(sym) || !Number.isFinite(px) || px <= 0) continue;
+    if (!allPrices.has(sym)) allPrices.set(sym, px);
+    if (Number.isFinite(quoteVolume) && quoteVolume >= MIN_PAIR_VOLUME_24H_USD && !bySymbol.has(sym)) {
+      const fr = Number(t?.fundingRate);
+      bySymbol.set(sym, {
+        symbol: sym, lastPrice: px, quoteVolume,
+        priceChangePct: (Number(t?.price24hPcnt) || 0) * 100,
+        fundingRatePct: Number.isFinite(fr) ? fr * 100 : null,
+        source: "Bybit V5",
       });
-    if (pairs.length >= 5) return { pairs, allPrices };
+    }
   }
 
-  // Fallback 3: OKX V5 USDT-SWAP Tickers
-  const okx = await fetchJsonTimeout<{ data?: Array<Record<string, unknown>> }>("https://www.okx.com/api/v5/market/tickers?instType=SWAP", 5000);
-  const okxList = okx?.data;
-  if (Array.isArray(okxList)) {
-    const pairs = okxList
-      .map((t): PairTicker | null => {
-        const instId = String(t?.instId || "").toUpperCase();
-        if (!instId.endsWith("-USDT-SWAP")) return null;
-        const sym = `${instId.replace(/-USDT-SWAP$/, "").replace(/[^A-Z0-9]/g, "")}USDT`;
-        if (!isValidCryptoUsdtSymbol(sym)) return null;
-        const lastPrice = Number(t.last);
-        const quoteVolume = Number(t.volCcy24h) * (Number.isFinite(lastPrice) ? lastPrice : 0);
-        if (!Number.isFinite(lastPrice) || lastPrice <= 0) return null;
-        if (!allPrices.has(sym)) allPrices.set(sym, lastPrice);
-        if (!Number.isFinite(quoteVolume) || quoteVolume < MIN_PAIR_VOLUME_24H_USD) return null;
-        return { symbol: sym, lastPrice, quoteVolume, priceChangePct: 0, fundingRatePct: null, source: "OKX SWAP" };
-      })
-      .filter((x): x is PairTicker => x !== null)
-      .sort((a, b) => b.quoteVolume - a.quoteVolume)
-      .slice(0, maxPairs);
-    return { pairs, allPrices };
+  for (const t of okx?.data || []) {
+    const instId = String(t?.instId || "").toUpperCase();
+    if (!instId.endsWith("-USDT-SWAP")) continue;
+    const sym = `${instId.replace(/-USDT-SWAP$/, "").replace(/[^A-Z0-9]/g, "")}USDT`;
+    if (!isValidCryptoUsdtSymbol(sym)) continue;
+    const px = Number(t?.last);
+    const quoteVolume = Number(t?.volCcy24h) * (Number.isFinite(px) ? px : 0);
+    if (!Number.isFinite(px) || px <= 0) continue;
+    if (!allPrices.has(sym)) allPrices.set(sym, px);
+    if (Number.isFinite(quoteVolume) && quoteVolume >= MIN_PAIR_VOLUME_24H_USD && !bySymbol.has(sym)) {
+      bySymbol.set(sym, {
+        symbol: sym, lastPrice: px, quoteVolume, priceChangePct: 0,
+        fundingRatePct: null, source: "OKX SWAP",
+      });
+    }
   }
 
-  return { pairs: [], allPrices };
+  const pairs = [...bySymbol.values()]
+    .sort((a, b) => b.quoteVolume - a.quoteVolume)
+    .slice(0, maxPairs);
+  return { pairs, allPrices };
 }
 
 async function fetchCandles(symbol: string, interval: "15m" | "1h", limit = 240): Promise<Candle[]> {
