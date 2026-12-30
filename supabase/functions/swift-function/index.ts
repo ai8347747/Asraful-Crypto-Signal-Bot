@@ -609,41 +609,72 @@ async function fetchTopFuturesPairs(maxPairs: number): Promise<{ pairs: PairTick
 }
 
 async function fetchCandles(symbol: string, interval: "15m" | "1h", limit = 240): Promise<Candle[]> {
+  const minimumBars = 210;
+  const normalize = (rows: Array<unknown[]>, newestFirst = false, takerBuyIndex?: number): Candle[] => {
+    const ordered = newestFirst ? rows.slice().reverse() : rows.slice();
+    return ordered
+      .map((k): Candle => {
+        const time = Number(k[0]);
+        const open = Number(k[1]);
+        const high = Number(k[2]);
+        const low = Number(k[3]);
+        const close = Number(k[4]);
+        const volume = Number(k[5]);
+        const takerBuy = takerBuyIndex === undefined ? NaN : Number(k[takerBuyIndex]);
+        return {
+          time,
+          open,
+          high,
+          low,
+          close,
+          volume,
+          takerBuyBaseAssetVolume: Number.isFinite(takerBuy) && takerBuy >= 0 ? takerBuy : undefined,
+        };
+      })
+      .filter((c) =>
+        Number.isFinite(c.time) && Number.isFinite(c.open) && Number.isFinite(c.high) &&
+        Number.isFinite(c.low) && Number.isFinite(c.close) && Number.isFinite(c.volume) &&
+        c.open > 0 && c.high > 0 && c.low > 0 && c.close > 0 && c.volume >= 0 &&
+        c.high >= Math.max(c.open, c.close, c.low) && c.low <= Math.min(c.open, c.close, c.high)
+      )
+      .sort((a, b) => a.time - b.time)
+      .filter((c, i, all) => i === 0 || c.time !== all[i - 1].time);
+  };
+
+  // Binance Futures is primary. Fall through on throttling, transient errors, or short history.
   const fapi = await fetchJsonTimeout<Array<unknown[]>>(
-    `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`,
-    4500,
+    `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${Math.min(500, Math.max(minimumBars + 1, limit))}`,
+    6500,
   );
-  if (Array.isArray(fapi) && fapi.length >= 210) {
-    return fapi.map((k) => {
-      const tb = Number(k[9]);
-      return {
-        time: Number(k[0]),
-        open: Number(k[1]),
-        high: Number(k[2]),
-        low: Number(k[3]),
-        close: Number(k[4]),
-        volume: Number(k[5]),
-        takerBuyBaseAssetVolume: Number.isFinite(tb) && tb >= 0 ? tb : undefined,
-      };
-    });
+  if (Array.isArray(fapi)) {
+    const candles = normalize(fapi, false, 9);
+    if (candles.length >= minimumBars) return candles;
   }
 
+  // Bybit V5 returns newest-first candles; normalize to chronological order.
   const bybitTf = interval === "1h" ? "60" : "15";
   const bybit = await fetchJsonTimeout<{ result?: { list?: Array<unknown[]> } }>(
-    `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitTf}&limit=${Math.min(240, limit)}`,
-    4500,
+    `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${bybitTf}&limit=${Math.min(500, Math.max(minimumBars + 1, limit))}`,
+    6500,
   );
   const bybitList = bybit?.result?.list;
-  if (Array.isArray(bybitList) && bybitList.length >= 210) {
-    return bybitList.slice().reverse().map((k) => ({
-      time: Number(k[0]),
-      open: Number(k[1]),
-      high: Number(k[2]),
-      low: Number(k[3]),
-      close: Number(k[4]),
-      volume: Number(k[5]),
-    }));
+  if (Array.isArray(bybitList)) {
+    const candles = normalize(bybitList, true);
+    if (candles.length >= minimumBars) return candles;
   }
+
+  // OKX V5 is the final independent fallback. It also returns newest-first candles.
+  const okxBar = interval === "1h" ? "1H" : "15m";
+  const okxSymbol = `${symbol.replace(/USDT$/, "")}-USDT-SWAP`;
+  const okx = await fetchJsonTimeout<{ data?: Array<unknown[]> }>(
+    `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(okxSymbol)}&bar=${okxBar}&limit=${Math.min(300, Math.max(minimumBars + 1, limit))}`,
+    6500,
+  );
+  if (Array.isArray(okx?.data)) {
+    const candles = normalize(okx.data, true);
+    if (candles.length >= minimumBars) return candles;
+  }
+
   return [];
 }
 
@@ -1094,6 +1125,7 @@ Deno.serve(async (req: Request) => {
     pairsFetched: pairs.length,
     pairsEvaluated: 0,
     blockedCooldownOrActive: 0,
+    blockedInsufficientCandles: 0,
     blockedEntryQuality: 0,
     blockedHtf: 0,
     blockedBtcMacro: 0,
@@ -1123,7 +1155,10 @@ Deno.serve(async (req: Request) => {
         ]);
         const eval15 = evaluateCoreStructure(c15);
         const eval1h = evaluateCoreStructure(c1h);
-        if (!eval15 && !eval1h) return;
+        if (!eval15 && !eval1h) {
+          diagnostics.blockedInsufficientCandles += 1;
+          return;
+        }
         diagnostics.pairsEvaluated += 1;
 
         const candidates = [
