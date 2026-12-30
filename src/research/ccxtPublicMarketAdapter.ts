@@ -54,7 +54,7 @@ export function createPublicExchangeClient(exchangeId: PublicExchangeId): Public
   const config = {
     enableRateLimit: true,
     timeout: REQUEST_TIMEOUT_MS,
-    options: { defaultType: 'swap' },
+    options: { defaultType: 'swap' as const },
   };
 
   switch (exchangeId) {
