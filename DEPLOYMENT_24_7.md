@@ -1,8 +1,8 @@
 # 24/7 Always-On Deployment & Keep-Alive Guide
 
 This project runs a **Server-First 24/7 CLASSIC_SCANNER engine**:
-- **Express + Node 22 (`server.ts`)** serves the built React app and API routes.
-- **24/7 Autonomous Scanner Worker (`serverScannerWorker.ts`)** maintains a direct live connection to Binance Futures (`wss://fstream.binance.com/ws/!miniTicker@arr` with REST fallbacks), runs the 60-second market scan with real-time Taker CVD, Spot-Perp Basis, Funding Rate + OI Delta, ATR-to-SL, and BTC 15m/1H Macro Regime gates, enforces max `5x` leverage, unlimited active trades, single `+10.0%` fee-adjusted Net ROI TP & `-5.0%` Net ROI SL (no break-even trailing), monitors outcomes every 20 seconds, and writes directly to Supabase `public.acsb_signals`.
+- **Express + Node 24 (`server.ts`)** serves the built React app and API routes.
+- **24/7 Autonomous Scanner Worker (`serverScannerWorker.ts`)** maintains a direct live connection to Binance Futures (`wss://fstream.binance.com/ws/!miniTicker@arr` with REST fallbacks), runs the 60-second market scan with real-time Taker CVD, Spot-Perp Basis, Funding Rate + OI Delta, ATR-to-SL, and BTC 15m/1H Macro Regime gates, enforces max `5x` leverage, unlimited active trades, fee-adjusted Net ROI targets of `+12.0%` TP & `-6.0%` SL (no break-even trailing), monitors outcomes every 20 seconds, and writes directly to Supabase `public.acsb_signals`.
 - **Legacy Workers Disabled:** `CLOUD_SCANNER` (`asraful_crypto_scanner`, `acsb-batch` cron jobs, GitHub Actions workflows, and `/api/scanner/track-signal` / `/api/cloud-scanner*`) are permanently disabled.
 
 ---

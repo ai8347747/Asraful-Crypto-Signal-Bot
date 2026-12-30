@@ -58,3 +58,56 @@ input[type="range"].terminal-slider::-moz-range-thumb {
   box-shadow: 0 0 10px rgba(16, 185, 129, 0.45);
   cursor: pointer;
 }
+
+/* Asraful command dashboard: restrained motion, consistent with the existing live terminal */
+@keyframes asraful-panel-enter {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes asraful-live-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, .18); }
+  50% { box-shadow: 0 0 0 5px rgba(16, 185, 129, 0); }
+}
+@keyframes asraful-scanline {
+  0% { transform: translateX(-120%); opacity: 0; }
+  20% { opacity: .55; }
+  80% { opacity: .55; }
+  100% { transform: translateX(220%); opacity: 0; }
+}
+.asraful-command-dashboard > header {
+  position: relative;
+  overflow: hidden;
+  animation: asraful-panel-enter .45s ease-out both;
+}
+.asraful-command-dashboard > header::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 24%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(99,102,241,.08), transparent);
+  animation: asraful-scanline 5.5s ease-in-out infinite;
+}
+.asraful-command-dashboard > div {
+  animation: asraful-panel-enter .5s ease-out both;
+}
+.asraful-command-dashboard > div:nth-of-type(2) { animation-delay: .06s; }
+.asraful-command-dashboard > div:nth-of-type(3) { animation-delay: .12s; }
+.asraful-command-dashboard > div:nth-of-type(4) { animation-delay: .18s; }
+.asraful-command-dashboard button {
+  transition: transform .18s ease, background-color .18s ease, box-shadow .18s ease;
+}
+.asraful-command-dashboard button:active { transform: scale(.985); }
+.asraful-command-dashboard header span:first-of-type svg {
+  animation: asraful-live-pulse 2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .asraful-command-dashboard *,
+  .asraful-command-dashboard *::before,
+  .asraful-command-dashboard *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
+}
