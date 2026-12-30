@@ -328,6 +328,9 @@ function evaluateCoreStructure(rawCandles: Candle[]) {
     volumeRatio: roundTo(volumeRatio, 2),
     ema20StretchPct: roundTo(emaStretchPct, 2),
     entryQualityPassed,
+    // Shadow-only calibration score. This never changes live qualification by itself.
+    coreQualityScore: [macroTrendOk, supertrendDir === direction, notOverextended, candleConfirmed, rsiHealthy, notChoppy, volumeRatio >= 1.0, adx14 >= 18 && adx14 <= 52].filter(Boolean).length,
+    qualityChecks: { macroTrendOk, supertrendAligned: supertrendDir === direction, notOverextended, candleConfirmed, rsiHealthy, notChoppy, volumeConfirmed: volumeRatio >= 1.0, adxInRange: adx14 >= 18 && adx14 <= 52 },
     htfTrendAligned: macroTrendOk && supertrendDir === direction,
   };
 }
@@ -1137,6 +1140,9 @@ Deno.serve(async (req: Request) => {
     blockedCooldownOrActive: 0,
     blockedInsufficientCandles: 0,
     blockedEntryQuality: 0,
+    entryQualityFailureCounts: { macroTrend: 0, supertrend: 0, overextended: 0, candleConfirm: 0, rsi: 0, choppy: 0, volume: 0, adx: 0 },
+    shadowEntryCandidates: 0,
+    shadowSafetyPassed: 0,
     blockedHtf: 0,
     blockedBtcMacro: 0,
     blockedPriceDrift: 0,
@@ -1146,6 +1152,8 @@ Deno.serve(async (req: Request) => {
     blockedAtrVol: 0,
     signalsQualified: 0,
     signalsSaved: 0,
+    signalsDuplicate: 0,
+    signalsSaveFailed: 0,
   };
 
   const savedSignals: Array<Record<string, unknown>> = [];
@@ -1178,7 +1186,20 @@ Deno.serve(async (req: Request) => {
 
         for (const cand of candidates) {
           const p = cand.primary;
-          if (!p.entryQualityPassed) { diagnostics.blockedEntryQuality += 1; continue; }
+          const shadowEntryPassed = p.coreQualityScore >= 6 && p.qualityChecks.macroTrendOk && p.qualityChecks.supertrendAligned && p.qualityChecks.notOverextended;
+          if (!p.entryQualityPassed) {
+            diagnostics.blockedEntryQuality += 1;
+            if (!p.qualityChecks.macroTrendOk) diagnostics.entryQualityFailureCounts.macroTrend += 1;
+            if (!p.qualityChecks.supertrendAligned) diagnostics.entryQualityFailureCounts.supertrend += 1;
+            if (!p.qualityChecks.notOverextended) diagnostics.entryQualityFailureCounts.overextended += 1;
+            if (!p.qualityChecks.candleConfirmed) diagnostics.entryQualityFailureCounts.candleConfirm += 1;
+            if (!p.qualityChecks.rsiHealthy) diagnostics.entryQualityFailureCounts.rsi += 1;
+            if (!p.qualityChecks.notChoppy) diagnostics.entryQualityFailureCounts.choppy += 1;
+            if (!p.qualityChecks.volumeConfirmed) diagnostics.entryQualityFailureCounts.volume += 1;
+            if (!p.qualityChecks.adxInRange) diagnostics.entryQualityFailureCounts.adx += 1;
+            if (!shadowEntryPassed) continue;
+            diagnostics.shadowEntryCandidates += 1;
+          }
 
           const htfOk = cand.tf === "15M" ? Boolean(cand.htf && cand.htf.direction === p.direction && cand.htf.htfTrendAligned) : p.htfTrendAligned;
           if (!htfOk) { diagnostics.blockedHtf += 1; continue; }
@@ -1206,6 +1227,11 @@ Deno.serve(async (req: Request) => {
 
           const atrGate = evaluateAtrVolatilityGate(c15.length >= 15 ? c15 : cand.candles, MAX_LEVERAGE);
           if (!atrGate.passed) { diagnostics.blockedAtrVol += 1; continue; }
+
+          if (!p.entryQualityPassed) {
+            diagnostics.shadowSafetyPassed += 1;
+            continue; // Shadow calibration only: never save or dispatch relaxed candidates.
+          }
 
           diagnostics.signalsQualified += 1;
           const lev = Math.min(MAX_LEVERAGE, Math.max(MIN_LEVERAGE, atrGate.cappedLeverage));
@@ -1283,7 +1309,11 @@ Deno.serve(async (req: Request) => {
             .select("id, symbol, direction, timeframe, signal_tier, recommended_leverage, entry_price, tp1, stop_loss, formatted_bst_time, signal_status, telegram_status, telegram_message_id, new_alert_sent, created_at_ms")
             .maybeSingle();
 
-          if (!insertErr && insertedRow?.id) {
+          if (insertErr) {
+            diagnostics.signalsSaveFailed += 1;
+          } else if (!insertedRow?.id) {
+            diagnostics.signalsDuplicate += 1;
+          } else {
             blockedSymbols.add(pair.symbol);
             diagnostics.signalsSaved += 1;
             savedSignals.push({ id, symbol: pair.symbol, direction: p.direction, timeframe: cand.tf, leverage: lev, entry: roundedEntry, tp1, stopLoss });
