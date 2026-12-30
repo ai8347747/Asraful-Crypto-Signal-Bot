@@ -1121,8 +1121,18 @@ Deno.serve(async (req: Request) => {
   const btcLongGate = evaluateBtcMacroRegimeGate(btc15m, btc1h, "LONG", false);
   const btcShortGate = evaluateBtcMacroRegimeGate(btc15m, btc1h, "SHORT", false);
 
+  const pairSources = pairs.reduce((counts, pair) => {
+    counts[pair.source] = (counts[pair.source] || 0) + 1;
+    return counts;
+  }, {} as Record<string, number>);
+
   const diagnostics = {
     pairsFetched: pairs.length,
+    pairSources,
+    btc15mBars: btc15m.length,
+    btc1hBars: btc1h.length,
+    btcMacroLongPassed: btcLongGate.passed,
+    btcMacroShortPassed: btcShortGate.passed,
     pairsEvaluated: 0,
     blockedCooldownOrActive: 0,
     blockedInsufficientCandles: 0,
