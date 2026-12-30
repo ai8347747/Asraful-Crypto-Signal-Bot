@@ -19,7 +19,7 @@ Status: research/integration foundation only. No third-party runtime code is cop
 | Jesse | https://github.com/jesse-ai/jesse | Strategy development and backtesting | Verify upstream LICENSE | Independent strategy benchmark runner | Research only |
 | Hummingbot | https://github.com/hummingbot/hummingbot | Exchange connectors, order-book and market microstructure | Apache-2.0 (verify pinned revision) | Market-data/order-book adapter; no order execution | Research only |
 | HFTBacktest | https://github.com/nkaz001/hftbacktest | Event-driven L2/L3 order-book replay, latency and queue simulation | MIT (verify pinned revision) | Offline execution-quality benchmark | Research only |
-| CCXT | https://github.com/ccxt/ccxt | Unified exchange market-data/API interface | MIT (verify pinned revision) | Optional market-data adapter behind existing exchange interface | Research only |
+| CCXT | https://github.com/ccxt/ccxt | Unified exchange market-data/API interface | MIT; npm package pinned to 4.6.0 | Read-only public ticker/order-book adapter; opt-in API route, no keys/orders/signals | Implemented behind disabled-by-default research flag |
 | Superalgos | https://github.com/Superalgos/Superalgos | Data pipelines and visual strategy research | Verify upstream LICENSE | Research/data workflow reference | Research only |
 | BBGO | https://github.com/c9s/bbgo | Multi-exchange trading framework and strategy infrastructure | AGPL-3.0 (verify pinned revision) | Architecture research only unless legal review approves | Research only |
 | CryptoSignal | https://github.com/CryptoSignal/Crypto-Signal | Indicator-based signal alerts | MIT (verify pinned revision) | Indicator benchmark only | Research only |
@@ -58,4 +58,4 @@ Status: research/integration foundation only. No third-party runtime code is cop
 
 ## Important
 
-This document is a candidate registry, not a claim that every listed project has passed a complete security audit or is already integrated. No third-party project is considered production-approved until the checklist above is completed.
+CCXT 4.6.0 is integrated only as an opt-in public-data research adapter. This does not mean its market data has passed parity validation against the production scanner. All other listed projects remain research candidates, not integrated runtime engines. No third-party project is production-approved until the checklist above is completed.
