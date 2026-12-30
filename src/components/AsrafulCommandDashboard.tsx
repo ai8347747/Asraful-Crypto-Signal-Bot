@@ -20,7 +20,7 @@ const price = (value: number) => value > 0 ? value.toLocaleString(undefined, { m
 
 export const AsrafulCommandDashboard: React.FC<Props> = ({ pairs, signals, livePrices, stats, heartbeat, onSelectTab, onInspectSymbol }) => {
   const candidates = useMemo(() => [...pairs].filter(p => p.symbol?.endsWith('USDT')).sort((a,b) => (b.quoteVolume24h || 0) - (a.quoteVolume24h || 0)).slice(0, 8), [pairs]);
-  const activeSignals = useMemo(() => signals.filter(s => s.status === 'Active').slice(0, 6), [signals]);
+  const activeSignals = useMemo(() => signals.filter(s => s.signalStatus === 'ACTIVE').slice(0, 6), [signals]);
   const online = heartbeat?.status === 'ONLINE';
   const diagnostics = heartbeat?.lastCycleDiagnostics;
   const agents = [
@@ -36,7 +36,7 @@ export const AsrafulCommandDashboard: React.FC<Props> = ({ pairs, signals, liveP
     ['Funding & OI', !!heartbeat],
     ['ATR / SL Distance', true],
   ] as const;
-  return <section className="space-y-4 rounded-2xl bg-[#f4f7fb] p-3 text-slate-900 sm:p-5">
+  return <section className="asraful-command-dashboard space-y-4 rounded-2xl bg-[#f4f7fb] p-3 text-slate-900 sm:p-5">
     <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
       <div><div className="text-xs font-bold uppercase tracking-[.22em] text-indigo-600">ASRAFUL CRYPTO</div><h2 className="text-xl font-black tracking-tight">AI Trading Command Center</h2><p className="text-xs text-slate-500">Live market intelligence · Multi-agent research · Risk-first signals</p></div>
       <div className="flex flex-wrap items-center gap-2 text-xs font-bold"><span className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 ${online ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}><Wifi size={13}/>{online ? 'SCANNER ONLINE' : 'SCANNER STATUS UNKNOWN'}</span><span className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-600">15m + 1H</span><span className="rounded-full bg-slate-100 px-3 py-1.5 text-slate-600">LONG / SHORT</span><span className="rounded-full bg-amber-100 px-3 py-1.5 text-amber-800">PAPER / SHADOW</span></div>
